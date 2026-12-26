@@ -600,6 +600,20 @@ two arbors mesh is a collision layer, so only the meshing bodies are tested agai
 4 iterations (`res/config/clock.toml`): with the default 4 and 2, the escapement lets a tooth slip now and then. Space
 lifts the anchor out, the train racing under the mainspring, and drops it back in.
 
+The `marble` example (`./marble`) is a marble machine after the one of Wintergatan: the pegs of a programming wheel tip a
+lever by lane, each letting one marble roll over a step and fall on its instrument (drums, bass strings, vibraphone bars,
+bells), then roll back to a notched wheel lifting it to its queue. The crank leads the wheels by gears, the lift wheel
+having a motor of its own that holds its rate whatever it carries. The marbles meet the floors, the walls of their lane, the
+levers and the lift wheel only, by their layers. The way under the machine is cut short: a marble at the end of the ramp is
+put in a notch at the back of the lift wheel, out of sight, so the number of marbles never changes. The pegs are renewed the
+same way at the bottom of the programming wheel (`Roll`, a `setShape` of its compound each eighth of a turn), so a tune can be
+longer than a turn. A trigger over each instrument plays its recording (`res/sounds/marble`) by SDL, the engine having no audio.
+`--tune` takes a MIDI file, or a list of lanes such as `res/config/marble_tune.toml`: a note takes a lane by pitch, and one more
+when it is repeated faster than a lever takes marbles (`--gap`, 0.8 s), the lanes playing the most kept, the drums and the basses first,
+up to `--lanes` (27); a bass written high is brought down by octaves, and drums without a hi-hat are given one between their beats; `--turn` is the duration of a turn of the wheels. `--check` plays the tune without a window and tells the notes
+missed, late or struck in excess. The hinge of a body is best placed in it: the levers hinged at the middle of the machine, up to
+0.7 m away from them, twisted on their hinge.
+
 A body turns by its angular velocity through `Quaternion::integrated`, and is placed by a `RigidTransform` (a rotation
 then a translation). A `Node3D` holds its rotation as a quaternion: the Euler angles it is given are kept for the editor
 and the scene files, and read from the quaternion once it is set as one (`orientation`).
