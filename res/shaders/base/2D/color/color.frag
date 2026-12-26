@@ -21,6 +21,9 @@ layout (location = 5) flat in vec4 inRadii;
 // The standard deviation of the gaussian blurring the box, a sharp box when it is 0
 layout (location = 6) flat in float inBlur;
 
+// The sector the shape is cut to, its start clockwise from the top and its extent in turns, whole when the extent is 0
+layout (location = 7) flat in vec2 inSector;
+
 layout (location = 0) out vec4 out_color;
 
 // The colors of the shapes are sRGB values, like those of the style sheets, and the framebuffer encodes linear ones
@@ -134,6 +137,21 @@ float shadowCoverage (vec2 point, vec4 box, vec4 radii, float sigma) {
     return coverage;
 }
 
+// The coverage of the sector the shape is cut to at a framebuffer pixel, antialiased over a pixel along its two sides
+float sectorCoverage (vec2 pixel) {
+    if (inSector.y <= 0.0 || inSector.y >= 1.0) {
+        return 1.0;
+    }
+
+    const float TURN = 6.2831853;
+    vec2 p = pixel + 0.5 - (inBox.xy + inBox.zw) * 0.5 * inRatio;
+    float turn = fract (atan (p.x, -p.y) / TURN - inSector.x);
+
+    // how far the pixel is inside the closest side, along the circle it is on
+    float inside = turn < inSector.y ? min (turn, inSector.y - turn) : -min (turn - inSector.y, 1.0 - turn);
+    return clamp (0.5 + inside * TURN * length (p), 0.0, 1.0);
+}
+
 // The coverage of the shape at a framebuffer pixel: its box blurred when it is a shadow, otherwise the pixels the
 // rasterizer would cover with its box, less those within its edges when it is drawn as a ring, the radius of each inner
 // corner being that of the corner less the widest of its two edges
@@ -159,7 +177,8 @@ float shapeCoverage (vec2 pixel) {
 void main () {
     cut ();
 
-    float coverage = shapeCoverage (floor (gl_FragCoord.xy));
+    vec2 pixel = floor (gl_FragCoord.xy);
+    float coverage = shapeCoverage (pixel) * sectorCoverage (pixel);
     if (coverage <= 0.0) {
         discard;
     }

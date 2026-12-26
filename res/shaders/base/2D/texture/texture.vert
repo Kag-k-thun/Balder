@@ -32,6 +32,10 @@ struct Object {
 
     // The standard deviation of the gaussian blurring the box, in CSS pixels, a sharp box when it is 0
     float blur;
+
+    // The sector of its centre the shape is cut to, its start clockwise from the top and its extent, in turns, the shape
+    // being whole when the extent is 0
+    vec2 sector;
 };
 
 layout (std430, set = 0, binding = 0) readonly buffer Objects {
