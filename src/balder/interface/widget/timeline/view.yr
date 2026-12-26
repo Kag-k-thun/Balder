@@ -1,0 +1,851 @@
+in view;
+
+use balder::core::dispose;
+use balder::core::application::signal;
+use balder::interface::loader::registry::schema;
+use balder::interface::widget::{box, layout};
+use balder::interface::widget::text::label;
+use balder::interface::widget::timeline::{grip, item, item_move};
+use balder::math::vector;
+
+use ::sdl3::{keycode, mouse};
+
+use ::std::{conv, math};
+use ::std::algorithm::comparison;
+
+// The width of the names of the rows, on the left, and the room left after the end of the time, in pixels
+def NAMES_WIDTH = 120.0f;
+def END_ROOM = 12.0f;
+
+// The height of the times over the rows, of a row, and of the bar of an item in its row, in pixels
+def RULER_HEIGHT = 22.0f;
+def ROW_HEIGHT = 26.0f;
+def BAR_HEIGHT = 18.0f;
+
+// The rows a timeline sized to its content has room for at least, and its length, in pixels
+def ROWS_AT_LEAST = 3us;
+def DEFAULT_LENGTH = 320.0f;
+
+// The width of the bar of an item of a single time, of the cursor and of the line of a tick, in pixels
+def INSTANT_WIDTH = 8.0f;
+def CURSOR_WIDTH = 2.0f;
+def LINE_WIDTH = 1.0f;
+
+// How far from the end of an item the cursor takes it, in pixels
+def EDGE_REACH = 5.0f;
+
+// The most ticks of a timeline, and the times between two of them, in seconds, the first giving no more being used
+def TICKS = 11us;
+enum TickSteps
+| CENTISECOND       = 0.01f
+| TWO_CENTISECONDS  = 0.02f
+| FIVE_CENTISECONDS = 0.05f
+| TENTH             = 0.1f
+| FIFTH             = 0.2f
+| HALF              = 0.5f
+| SECOND            = 1.0f
+| TWO_SECONDS       = 2.0f
+| FIVE_SECONDS      = 5.0f
+| TEN_SECONDS       = 10.0f
+| HALF_MINUTE       = 30.0f
+| MINUTE            = 60.0f;
+
+// The index standing for no item
+def NO_ITEM = usize::max;
+
+/**
+ * A time from 0 to a duration, along a row, with a cursor at one of its times and items on it, each at a time or lasting
+ * from a time to another: the events of an animation clip...
+ * @info:
+ * The items of a same name share a row, named on the left; the times are written over the rows, a line under each. The
+ * timeline holds the items as the code gives them (see setItems) and tells what the user does: a press or a drag on the
+ * times or between the items moves the cursor, `on-seek` telling the time; an item pressed is selected, `on-select`
+ * telling its index, and dragged along the time, or by an end when it lasts, `on-move` telling each move (TimelineMove),
+ * the last one as it is released, Escape taking the item back where it was; a double click between the items asks for a new one,
+ * `on-add` telling the time, and Delete to remove the item selected, `on-remove` telling its index. Left and Right move the
+ * cursor by a hundredth of a second, Home and End to the ends of the time.
+ *
+ * The parts are `::tick` (the text of a time), `::line` (under it), `::name` (of a row), `::item`, in the states `:hover`,
+ * `:selected`, `:dragged` and `:instant` for one of a single time, and `::cursor`.
+ * @example:
+ * ```
+ * Timeline #EVENTS { duration: 1.2; on-seek: clip::seek; on-select: clip::select; on-move: clip::move; on-add: clip::add;
+ *                    on-remove: clip::remove; }
+ * ```
+ * */
+pub class Timeline over Layout {
+
+    // The length of the time, and the time of the cursor, in seconds
+    let mut _duration: f32 = 1.0f;
+    let mut _time: f32 = 0.0f;
+
+    // The items, and the row of each
+    let mut _items: [TimelineItem] = [];
+    let mut _rows: [usize] = [];
+
+    // The number of rows and of ticks shown, the widgets past them being hidden
+    let mut _nbRows: usize = 0us;
+    let mut _nbTicks: usize = 0us;
+
+    // The item selected, none for none
+    let mut _selected: (usize)? = none;
+
+    prot { // parts
+        let dmut _ticks: [&Label] = [];
+        let dmut _lines: [&Box] = [];
+        let dmut _names: [&Label] = [];
+        let dmut _bars: [&Box] = [];
+        let dmut _cursor: &Box;
+    }
+
+    prot { // mouse events
+
+        // The item under the cursor
+        let mut _hovered: usize = NO_ITEM;
+
+        // True while the cursor of the timeline is dragged
+        let mut _seeking: bool = false;
+
+        // The item dragged, by what, as it was when it was pressed, and the time it was pressed at
+        let mut _dragged: usize = NO_ITEM;
+        let mut _grip: TimelineGrip = TimelineGrip::BODY;
+        let mut _origin: TimelineItem = TimelineItem(0.0f, "");
+        let mut _pressedAt: f32 = 0.0f;
+
+        // True once the item pressed moved
+        let mut _moved: bool = false;
+    }
+
+    prot { // signals
+        let dmut _seekSignal: (&Signal!{f32})? = none;
+        let dmut _selectSignal: (&Signal!{usize})? = none;
+        let dmut _moveSignal: (&Signal!{TimelineMove})? = none;
+        let dmut _addSignal: (&Signal!{f32})? = none;
+        let dmut _removeSignal: (&Signal!{usize})? = none;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          CTOR          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    pub self (dmut manager: &WidgetManager, id: [c8])
+        with super(alias manager, id, "Timeline")
+        , _cursor = copy Box(alias manager, "")
+    {
+        self._cursor:.setOwnerPart("cursor");
+        for _ in 0us .. TICKS {
+            self._ticks ~= [alias self:.textPart("tick")];
+            let dmut line = copy Box(alias manager, "");
+            line:.setOwnerPart("line");
+            self._lines ~= [alias line];
+        }
+
+        self:.writeTicks();
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          ITEMS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Change the length of the time, the cursor held in it
+     * @params:
+     *    - duration: the length, in seconds, positive
+     * */
+    pub fn setDuration(mut self, duration: f32) {
+        if duration <= 0.0f || duration == self._duration { return; }
+
+        self._duration = duration;
+        self._time = clamp(self._time, 0.0f, duration);
+        self:.writeTicks();
+        self:.showParts();
+        self._manager:.updateWidgets();
+    }
+
+    /**
+     * @returns: the length of the time, in seconds
+     * */
+    pub fn getDuration(self)-> f32 {
+        self._duration
+    }
+
+    /**
+     * Move the cursor to a time, without emitting on-seek
+     * */
+    pub fn setTime(mut self, time: f32) {
+        self._time = clamp(time, 0.0f, self._duration);
+        self:.placeCursor();
+    }
+
+    /**
+     * @returns: the time of the cursor, in seconds
+     * */
+    pub fn getTime(self)-> f32 {
+        self._time
+    }
+
+    /**
+     * Replace the items, the item selected being the one of the same index while there is one
+     * */
+    pub fn setItems(mut self, items: [TimelineItem]) {
+        let (rows, names) = Timeline::rowsOf(items);
+        let same = items.len == self._items.len && names.len == self._nbRows;
+        self._items = items;
+        self._rows = rows;
+        self._nbRows = names.len;
+
+        while self._bars.len < items.len {
+            let dmut bar = copy Box(alias self._manager, "");
+            bar:.setOwnerPart("item");
+            self._bars ~= [alias bar];
+            if self._attached { bar:.onAttach((self)?); }
+        }
+
+        while self._names.len < names.len {
+            let dmut name = alias self:.textPart("name");
+            self._names ~= [alias name];
+            if self._attached { name:.onAttach((self)?); }
+        }
+
+        for i, n in names if self._names[i].getText() != n { self._names[i]:.setText(n); }
+        if let Ok(s) = self._selected && s >= items.len { self._selected = none; }
+        if self._hovered >= items.len { self._hovered = NO_ITEM; }
+        if self._dragged >= items.len { self._dragged = NO_ITEM; }
+
+        self:.showParts();
+        self:.styleParts();
+        if same { self:.placeItems(); } else { self._manager:.updateWidgets(); }
+    }
+
+    /**
+     * @returns: the items, as they were given, or dragged since
+     * */
+    pub fn getItems(self)-> [TimelineItem] {
+        self._items
+    }
+
+    /**
+     * Select an item, none for none, without emitting on-select
+     * */
+    pub fn select(mut self, index: (usize)?) {
+        if let Ok(i) = index && i >= self._items.len { return; }
+
+        self._selected = index;
+        self:.styleParts();
+    }
+
+    /**
+     * @returns: the index of the item selected, none when there is none
+     * */
+    pub fn getSelected(self)-> (usize)? {
+        self._selected
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          PARTS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the parts: the lines and the texts of the times, the names of the rows, the bars of the items, the cursor
+     * */
+    pub over getChildren(mut self)-> dmut [&Widget] {
+        let dmut res: [&Widget] = [];
+        for dmut l in alias self._lines { res ~= [alias l]; }
+        for dmut t in alias self._ticks { res ~= [alias t]; }
+        for dmut n in alias self._names { res ~= [alias n]; }
+        for dmut b in alias self._bars { res ~= [alias b]; }
+        res ~= [alias self._cursor];
+        alias res
+    }
+
+    pub over onAttach(mut self, parent: (&Widget)?) {
+        self.__super__:.onAttach(parent);
+        self:.showParts();
+        self:.styleParts();
+    }
+
+    over onShow(mut self) {
+        self:.showParts();
+    }
+
+    prot over onApplyStyle(mut self) {
+        self:.styleParts();
+    }
+
+    prot over restyleChildren(mut self, deep: bool)-> bool {
+        let layout = self.__super__:.restyleChildren(deep);
+        self:.styleParts();
+        layout
+    }
+
+    /**
+     * @returns: a text on a single line drawing the background and the border of a part
+     * */
+    fn textPart(mut self, part: [c8])-> dmut &Label {
+        let dmut label = copy Label(alias self._manager, "");
+        label:.setOwnerPart(part);
+        label:.forceNoWrap(true);
+        alias label
+    }
+
+    /**
+     * Write the times over the rows, as many as there is room for (see Timeline::tickStep)
+     * */
+    fn writeTicks(mut self) {
+        let step = Timeline::tickStep(self._duration);
+        self._nbTicks = 0us;
+        for i in 0us .. TICKS {
+            let t = cast!f32(cast!u64(i)) * step;
+            if t > self._duration + 0.0001f { break; }
+
+            self._ticks[i]:.setText(to!{[c8]}(t, prec-> if step < 0.1f { 2u32 } else { 1u32 }));
+            self._nbTicks += 1us;
+        }
+    }
+
+    /**
+     * Show the parts used, hide the others
+     * */
+    fn showParts(mut self) {
+        if !self._attached { return; }
+
+        let drawn = self.isDrawn();
+        for i, dmut t in alias self._ticks { if drawn && i < self._nbTicks { t:.show(); } else { t:.hide(); } }
+        for i, dmut l in alias self._lines { if drawn && i < self._nbTicks { l:.show(); } else { l:.hide(); } }
+        for i, dmut n in alias self._names { if drawn && i < self._nbRows { n:.show(); } else { n:.hide(); } }
+        for i, dmut b in alias self._bars { if drawn && i < self._items.len { b:.show(); } else { b:.hide(); } }
+        if drawn { self._cursor:.show(); } else { self._cursor:.hide(); }
+    }
+
+    /**
+     * Give the parts their styles, an item in the states it is in
+     * */
+    fn styleParts(mut self) {
+        if !self._attached { return; }
+
+        let path = self.getStylePath();
+        let manager = self._manager:.getStyleManager();
+        let tick = manager.computePart(path, self._currentStyle, "tick");
+        let line = manager.computePart(path, self._currentStyle, "line");
+        let name = manager.computePart(path, self._currentStyle, "name");
+        for dmut t in alias self._ticks { t:.setStyle(tick); }
+        for dmut l in alias self._lines { l:.setStyle(line); }
+        for dmut n in alias self._names { n:.setStyle(name); }
+        self._cursor:.setStyle(manager.computePart(path, self._currentStyle, "cursor"));
+
+        for i, dmut b in alias self._bars if i < self._items.len {
+            let mut states: [[c8]] = [];
+            if self._items[i].duration <= 0.0f { states ~= ["instant"]; }
+            if self._hovered == i { states ~= ["hover"]; }
+            if let Ok(s) = self._selected && s == i { states ~= ["selected"]; }
+            if self._dragged == i && self._moved { states ~= ["dragged"]; }
+            b:.setStyle(manager.computePart(path, self._currentStyle, "item", states-> states));
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          DRAW SIZE          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    over onUpdateSize(mut self) {
+        let pos = self._absolutePosition, size = self._absoluteSize, depth = self._depth + 1;
+        let step = Timeline::tickStep(self._duration);
+        for i in 0us .. self._nbTicks {
+            let x = self.xOf(cast!f32(cast!u64(i)) * step);
+            self:.placeChild(alias self._lines[i], makeVec2(x, pos.y), makeVec2(LINE_WIDTH, size.y), depth);
+            self:.placeChild(alias self._ticks[i], makeVec2(x + 4.0f, pos.y), makeVec2(48.0f, RULER_HEIGHT), depth);
+        }
+
+        for i in 0us .. self._nbRows {
+            self:.placeChild(alias self._names[i], makeVec2(pos.x, self.rowTop(i)), makeVec2(NAMES_WIDTH - 8.0f, ROW_HEIGHT), depth);
+        }
+
+        self:.placeItems();
+        self:.placeCursor();
+    }
+
+    over onUpdateScissors(mut self) {
+        let dmut children = self:.getChildren();
+        for dmut c in alias children {
+            let (relPos, relSize) = self.relativeBox(c);
+            self:.clipChild(alias c, relPos, relSize);
+        }
+    }
+
+    pub over getMaxDepth(self)-> u32 {
+        max(self._depth + 3, self._cursor.getMaxDepth())
+    }
+
+    prot over measureContentWidths(mut self)-> (f32, f32) {
+        (NAMES_WIDTH + DEFAULT_LENGTH / 2.0f, NAMES_WIDTH + DEFAULT_LENGTH)
+    }
+
+    prot over measureContentHeights(mut self, _: f32)-> (f32, f32) {
+        let rows = max(self._nbRows, ROWS_AT_LEAST);
+        let height = RULER_HEIGHT + cast!f32(cast!u64(rows)) * ROW_HEIGHT;
+        (height, height)
+    }
+
+    /**
+     * Place the bars of the items, each in its row
+     * */
+    fn placeItems(mut self) {
+        if !self._attached || self._absoluteSize.x <= 0.0f { return; }
+
+        for i in 0us .. self._items.len {
+            let (left, right) = self.spanOf(i);
+            let top = self.rowTop(self._rows[i]) + (ROW_HEIGHT - BAR_HEIGHT) / 2.0f;
+            self:.placeChild(alias self._bars[i], makeVec2(left, top), makeVec2(right - left, BAR_HEIGHT), self._depth + 2);
+        }
+    }
+
+    /**
+     * Place the cursor at its time, over the rows
+     * */
+    fn placeCursor(mut self) {
+        if !self._attached || self._absoluteSize.x <= 0.0f { return; }
+
+        let x = self.xOf(self._time) - CURSOR_WIDTH / 2.0f;
+        self:.placeChild(alias self._cursor, makeVec2(x, self._absolutePosition.y), makeVec2(CURSOR_WIDTH, self._absoluteSize.y),
+                         self._depth + 3);
+    }
+
+    /**
+     * @returns: the place and the size of a part, relative to the content box
+     * */
+    fn relativeBox(self, part: &Widget)-> (vec2, vec2) {
+        ((part.getAbsolutePosition() - self._absolutePosition) / self._absoluteSize, part.getAbsoluteSize() / self._absoluteSize)
+    }
+
+    /**
+     * @returns: the left and the width of the time, in pixels
+     * */
+    fn track(self)-> (f32, f32) {
+        (self._absolutePosition.x + NAMES_WIDTH, max(1.0f, self._absoluteSize.x - NAMES_WIDTH - END_ROOM))
+    }
+
+    /**
+     * @returns: the absolute position of a time, in pixels
+     * */
+    fn xOf(self, time: f32)-> f32 {
+        let (left, width) = self.track();
+        left + time / self._duration * width
+    }
+
+    /**
+     * @returns: the absolute position of the top of a row, in pixels
+     * */
+    fn rowTop(self, row: usize)-> f32 {
+        self._absolutePosition.y + RULER_HEIGHT + cast!f32(cast!u64(row)) * ROW_HEIGHT
+    }
+
+    /**
+     * @returns: the absolute positions of the left and of the right of the bar of an item, in pixels
+     * */
+    fn spanOf(self, index: usize)-> (f32, f32) {
+        let i = self._items[index];
+        let left = self.xOf(i.time);
+        if i.duration <= 0.0f { return (left - INSTANT_WIDTH / 2.0f, left + INSTANT_WIDTH / 2.0f); }
+        (left, max(left + 2.0f, self.xOf(i.time + i.duration)))
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ==================================          MOUSE EVENTS          ==================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * The timeline takes the focus of the left button and keeps it, for its keys
+     * */
+    pub over isFocusableLeftClick(self)-> bool {
+        true
+    }
+
+    pub over isFocusableByKeyboard(self)-> bool {
+        true
+    }
+
+    pub over onHover(mut self, pos: vec2)-> dmut (&Widget)? {
+        self:.setHover(true);
+        self:.hoverAt(self.absoluteOf(pos));
+        (alias self)?
+    }
+
+    pub over onLoseHoverFocus(mut self) {
+        self:.setHover(false);
+        if self._hovered != NO_ITEM {
+            self._hovered = NO_ITEM;
+            self:.styleParts();
+        }
+    }
+
+    /**
+     * The left button takes the item it presses, selected, or moves the cursor under it, no item being selected
+     * */
+    pub over onClick(mut self, pos: vec2, button: u8)-> dmut (&Widget)? {
+        if button != SDL_BUTTON_LEFT { return (alias self)?; }
+
+        let at = self.absoluteOf(pos);
+        self:.hoverAt(at);
+        if self._hovered == NO_ITEM {
+            self._selected = none;
+            self._seeking = at.x >= self.track()._0 - EDGE_REACH;
+            self:.styleParts();
+            if self._seeking { self:.seekByUser(self.timeUnder(at.x)); }
+            return (alias self)?;
+        }
+
+        let i = self._hovered;
+        let (left, right) = self.spanOf(i);
+        self._dragged = i;
+        self._moved = false;
+        self._origin = self._items[i];
+        self._pressedAt = self.timeUnder(at.x);
+        self._grip = if self._origin.duration <= 0.0f { TimelineGrip::BODY } else { Timeline::gripAt(left, right, at.x) };
+        self._selected = (i)?;
+        self:.styleParts();
+        if let Ok(dmut s) = alias self._selectSignal { s:.emit(i); }
+        (alias self)?
+    }
+
+    /**
+     * A double click between the items asks for a new one there
+     * */
+    pub over onDoubleClick(mut self, pos: vec2)-> dmut (&Widget)? {
+        let at = self.absoluteOf(pos);
+        self:.hoverAt(at);
+        if self._hovered == NO_ITEM && at.x >= self.track()._0 - EDGE_REACH {
+            if let Ok(dmut s) = alias self._addSignal { s:.emit(self.timeUnder(at.x)); }
+        }
+
+        (alias self)?
+    }
+
+    pub over onSliding(mut self, pos: vec2, _: vec2, button: u8) {
+        if button != SDL_BUTTON_LEFT { return; }
+
+        let time = self.timeUnder(self.absoluteOf(pos).x);
+        if self._seeking {
+            self:.seekByUser(time);
+        } else if self._dragged != NO_ITEM {
+            let item = Timeline::dragged(self._origin, self._grip, time - self._pressedAt, self._duration);
+            if item.time == self._items[self._dragged].time && item.duration == self._items[self._dragged].duration { return; }
+
+            self._moved = true;
+            self:.moveItem(item, false);
+        }
+    }
+
+    /**
+     * The item dragged is released, or the cursor
+     * */
+    pub over onClickEnd(mut self, button: u8)-> dmut (&Widget)? {
+        if button == SDL_BUTTON_LEFT {
+            if self._dragged != NO_ITEM && self._moved { self:.moveItem(self._items[self._dragged], true); }
+            self:.releaseItem();
+        }
+
+        (alias self)?
+    }
+
+    pub over onLoseFocus(mut self) {
+        self:.releaseItem();
+    }
+
+    /**
+     * Escape takes the item dragged back where it was, Delete asks to remove the item selected, Left, Right, Home and End
+     * move the cursor
+     * */
+    pub over onKeyPressed(mut self, key: SDL_Keycode, mods: SDL_Keymod)-> bool {
+        if (mods & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0u16 { return false; }
+
+        if key == SDLK_ESCAPE && self._dragged != NO_ITEM {
+            if self._moved { self:.moveItem(self._origin, true); }
+            self:.releaseItem();
+            return true;
+        }
+
+        if key == SDLK_DELETE || key == SDLK_BACKSPACE {
+            if let Ok(i) = self._selected {
+                if let Ok(dmut s) = alias self._removeSignal { s:.emit(i); }
+                return true;
+            }
+
+            return false;
+        }
+
+        if key == SDLK_LEFT { self:.seekByUser(self._time - 0.01f); }
+        else if key == SDLK_RIGHT { self:.seekByUser(self._time + 0.01f); }
+        else if key == SDLK_HOME { self:.seekByUser(0.0f); }
+        else if key == SDLK_END { self:.seekByUser(self._duration); }
+        else { return false; }
+
+        true
+    }
+
+    /**
+     * Move the cursor to a time, emitting on-seek
+     * */
+    fn seekByUser(mut self, time: f32) {
+        self:.setTime(time);
+        if let Ok(dmut s) = alias self._seekSignal { s:.emit(self._time); }
+    }
+
+    /**
+     * Put the item dragged at another place, emitting on-move
+     * */
+    fn moveItem(mut self, item: TimelineItem, ended: bool) {
+        let index = self._dragged;
+        self._items = self._items[0us .. index] ~ [item] ~ self._items[index + 1us .. $];
+        self:.placeItems();
+        self:.styleParts();
+        if let Ok(dmut s) = alias self._moveSignal {
+            s:.emit(TimelineMove(index-> index, grip-> self._grip, time-> item.time, duration-> item.duration, ended-> ended));
+        }
+    }
+
+    /**
+     * Forget what the left button pressed
+     * */
+    fn releaseItem(mut self) {
+        self._seeking = false;
+        self._dragged = NO_ITEM;
+        self._moved = false;
+        self:.styleParts();
+    }
+
+    /**
+     * Find the item under a position, the last ones over the others
+     * */
+    fn hoverAt(mut self, at: vec2) {
+        let mut found = NO_ITEM;
+        for i in 0us .. self._items.len {
+            let (left, right) = self.spanOf(i);
+            let top = self.rowTop(self._rows[i]);
+            if at.x >= left - EDGE_REACH && at.x <= right + EDGE_REACH && at.y >= top && at.y < top + ROW_HEIGHT { found = i; }
+        }
+
+        if found != self._hovered {
+            self._hovered = found;
+            self:.styleParts();
+        }
+    }
+
+    /**
+     * @returns: the time under an absolute position, in seconds, held in the timeline
+     * */
+    fn timeUnder(self, x: f32)-> f32 {
+        let (left, width) = self.track();
+        Timeline::roundTime(clamp((x - left) / width, 0.0f, 1.0f) * self._duration)
+    }
+
+    /**
+     * @returns: the absolute position of a position relative to the margin box of the timeline
+     * */
+    fn absoluteOf(self, pos: vec2)-> vec2 {
+        self._absoluteFullPosition + pos * self._absoluteFullSize
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          SIGNALS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the signal emitted when the user moves the cursor, with its time
+     * */
+    pub fn seeked(mut self)-> dmut &Signal!{f32} {
+        if let Ok(dmut s) = alias self._seekSignal { return alias s; }
+
+        let dmut s = copy Signal!{f32} ();
+        self._seekSignal = (alias s)?;
+        alias s
+    }
+
+    /**
+     * @returns: the signal emitted when the user presses an item, with its index
+     * */
+    pub fn selected(mut self)-> dmut &Signal!{usize} {
+        if let Ok(dmut s) = alias self._selectSignal { return alias s; }
+
+        let dmut s = copy Signal!{usize} ();
+        self._selectSignal = (alias s)?;
+        alias s
+    }
+
+    /**
+     * @returns: the signal emitted when the user drags an item, at each place it moves to, and as it is released
+     * */
+    pub fn moved(mut self)-> dmut &Signal!{TimelineMove} {
+        if let Ok(dmut s) = alias self._moveSignal { return alias s; }
+
+        let dmut s = copy Signal!{TimelineMove} ();
+        self._moveSignal = (alias s)?;
+        alias s
+    }
+
+    /**
+     * @returns: the signal emitted when the user asks for a new item, with its time
+     * */
+    pub fn addRequested(mut self)-> dmut &Signal!{f32} {
+        if let Ok(dmut s) = alias self._addSignal { return alias s; }
+
+        let dmut s = copy Signal!{f32} ();
+        self._addSignal = (alias s)?;
+        alias s
+    }
+
+    /**
+     * @returns: the signal emitted when the user asks to remove an item, with its index, the item staying until it is
+     * removed (see setItems)
+     * */
+    pub fn removeRequested(mut self)-> dmut &Signal!{usize} {
+        if let Ok(dmut s) = alias self._removeSignal { return alias s; }
+
+        let dmut s = copy Signal!{usize} ();
+        self._removeSignal = (alias s)?;
+        alias s
+    }
+
+    impl Disposable {
+        pub over dispose(mut self) {
+            self.__super__:.dispose();
+            if let Ok(dmut s) = alias self._seekSignal { s:.clear(); }
+            if let Ok(dmut s) = alias self._selectSignal { s:.clear(); }
+            if let Ok(dmut s) = alias self._moveSignal { s:.clear(); }
+            if let Ok(dmut s) = alias self._addSignal { s:.clear(); }
+            if let Ok(dmut s) = alias self._removeSignal { s:.clear(); }
+        }
+    }
+}
+
+/**
+ * The timelines in a .gui file, and where their items go
+ * */
+@companion
+pub mod Timeline {
+
+    /**
+     * How long an item that lasts does at least, in seconds, shortened by an end
+     * */
+    pub def SHORTEST = 0.01f;
+
+    /**
+     * @returns: a time to the millisecond
+     * */
+    pub fn roundTime(time: f32)-> f32 {
+        round(time * 1000.0f) / 1000.0f
+    }
+
+    /**
+     * @returns: an item dragged by a time, held between 0 and the length of the timeline: moved whole, or its end staying as
+     * its start is dragged, or its start as its end is, the item lasting SHORTEST at least
+     * @params:
+     *    - item: the item as it was before the drag
+     *    - grip: what of the item is dragged
+     *    - by: how far it is dragged, in seconds
+     *    - duration: the length of the timeline, in seconds
+     * */
+    pub fn dragged(item: TimelineItem, grip: TimelineGrip, by: f32, duration: f32)-> TimelineItem {
+        let end = item.time + item.duration;
+        match grip {
+            TimelineGrip::START => {
+                let time = clamp(roundTime(item.time + by), 0.0f, max(0.0f, end - SHORTEST));
+                TimelineItem(time, item.name, duration-> end - time)
+            }
+            TimelineGrip::END => {
+                let to = min(max(roundTime(end + by), item.time + SHORTEST), duration);
+                TimelineItem(item.time, item.name, duration-> max(0.0f, to - item.time))
+            }
+            _ => {
+                TimelineItem(clamp(roundTime(item.time + by), 0.0f, max(0.0f, duration - item.duration)), item.name,
+                             duration-> item.duration)
+            }
+        }
+    }
+
+    /**
+     * @returns: what of the bar of an item that lasts a position takes: an end within the reach of it, a third of the bar at
+     * most so that a short one is still moved whole
+     * @params:
+     *    - left: the left of the bar, in pixels
+     *    - right: the right of the bar
+     *    - x: the position
+     * */
+    pub fn gripAt(left: f32, right: f32, x: f32)-> TimelineGrip {
+        let reach = min(EDGE_REACH, (right - left) / 3.0f);
+        if x <= left + reach { return TimelineGrip::START; }
+        if x >= right - reach { return TimelineGrip::END; }
+        TimelineGrip::BODY
+    }
+
+    /**
+     * @returns: the row of each item, and the names of the rows: a row for each name, in the order they come
+     * */
+    pub fn rowsOf(items: [TimelineItem])-> ([usize], [[c8]]) {
+        let mut rows: [usize] = [], mut names: [[c8]] = [];
+        for i in items {
+            let mut row = names.len;
+            for j, n in names if n == i.name { row = j; }
+            if row == names.len { names ~= [i.name]; }
+            rows ~= [row];
+        }
+
+        (rows, names)
+    }
+
+    /**
+     * @returns: the time between two ticks of a timeline, in seconds, a round one leaving TICKS of them at most
+     * @params:
+     *    - duration: the length of the timeline, in seconds
+     * */
+    pub fn tickStep(duration: f32)-> f32 {
+        let room = cast!f32(cast!u64(TICKS - 1us));
+        cte for s in TickSteps::__members__ {
+            if duration <= s * room { return s; }
+        }
+
+        ceil(duration / room)
+    }
+
+    /**
+     * @returns: the schema of the timelines
+     * */
+    #[widgetSchema]
+    pub fn schema()-> &WidgetSchema {
+        copy WidgetSchema("Timeline",
+                          |dmut m, id|-> dmut &Widget => copy Timeline(alias m, id),
+                          attributes-> copy [copy Setter!{&Timeline, f32}("duration", |dmut t, d| => { t:.setDuration(d); }),
+                                             copy Setter!{&Timeline, f32}("time", |dmut t, v| => { t:.setTime(v); })],
+                          signals-> copy [copy Emitter!{&Timeline, f32}("on-seek", |dmut t|-> dmut &Signal!{f32} => alias t:.seeked()),
+                                          copy Emitter!{&Timeline, usize}("on-select", |dmut t|-> dmut &Signal!{usize} => alias t:.selected()),
+                                          copy Emitter!{&Timeline, TimelineMove}("on-move", |dmut t|-> dmut &Signal!{TimelineMove} => alias t:.moved()),
+                                          copy Emitter!{&Timeline, f32}("on-add", |dmut t|-> dmut &Signal!{f32} => alias t:.addRequested()),
+                                          copy Emitter!{&Timeline, usize}("on-remove", |dmut t|-> dmut &Signal!{usize} => alias t:.removeRequested())],
+                          states-> copy ["hover", "focus"],
+                          parts-> copy ["tick", "line", "name", "item", "cursor"],
+                          partStates-> copy ["item" => copy ["hover", "selected", "dragged", "instant"]])
+    }
+}
