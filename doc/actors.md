@@ -285,8 +285,12 @@ pub class Spinner over Node3D {
 
 An actor can be over a built-in class of Balder rather than over `Node3D`, keeping what the built-in class does: the
 player of the *Third person* template is over `CharacterBody3D` (its capsule, its controller and its body entering the
-physics of the scene as any character), moved by `moveAndSlide` at each tick. Its scene file holds the properties of the
-actor class only, the built-in ones taking their defaults.
+physics of the scene as any character), moved by `moveAndSlide` at each tick. Its properties start with those of the
+built-in class, in their own sections of the inspector (its capsule, its slope limit, its step offset, its collision
+layers), then come those of the actor class, all saved by the scene files. The default of a built-in property is what the
+constructor of the actor gives (`super(name, alias parent, radius-> 0.3f)`): an entry left out keeps it. An exported field
+of the name of a built-in property replaces it. The projection of an actor over a camera is the one of its class, over
+`PerspectiveCamera` or `OrthoCamera`: the inspector does not change it.
 
 ## Input
 
