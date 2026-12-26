@@ -221,6 +221,41 @@ The signals go through the slot emitters they are connected with, like the other
 crate:.contactBegan ():.connect (alias box, &self:.onCrateTouched);
 ```
 
+## Sensors
+
+A contact begun and ended within a tick is not reported, so a trigger moving fast misses what it goes through. A
+**sensor** (`Sensor3D`) is a volume swept between two ticks instead: a blade under the socket of a hand, the reach of a
+machine, a line to cross. It is no body: nothing collides with it and the queries do not see it.
+
+At the end of each tick, once the bodies are placed and the contacts reported (`ScenePhysics::senseAll`), each sensor is
+swept from where it was at the last tick to where it is, along a line and turning the shorter way
+(`PhysicsWorld::sweep`). The bodies it goes through come in the order it meets them, each as a `SensorHit`: the sensor,
+the body, the point met on its surface, the normal there and the direction the sensor moves along at that point, its
+turn included. The signal `hit` of the sensor gives it, then `hitBy` of the body:
+
+```
+let dmut blade = copy Sensor3D("blade", alias socket, shape-> VolumeShape(VolumeKind::BOX, size, 0.5f, 2.0f));
+blade.event = "swing";
+blade:.hit():.connect(alias box, &self:.onHit);
+crate:.hitBy():.connect(alias box, &self:.onCrateHit);
+```
+
+- **When it detects**: while it is `active`, and, given an `event`, while the clips of the closest skinned mesh above it
+  are in an event of that name that lasts (`AnimationClip::addEvent`, the events of the timeline). An event entered and
+  left within a tick still counts for that tick.
+- **What it meets**: the bodies of the layers of its `mask`, the triggers too with `triggers`; never the bodies above it,
+  nor those under the closest of them, the character holding it and its parts.
+- **How often**: a body once each time the sensor starts detecting, with `once` (the default), or each time the body comes
+  back into it without.
+- `restart` forgets where it was: call it when what holds the sensor is sent elsewhere at once, for it to meet nothing on
+  the way.
+
+The bodies are taken where they are at the end of the tick, their own motion not swept, and the event of a clip is read
+once a tick: the first sweep of an event starts from the pose of the tick before it.
+
+`PhysicsWorld::sweep` is a query as the others, for a box, a sphere, a capsule, a cylinder or a hull; a plane, a mesh and a
+compound swept meet nothing.
+
 ### The narrowphase
 
 `narrow::collide` gives the manifolds of two colliders: a normal from the first to the second, four points at most, each
@@ -517,6 +552,7 @@ back, its body being kinematic.
 | `BOXES` | the boxes of the colliders in the world |
 | `BROADPHASE` | the hierarchy of the enlarged boxes (`Bvh::nodeBoxes`), the parents coloured by depth, the leaves cyan |
 | `JOINTS` | the joints holding, pink: the arm from the centre of each body to its anchor, a cross at each anchor, the axis of a hinge or a slider |
+| `SENSORS` | the shapes of the sensors, light blue, red while they detect |
 
 The scene draws them at each tick after the steps (`ScenePhysics::drawDebug`, `debug_view::drawWorld`) in the
 `physics` layer of its debug lines (see the debug lines of `doc/render-graph.md`), and clears the layer once no

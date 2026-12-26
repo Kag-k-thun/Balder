@@ -222,6 +222,17 @@ pub fn hitSignal(mut self)-> dmut &Signal!{f32} { alias self._hit }
 Its name in the scene files is the field or the method in kebab case, unless `name` gives one. What it gives (its
 payload) is the type of the signal: nothing for `Signal!{()}`, a number for `Signal!{f32}`.
 
+The nodes of Balder have signals too, connected in the same way, those of an actor over them included:
+
+| Nodes | Signal | Payload |
+|---|---|---|
+| sensor | `hit`, a body met | `SensorHit` |
+| body, character | `hit-by`, a sensor meeting it | `SensorHit` |
+| body, character | `contact-began`, `contact-stayed`, `contact-ended` | `&PhysicsBody3D` |
+
+A `SensorHit` tells the sensor, the body, the point, the normal and the direction (see *Sensors* in `doc/physics.md`). A
+signal of the class of one of these names hides it.
+
 ### `#[slot (name)]`, on a method: a slot
 
 A method taking the payload of the signals connected to it: `open (mut self)` takes the signals of no payload,
@@ -245,7 +256,7 @@ output (`.target/game-build.log`).
 - **The tab of the actor**, opened by *Edit the actor…* in the inspector, shows its properties in the section of its class
   (or of their groups), edited and undone as any other. The elements of a list are numbered rows, with buttons moving one up or down and removing it, and
   *Add* under them. The inspector shows the properties too while the scene is played, or with several actors selected.
-- **Connections**: the *Signals* panel, a tool of the right rail, has the connections of the actor selected. Choose a signal of the actor, an
+- **Connections**: the *Signals* panel, a tool of the right rail, has the connections of the node selected, an actor, a body or a sensor. Choose a signal of the node, an
   actor of the scene having a slot taking it, then the slot, and click *Connect*; pick a connection in the table and
   click *Remove the connection* to remove it. Select the lever, choose `pressed`, the door, `open`: once the game
   builds the scene, pressing the lever opens the door. Each change is undone as the others (Ctrl+Z).

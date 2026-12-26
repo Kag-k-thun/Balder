@@ -201,6 +201,13 @@ A **socket** (a marker of the purpose `socket`) right under a skinned mesh follo
 lists them, and *Add ▸ Socket* puts one under the skinned mesh selected. The nodes under the socket go with it: a sword in a hand, a hat on a head. Its transform is then the one from
 the joint, whose position and rotation it takes but not the scale: what is under it keeps the scale of the mesh.
 
+A **sensor** (`Sensor3D`, see *Sensors* in `doc/physics.md`) tells the bodies it meets, however fast it moves. *Add ▸ Sensor* puts
+one under the socket selected, for it to move with the joint, or in the scene otherwise; it is sized with the white
+squares of a volume. *Only during the event* lists the events of the clips above it that last, placed on their timeline:
+the sensor detects while a clip is in one of that name. Its wireframe is red while it detects, in the clip preview, and
+in the scene played once the overlays are shown. Its signal `hit`, and `hit-by` of the bodies, are connected in the panel
+of the signals.
+
 ## Project settings
 
 *Project → Settings…* (Ctrl+,) edits the settings of the project in a dialog (`ProjectSettingsDialog`,
@@ -468,7 +475,8 @@ clips at once: the game played signals them before they are saved.
   sphere or a capsule standing along Y, a part of the compound of the body over it, or turned into a trigger (see the
   physics bodies below):
   selected alone, a white square on each face drags the face along its normal, the opposite face staying where it is (a
-  sphere and the sides of a capsule growing about their centre).
+  sphere and the sides of a capsule growing about their centre). A *sensor* (`Sensor3D`) is a volume telling the bodies it
+  meets (see *Animated characters*), no part of a compound and not turned into a body.
 - **Physics bodies**: a *body* (`PhysicsBody3D`) is the parent of what it moves, the meshes under it drawing it: its
   collider is a box, a sphere, a capsule, a cylinder or a plane of its sizes, the hulls or the triangles of the model
   under it, or the compound of the volumes under it, each placed where it is (`PhysicsBody3D::reshape`, the shape
@@ -482,7 +490,7 @@ clips at once: the game played signals them before they are saved.
   world of the scene, hit by the picking and the queries, but a dynamic body stays where it is placed; the simulation is
   the play mode (BAL-134). After each change, a body of a compound takes the volumes under it again.
 - **Outline**: the nodes of the scene in their order, each after the icon of its kind (`editor/ui/icons`, coloured by
-  family: the meshes blue, the lights yellow, the markers green, the paths cyan, the volumes purple, the bodies and the
+  family: the meshes blue, the lights yellow, the markers green, the paths cyan, the volumes and the sensors purple, the bodies and the
   characters orange),
   a click selecting a node, Ctrl and Shift selecting several, Enter or a double click looking at it. It follows the selection of the viewport. The rows selected are dragged: onto
   a row, their nodes go under its node, after its children; between two rows, to that place, under the parent of the
@@ -578,7 +586,7 @@ clips at once: the game played signals them before they are saved.
   layer of the debug lines of the scene (*Show the hulls* hides them). The editor does not decompose the models: the
   export of a project decomposes the models of the dynamic bodies (see *Export*), the `decompose` tool any model; a model without hulls saved gives a body the hull
   of each of its parts (`MeshAsset.hulls`) (`HullsPanel`).
-- **Signals**: the *Signals* tool of the right rail shows the connections of the signals of the actor selected to the
+- **Signals**: the *Signals* tool of the right rail shows the connections of the signals of the node selected (an actor, a body, a sensor) to the
   slots of the actors of the scene (`ConnectionsPanel`, `Node3D.connections`), which the game makes as it builds the scene (`connectActors`), the editor
   only keeping them: a table of the connections (the signal, the actor receiving it, by its path, and its slot, an actor
   no longer in the scene told missing), *Remove the connection*, shown once one is picked in the table, removing it, and *Connect*
@@ -586,7 +594,7 @@ clips at once: the game played signals them before they are saved.
   that payload (the actor itself among them), and one of those slots. A connection made twice is refused.
 - **Menus**: *Scene* opens a new scene (Ctrl+N) or a scene file (Ctrl+O), each in a tab of its own, closes the tab
   shown (Ctrl+W), opens a new material or a material file in a tab of its own, saves the document shown (Ctrl+S) or saves it in another file (Ctrl+Shift+S), and goes back to the project manager,
-  *Add* adds a cube, a sphere, a plane (mesh nodes of the built-in meshes, drawn with the default material), a model read from a file (a mesh node of its mesh), an empty, a marker (a spawn point, a waypoint, a socket), a path of three points, a volume, a body (a static unit
+  *Add* adds a cube, a sphere, a plane (mesh nodes of the built-in meshes, drawn with the default material), a model read from a file (a mesh node of its mesh), an empty, a marker (a spawn point, a waypoint, a socket), a path of three points, a volume, a sensor (under the socket selected), a body (a static unit
   box), a character or a light where the centre of the viewport meets a surface (or at the point the camera looks at),
   a camera where the eye of the viewport stands, looking where it looks, a point to the path selected, or a body around
   each node selected, its kinds grouped in submenus opening as they are hovered (*Mesh*, *Light*, *Marker*, *Path*,
@@ -654,7 +662,7 @@ executed after commands undone drops them; an open starts the history again (`st
 | `WrapCommand` | nodes put under new bodies at their places, of shapes fitted to them, a volume turned into a trigger, the bodies selected | the nodes moved back to their parents, places and transforms, the bodies detached |
 | `DuplicateCommand` | copies of nodes beside them, sharing the geometry of their meshes, selected | detaching the copies |
 | `TuningCommand` | the values changed by hand while the scene was played, those checked, given to the nodes edited, the shapes of the bodies first | the values and the shapes before |
-| `ConnectionsCommand` | the connections of the signals of an actor, one made or removed in the panel of the signals | the connections before |
+| `ConnectionsCommand` | the connections of the signals of a node, one made or removed in the panel of the signals | the connections before |
 | `OpenCommand` | the nodes of the scene replaced by those of a scene file | attaching the nodes replaced again |
 
 ## Property schemas
@@ -733,7 +741,7 @@ node #0c203f1a-b872-4e76-b3e0-0c7c95e00c74 mesh "table" {
 ```
 
 A node is `node #<id> <kind> "<name>" { … }`, the kind being `empty`, `mesh`, `light`,
-`marker`, `path`, `path-point`, `volume`, `body`, `character` or `camera`, the points of a path being the `path-point` nodes
+`marker`, `path`, `path-point`, `volume`, `sensor`, `body`, `character` or `camera`, the points of a path being the `path-point` nodes
 under it, in their order, the parts of a compound body the `volume` nodes under it, or the type of an actor class
 (see `doc/actors.md`): its entries are its transform, its properties (`#[export]`) and the connections of its signals,
 `on-<signal>: #<id of the actor receiving it> <slot>;`, one line per connection:
@@ -744,6 +752,8 @@ node #22222222-2222-4222-8222-222222222222 lever "lever" {
     on-pressed: #11111111-1111-4111-8111-111111111111 open;
 }
 ```
+
+The sensors, the bodies and the characters have signals connected in the same way (see `doc/actors.md`).
 
 A node of a class the program does not know (a scene of a game opened in Balder's own editor) is kept as an
 `UnknownActor`, an empty of its transform, its other entries and its connections written back as they were read.
@@ -762,7 +772,8 @@ is the order of the nodes (`Node::getChildrenInOrder`), which the outline shows 
 | `purpose`, `tags` | marker | `generic`, `spawn`, `waypoint` or `socket`; strings (`tags: "enemy" "boss";`) |
 | `joint` | marker, `socket` | the name of the joint it follows, of the skinned mesh it is right under (`joint: "handslot.r";`) |
 | `curve`, `closed` | path | `catmull-rom` or `bezier`; whether the curve goes back to its first point (`false`) |
-| `shape`, `size`, `radius`, `height` | volume | `box`, `sphere` or `capsule`; the sides of a box, the radius of a sphere or a capsule, the height of a capsule, its caps included (only the entries of its shape are written) |
+| `shape`, `size`, `radius`, `height` | volume, sensor | `box`, `sphere` or `capsule`; the sides of a box, the radius of a sphere or a capsule, the height of a capsule, its caps included (only the entries of its shape are written) |
+| `active`, `event`, `once`, `triggers`, `mask` | sensor | whether it detects; the name of the event of the clips above it that it detects in, none for all the time; whether it meets a body once each time it starts detecting; whether it meets the triggers; the numbers of the layers it meets |
 | `shape`, `size`, `radius`, `height`, `model` | body | `box`, `sphere`, `capsule`, `cylinder`, `plane`, `hull`, `mesh` or `compound`; the sizes of its shape as a volume has them, the height of a cylinder too; the asset of the model of a hull or a mesh (`@<key>`, required by them, refused by the others) |
 | `motion`, `mass`, `friction`, `rolling-friction`, `spinning-friction`, `restitution`, `linear-damping`, `angular-damping`, `can-sleep`, `bullet`, `trigger` | body | `static`, `kinematic` or `dynamic`, then as `BodySettings` has them |
 | `layer`, `mask` | body, character | the numbers of the layers, 0 to 31 (`layer: 0 2;`), or `none` |
