@@ -153,9 +153,10 @@ The field is mutable, private ones included, of one of the types of the properti
 | `bool` | a box | `locked: true;` |
 | `u32` | a whole number (the 32 layers with `layers-> true`) | `keys: 2;` |
 | `[c8]` | a text (a file of the project with `asset-> true`, told, not edited) | `label: "north";` |
-| `[[c8]]` | texts, separated by spaces | `tags: "red" "big";` |
 | `Uuid` | told, not edited | `partner: #<id>;` |
 | an enum | a dropdown of its members | `opening: slide-up;` |
+| a structure (see `#[structure]`) | its fields, a row each | `swing: { clip: "chop"; speed: 1.2; };` |
+| a list `[T]` of any of these but a list | its elements, a row each, moved, removed and added | `tags: "red" "big";` |
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -172,6 +173,38 @@ The field is mutable, private ones included, of one of the types of the properti
 The default of a property is the value of the field in a node just built. The members of an enum are named in kebab
 case (`SLIDE_UP` is `slide-up`, labelled `Slide up`). A field of another type is refused at compilation (`a field
 tagged #[export] is a f32, a vec3, …`).
+
+### `#[structure]`, on a record: a value of several fields
+
+A record tagged `#[structure]`, built without argument, groups values that go together; its fields tagged `#[export]`
+are the ones the inspector edits and the scene files hold, of the types above but the path of a file (`asset`), with the
+same parameters (`group` and `set` apart). A property holds one, or a list of them:
+
+```
+#[structure]
+@data
+pub record ComboStep {
+
+    #[export]
+    pub let mut clip: [c8] = "chop";
+
+    #[export (min-> 0.0f, max-> 5.0f)]
+    pub let mut speed: f32 = 1.1f;
+}
+
+#[export (group-> "Attack")]
+pub let mut combo: [ComboStep] = copy [ComboStep(clip-> "slice"), ComboStep()];
+```
+
+A scene file writes each structure between braces, a field at its default left out: a field added to the record later
+takes its default in the scenes already saved.
+
+```
+    combo: { clip: "slice"; }
+           { speed: 1.4; };
+```
+
+The range, the colour and the angle given to the `#[export]` of a list are those of its elements.
 
 ### `#[emits (name)]`, on a field or a method: a signal
 
@@ -209,7 +242,8 @@ output (`.target/game-build.log`).
 - **Add** lists the classes by category, after the built-in kinds: *Add → Gameplay → Door* adds a door where a cube
   goes, its properties holding their defaults.
 - **The inspector** shows the properties of an actor in the section of its class (or of their groups), edited and
-  undone as any other.
+  undone as any other. The elements of a list are numbered rows, with buttons moving one up or down and removing it, and
+  *Add* under them; actors selected together have their list edited while they all hold the same one.
 - **Connections**: selected, an actor has a panel of the connections of its signals. Choose a signal of the actor, an
   actor of the scene having a slot taking it, then the slot, and click *Connect*; pick a connection in the table and
   click *Remove the connection* to remove it. Select the lever, choose `pressed`, the door, `open`: once the game

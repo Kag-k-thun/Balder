@@ -579,7 +579,7 @@ executed after commands undone drops them; an open starts the history again (`st
 Each node class declares its properties once, beside the class, in a `NodeSchema` (`balder::scene::property`), as
 the widgets declare their attributes in a `WidgetSchema`: `Light::schema()`, `Camera::schema()`... A property has the
 name of its entry in the scene files, a kind (a number, a vector, a colour, a boolean, a choice, a text, texts, an
-asset, a node, a count, the bits of the layers), a default, a getter and a setter (none for a property a node takes at
+asset, a node, a count, the bits of the layers, a list, a structure), a default, a getter and a setter (none for a property a node takes at
 its creation only: the file of a model, the projection of a camera, the shape of a body), a check telling why a node
 refuses a value, the label and the group of its row in the inspector, the range of its fields, and the condition under
 which it applies (the cone of a spot light, the sizes the shape of a volume uses). Every schema starts with the
@@ -601,6 +601,12 @@ PropertyValue::number(2.0f))`), the inspector builds its rows, and `PropertyComm
 scene files and the inspector take it with no other change but its kind (`description/kind.yr`). Two classes
 declaring a property of the same group and name share it (the radius of a body and of a character), the inspector
 showing it for nodes of both.
+
+The value of a list or of a structure holds others (`PropertyValue.items`), each described by a part of the property
+(`NodeProperty::parts`: the element of a list, the fields of a structure), and named by its address, `[2, 0]` being the
+first field of the third element (`PropertyValue::at`, `replacing`). The inspector adds the address to the key of the
+row (`Attack/combo|2|0`) and gives the whole value to one `PropertyCommand`, an edit of an element being undone as any
+other. Its rows are built again when the library of the game loads, with the properties of its actor classes.
 
 ## Scene files
 

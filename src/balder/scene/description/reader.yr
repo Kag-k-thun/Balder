@@ -292,17 +292,26 @@ pub record SceneReader {
     }
 
     /**
-     * @returns: the tokens of the value of an entry, up to the ';' closing it, consumed
+     * @returns: the tokens of the value of an entry, up to the ';' closing it, consumed, those of the fields of its
+     * structures between braces included
      * */
     fn readValues(mut self)-> [Token]
         throws SyntaxError
     {
         let mut values: [Token] = [];
+        let mut depth = 0us;
         loop {
             let tok = self._scanner:.next();
-            if tok.kind == TokenKind::DELIM && tok.text == ";" { break; }
-            if tok.kind == TokenKind::EOF || tok.kind == TokenKind::DELIM {
-                throw self._scanner.expected(tok, "a value or ';'");
+            if tok.kind == TokenKind::EOF { throw self._scanner.expected(tok, "a value or ';'"); }
+            if tok.kind == TokenKind::DELIM {
+                if tok.text == "{" {
+                    depth += 1us;
+                } else if depth == 0us {
+                    if tok.text == ";" { break; }
+                    throw self._scanner.expected(tok, "a value or ';'");
+                } else if tok.text == "}" {
+                    depth -= 1us;
+                }
             }
 
             values = values ~ [tok];
@@ -341,8 +350,9 @@ pub record SceneReader {
         }
 
         let p = if let Ok(p) = schema.property(key.text) { p } else {
-            if d.kind == NodeKind::ACTOR && !actorClass(d.className).hasValue && values.len != 0us {
-                node.description.entries ~= [(key.text, self._scanner.source(values[0].start, values[$ - 1us].end))];
+            if d.kind == NodeKind::ACTOR && !actorClass(d.className).hasValue {
+                let text = if values.len == 0us { "" } else { self._scanner.source(values[0].start, values[$ - 1us].end) };
+                node.description.entries ~= [(key.text, text)];
                 return;
             }
 
@@ -358,7 +368,7 @@ pub record SceneReader {
         } else if p.kind == PropertyKind::ASSETS {
             node.slots ~= [(p.name, self.slots(key, values))];
         } else {
-            node.description:.set(p.name, self.readValue(p, key, values));
+            node.description:.set(p.name, self:.readValue(p, key, values));
         }
     }
 
@@ -403,7 +413,7 @@ pub record SceneReader {
      * @returns: the value of an entry of a property, of the kind of the property, the angles of a property in degrees
      * read in radians
      * */
-    fn readValue(self, p: &NodeProperty, key: Token, values: [Token])-> PropertyValue
+    fn readValue(mut self, p: &NodeProperty, key: Token, values: [Token])-> PropertyValue
         throws SyntaxError
     {
         match p.kind {
@@ -420,10 +430,86 @@ pub record SceneReader {
             PropertyKind::NODE   => { return PropertyValue::node(self.readId(self.single(key, values), f"${key.text}, the id of a node, #<uuid>")); }
             PropertyKind::COUNT  => { return PropertyValue::count(self.count(key, values)); }
             PropertyKind::LAYERS => { return PropertyValue::layers(self.layers(key, values)); }
+            PropertyKind::LIST      => { return self:.list(p, key, values); }
+            PropertyKind::STRUCTURE => { return self:.structure(p, key, values); }
             _ => {}
         }
 
         PropertyValue::asset(self.asset(key, values))
+    }
+
+    /**
+     * @returns: the value of an entry of a list, its elements one after the other: a value each, three numbers for a
+     * vector, a block between braces for a structure
+     * */
+    fn list(mut self, p: &NodeProperty, key: Token, values: [Token])-> PropertyValue
+        throws SyntaxError
+    {
+        let element = p.parts()[0];
+        let mut items: [PropertyValue] = [];
+        let mut i = 0us;
+        while i < values.len {
+            let mut end = i + 1us;
+            if element.kind == PropertyKind::VECTOR || element.kind == PropertyKind::COLOR {
+                end = if i + 3us > values.len { values.len } else { i + 3us };
+            } else if element.kind == PropertyKind::STRUCTURE {
+                end = SceneReader::blockEnd(values, i);
+            }
+
+            items ~= [self:.readValue(element, key, values[i .. end])];
+            i = end;
+        }
+
+        PropertyValue::list(items)
+    }
+
+    /**
+     * @returns: the value of a structure, `{ name: value; … }`, its fields not given holding their defaults; a field it does
+     * not have is an error, dropped by a lenient reader
+     * */
+    fn structure(mut self, p: &NodeProperty, key: Token, values: [Token])-> PropertyValue
+        throws SyntaxError
+    {
+        let isBlock = values.len != 0us && values[0].kind == TokenKind::DELIM && values[0].text == "{";
+        if !isBlock || SceneReader::blockEnd(values, 0us) != values.len {
+            let at = if values.len == 0us { key } else { values[0] };
+            throw copy SyntaxError(f"${key.text} must be the fields of a structure, { name: value; }", at.line, at.col);
+        }
+
+        let fields = p.parts();
+        let mut res = PropertyValue::structure(copy [f.defaultValue for f in fields]);
+        let mut given: [[c8]] = [];
+        let mut i = 1us;
+        while i < values.len - 1us {
+            let name = values[i];
+            if name.kind != TokenKind::IDENT { throw self._scanner.expected(name, f"a field of ${key.text} or '}'"); }
+
+            let colon = values[i + 1us];
+            if colon.kind != TokenKind::DELIM || colon.text != ":" { throw self._scanner.expected(colon, "':'"); }
+            for g in given if g == name.text {
+                throw copy SyntaxError(f"field '${name.text}' given twice", name.line, name.col);
+            }
+
+            given ~= [name.text];
+            let end = SceneReader::valueEnd(values, i + 2us);
+            if end >= values.len - 1us { throw self._scanner.expected(values[$ - 1us], "a value or ';'"); }
+
+            let mut found = false;
+            for j, f in fields if f.name == name.text {
+                res = res.replacing(copy [j], self:.readValue(f, name, values[i + 2us .. end]));
+                found = true;
+            }
+
+            if !found {
+                let msg = f"${key.text} has no field '${name.text}'";
+                if !self._lenient { throw copy SyntaxError(msg, name.line, name.col); }
+                self._dropped ~= [msg];
+            }
+
+            i = end + 1us;
+        }
+
+        res
     }
 
     /**
@@ -728,6 +814,34 @@ record Asset {
  * */
 @companion
 mod SceneReader {
+
+    /**
+     * @returns: the place after the '}' closing the block a token opens, the place after the token when it opens none
+     * */
+    pub fn blockEnd(tokens: [Token], start: usize)-> usize {
+        let mut depth = 0us;
+        for i in start .. tokens.len {
+            if tokens[i].kind == TokenKind::DELIM && tokens[i].text == "{" { depth += 1us; }
+            if tokens[i].kind == TokenKind::DELIM && tokens[i].text == "}" { depth -= 1us; }
+            if depth == 0us { return i + 1us; }
+        }
+
+        tokens.len
+    }
+
+    /**
+     * @returns: the place of the ';' closing a value, those of the blocks it holds left aside, the number of tokens when
+     * none does
+     * */
+    pub fn valueEnd(tokens: [Token], start: usize)-> usize {
+        let mut i = start;
+        while i < tokens.len {
+            if tokens[i].kind == TokenKind::DELIM && tokens[i].text == ";" { return i; }
+            i = if tokens[i].kind == TokenKind::DELIM && tokens[i].text == "{" { SceneReader::blockEnd(tokens, i) } else { i + 1us };
+        }
+
+        tokens.len
+    }
 
     /**
      * Check that a node gives the properties its kind requires while they apply, and no asset it does not read
