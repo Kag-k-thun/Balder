@@ -420,6 +420,35 @@ The Scene3D drawing the scene captures the mouse while the scene has the focus, 
 camera of its scene, not to one watched through the editor camera; Escape gives it back, a click in the viewport gives it
 to the game again, and it is free while the game is paused.
 
+### The camera
+
+A **camera rig** (`CameraRig3D`, *Add ▸ Camera ▸ Camera rig* in the editor) holds a camera around a node: the character
+it is under, or the node picked in *Follows*. Nothing of it is a number to guess: the rig stands at the point it turns
+around, over the head of the character, and the first camera right under it stands at the end of the arm, behind, above
+or over a shoulder, both placed in the viewport. Its rotation is the one it starts from.
+
+While the scene is played, once the bodies of a tick are placed (`CameraRig3D::advance`), it turns by its four look
+actions, the keys and the sticks at a speed (*Stick speed*, degrees a second) and the mouse by an angle (*Mouse turn*,
+degrees for a unit of the screen), between *Lowest* and *Highest*; it goes where the node followed is, without turning
+with it; and a body between the point it turns around and the camera pulls the camera in at once, letting it back out
+slowly (*Return time*). The bodies of the node followed never do; those of the layers unchecked neither (the other
+characters, on a layer of their own). The times are those closing most of a gap, in seconds, 0 for none. A rig asks for
+the mouse as the scene starts (*Takes mouse*).
+
+The game drives the rest:
+
+```
+let forward = rig.yaw + atan2(walk.x, walk.y);                       // walk from the view
+if a:.pressed("lock") { rig:.lockClosest(alias foes, within-> 0.8f); } // the closest node to the middle of the view
+if a:.pressed("lock-right") { rig:.lockNext(alias foes, right-> true); }
+rig:.unlock();
+rig:.shake(0.02f, 0.3f);                                              // radians, seconds
+rig:.restart();                                                       // the character was sent elsewhere
+```
+
+Locked, the rig turns toward its node, the nodes it may be locked on being chosen by the game, and the lock ends when the
+node leaves the scene.
+
 ## Asking the runtime
 
 The game asks the program running it (the runtime, or the play mode of the editor) to play another scene of the project
