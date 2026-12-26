@@ -1046,7 +1046,7 @@ The attributes of a type are set in the block of a node, `max-length: 64;`, its 
 - **Attributes of the children:** none
 - **Signals:** `on-click` (u8), `on-focus`, `on-blur`, `on-change` (usize)
 - **States:** `hover`, `focus`, `pressed`
-- **Parts:** `label`, `popup`, `item` (states `hover`, `selected`), `scrollbar` (states `hover`, `pressed`)
+- **Parts:** `label`, `arrow`, `popup`, `item` (states `hover`, `selected`), `scrollbar` (states `hover`, `pressed`)
 - **Properties:** none
 
 ### `FloatingLayout`
