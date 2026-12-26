@@ -1,0 +1,245 @@
+/**
+ * The notes of a MIDI file (a standard MIDI file of format 0 or 1), in seconds
+ * */
+in midi;
+
+use balder::core::error;
+use balder::utils::path;
+
+use std::{algorithm::sorting, fs};
+
+/**
+ * The channel of the drums, the keys of its notes naming drums rather than pitches
+ * */
+pub def DRUMS = 9u32;
+
+/**
+ * A note of a MIDI file
+ * */
+@data
+pub record MidiNote {
+
+    // When it starts, in seconds
+    let mut time: f32 = 0.0f;
+
+    let mut channel: u32 = 0u32;
+
+    // The instrument of the channel as it starts, from 0 to 127 in the order of General MIDI
+    let mut program: u32 = 0u32;
+
+    // From 0 to 127, the A of 440 hertz being 69
+    let mut key: u32 = 0u32;
+}
+
+/**
+ * What a track asks for: a note, a change of instrument, or of tempo
+ * */
+enum EventKind : u32
+| TEMPO   = 0u32
+| PROGRAM = 1u32
+| NOTE    = 2u32
+| END     = 3u32;
+
+@data
+record MidiEvent {
+
+    // In ticks from the start of the file
+    let mut tick: u64 = 0u64;
+
+    let mut kind: EventKind = EventKind::NOTE;
+    let mut channel: u32 = 0u32;
+
+    // The key of a note, the instrument, or the microseconds of a quarter note
+    let mut value: u32 = 0u32;
+}
+
+/**
+ * @returns: true iif the bytes start as those of a MIDI file
+ * */
+pub fn isMidi(data: [u8])-> bool {
+    data.len > 14us && data[0us] == 0x4Du8 && data[1us] == 0x54u8 && data[2us] == 0x68u8 && data[3us] == 0x64u8
+}
+
+/**
+ * @returns: the bytes of a file
+ * @throws: BalderError when it cannot be read
+ * */
+pub fn bytesOf(path: [c8])-> [u8]
+    throws BalderError
+{
+    {
+        let dmut file = File::open(projectPath(path));
+        file:.readBytesAll()
+    } catch {
+        err => {
+            throw copy BalderError(f"Failed to read the tune ${path}: ${err}");
+        }
+    }
+}
+
+/**
+ * @returns: the notes of a MIDI file in the order they are played, and its duration in seconds
+ * @throws: BalderError when the file is cut short, or counts its time in frames
+ * */
+pub fn read(data: [u8])-> ([MidiNote], f32)
+    throws BalderError
+{
+    let dmut reader = copy MidiReader(data);
+    reader:.skip(10u32);
+    let tracks = reader:.number(2u32);
+    let division = reader:.number(2u32);
+    if division == 0u32 || division >= 0x8000u32 {
+        throw copy BalderError("The MIDI file counts its time in frames, only the ticks of a quarter note are read");
+    }
+
+    let mut read: [MidiEvent] = [];
+    for _ in 0u32 .. tracks {
+        if reader.isOver { break; }
+        read ~= reader:.track();
+    }
+
+    // the events of a tick in the order of their kinds: a note starts with the tempo and the instrument set with it
+    let dmut sorted = copy read;
+    sort(alias sorted, |a, b| => { a.tick < b.tick || (a.tick == b.tick && cast!u32(a.kind) < cast!u32(b.kind)) });
+
+    let dmut programs = copy [0u32 ; 16u32];
+    let mut notes: [MidiNote] = [];
+    let mut quarter = 500000u32;
+    let mut now = 0.0;
+    let mut last = 0u64;
+    for e in sorted {
+        now += cast!f64(e.tick - last) * cast!f64(quarter) / cast!f64(division) / 1000000.0;
+        last = e.tick;
+        match e.kind {
+            EventKind::TEMPO   => { quarter = e.value; }
+            EventKind::PROGRAM => { programs[e.channel] = e.value; }
+            EventKind::NOTE    => {
+                notes ~= [MidiNote(time-> cast!f32(now), channel-> e.channel, program-> programs[e.channel], key-> e.value)];
+            }
+            _ => {}
+        }
+    }
+
+    (notes, cast!f32(now))
+}
+
+/**
+ * The bytes of a MIDI file read one after the other
+ * */
+class MidiReader {
+
+    let _data: [u8];
+    let mut _at: usize = 0us;
+
+    pub self (data: [u8])
+        with _data = data
+    {}
+
+    /**
+     * @returns: true iif no byte is left
+     * */
+    @field
+    pub fn isOver(self)-> bool {
+        self._at >= self._data.len
+    }
+
+    /**
+     * @returns: the next byte
+     * */
+    pub fn byte(mut self)-> u32
+        throws BalderError
+    {
+        if self._at >= self._data.len { throw copy BalderError("The MIDI file is cut short"); }
+
+        let b = self._data[self._at];
+        self._at += 1us;
+        cast!u32(b)
+    }
+
+    pub fn skip(mut self, count: u32) {
+        self._at += cast!usize(count);
+    }
+
+    /**
+     * @returns: the number of the next bytes, the first weighing the most
+     * */
+    pub fn number(mut self, count: u32)-> u32
+        throws BalderError
+    {
+        let mut n = 0u32;
+        for _ in 0u32 .. count { n = (n << 8u32) | self:.byte(); }
+        n
+    }
+
+    /**
+     * @returns: the next number of a variable length, seven bits by byte
+     * */
+    pub fn length(mut self)-> u32
+        throws BalderError
+    {
+        let mut n = 0u32;
+        for _ in 0u32 .. 4u32 {
+            let b = self:.byte();
+            n = (n << 7u32) | (b & 127u32);
+            if b < 128u32 { return n; }
+        }
+
+        n
+    }
+
+    /**
+     * @returns: the events of the next track, none for a chunk that is not one
+     * */
+    pub fn track(mut self)-> [MidiEvent]
+        throws BalderError
+    {
+        let mut events: [MidiEvent] = [];
+        let kind = self:.number(4u32);
+        let size = self:.number(4u32);
+        let end = self._at + cast!usize(size);
+
+        // "MTrk"
+        if kind != 0x4D54726Bu32 {
+            self._at = end;
+            return events;
+        }
+
+        let mut tick = 0u64;
+        let mut status = 0u32;
+        while self._at < end {
+            tick += cast!u64(self:.length());
+
+            // a byte under 128 is already the data of an event of the last status
+            let mut first = self:.byte();
+            if first >= 128u32 {
+                status = first;
+                first = if status < 0xF0u32 { self:.byte() } else { 0u32 };
+            }
+
+            let channel = status & 15u32;
+            match status >> 4u32 {
+                15u32 => {
+                    let meta = if status == 0xFFu32 { self:.byte() } else { 0u32 };
+                    let count = self:.length();
+                    if meta == 0x51u32 && count == 3u32 {
+                        events ~= [MidiEvent(tick-> tick, kind-> EventKind::TEMPO, value-> self:.number(3u32))];
+                    } else {
+                        self:.skip(count);
+                    }
+                }
+                12u32 => { events ~= [MidiEvent(tick-> tick, kind-> EventKind::PROGRAM, channel-> channel, value-> first)]; }
+                13u32 => {}
+                9u32 => {
+                    // a note without velocity is the end of one
+                    if self:.byte() != 0u32 {
+                        events ~= [MidiEvent(tick-> tick, kind-> EventKind::NOTE, channel-> channel, value-> first)];
+                    }
+                }
+                _ => { self:.skip(1u32); }
+            }
+        }
+
+        self._at = end;
+        events ~ [MidiEvent(tick-> tick, kind-> EventKind::END)]
+    }
+}

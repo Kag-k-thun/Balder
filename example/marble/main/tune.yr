@@ -1,0 +1,213 @@
+/**
+ * The tune the machine plays, again and again: read from a MIDI file, or from a list of lanes (see
+ * res/config/marble_tune.toml)
+ * */
+in tune;
+
+use main::lane;
+
+use balder::core::error;
+use balder::utils::path;
+
+use std::{config, fs, math};
+
+/**
+ * The steps of a list of lanes, and the duration of one in seconds: an eighth note at 110 beats a minute
+ * */
+def STEPS = 64u32;
+def STEP = 0.2734375f;
+
+/**
+ * The silence after the last note of a MIDI file, in seconds
+ * */
+def REST = 1.5f;
+
+/**
+ * The words the voices of the lanes are written with in a file
+ * */
+enum VoiceWord
+| KICK  = ("kick", Voice::KICK)
+| SNARE = ("snare", Voice::SNARE)
+| HAT   = ("hat", Voice::HAT)
+| CRASH = ("crash", Voice::CRASH)
+| WOOD  = ("wood", Voice::WOOD)
+| BASS  = ("bass", Voice::BASS)
+| VIBES = ("vibes", Voice::VIBES)
+| BELL  = ("bell", Voice::BELL);
+
+/**
+ * How the machine plays a tune
+ * */
+@data
+pub record TuneSettings {
+
+    // The duration of a turn of the two wheels, in seconds
+    let mut turnTime: f32 = 12.0f;
+
+    // The time between two marbles of a lane, at least, in seconds: a lever falling back and taking the next one
+    let mut gap: f32 = 0.8f;
+
+    // The lanes at most, for a MIDI file
+    let mut lanes: u32 = 27u32;
+}
+
+/**
+ * What load read
+ * */
+class Loaded {
+    pub let mut lanes: [Lane] = [];
+    pub let mut duration: f32 = 0.0f;
+    pub let mut settings: TuneSettings = TuneSettings();
+
+    pub self () {}
+}
+
+lazy dmut __LOADED__ = copy Loaded();
+
+/**
+ * Read the tune of a file, the machine built from it afterwards
+ * @returns: a line telling what is played
+ * @throws: BalderError when the file is not a tune, or one the machine cannot play
+ * */
+pub fn load(path: [c8], settings: TuneSettings)-> [c8]
+    throws BalderError
+{
+    __LOADED__.settings = settings;
+    let data = midi::bytesOf(path);
+    if midi::isMidi(data) {
+        let (notes, duration) = midi::read(data);
+        let (lanes, played, asked) = arranger::arrange(arranger::orchestrate(notes), settings.gap, settings.lanes);
+        if lanes.len == 0us { throw copy BalderError(f"The MIDI file ${path} has no note"); }
+
+        __LOADED__.lanes = lanes;
+        __LOADED__.duration = duration + REST;
+        return f"${played} notes of ${asked} played on ${lanes.len} lanes, in ${cast!u32(duration)} seconds";
+    }
+
+    let lanes = lanesOf(path, settings.gap);
+    __LOADED__.lanes = lanes;
+    __LOADED__.duration = cast!f32(STEPS) * STEP;
+    f"${lanes.len} lanes, in ${cast!u32(__LOADED__.duration)} seconds"
+}
+
+/**
+ * @returns: the lanes of the machine, from its left to its right
+ * */
+pub fn lanes()-> [Lane] {
+    __LOADED__.lanes
+}
+
+/**
+ * @returns: the duration of a turn of the two wheels, in seconds
+ * */
+pub fn turnTime()-> f32 {
+    __LOADED__.settings.turnTime
+}
+
+/**
+ * @returns: the number of parts of a duration the tune is cut in before it starts again, the last one ending in silence
+ * */
+pub fn partsOf(duration: f32)-> u32 {
+    cast!u32(math::ceil(__LOADED__.duration / duration - 0.001f))
+}
+
+/**
+ * @returns: the most notes a lane plays in a time, in seconds
+ * */
+pub fn busiest(lane: u32, time: f32)-> u32 {
+    let times = lanes()[lane].times;
+    let mut most = 0u32;
+    let mut from = 0us;
+    for i in 0us .. times.len {
+        while times[i] - times[from] >= time { from += 1us; }
+        if cast!u32(i - from) + 1u32 > most { most = cast!u32(i - from) + 1u32; }
+    }
+
+    most
+}
+
+fn lanesOf(path: [c8], gap: f32)-> [Lane]
+    throws BalderError
+{
+    let cfg = {
+        toml::parse(readFile(projectPath(path)))
+    } catch {
+        err => {
+            throw copy BalderError(f"The tune ${path} is neither a MIDI file nor a list of lanes: ${err}");
+        }
+    };
+
+    let mut result: [Lane] = [];
+    if let Ok(tables: &Array) = cfg["lane"]? {
+        for t in tables[] {
+            result = result ~ [laneOf(t, path, gap)];
+        }
+    }
+
+    if result.len == 0us {
+        throw copy BalderError(f"The tune ${path} has no lane");
+    }
+
+    result
+}
+
+fn laneOf(table: &Config, path: [c8], gap: f32)-> Lane
+    throws BalderError
+{
+    let name = match table["name"]? {
+        Ok(Str(value-> n)) => { n }
+        _ => { throw copy BalderError(f"A lane of ${path} has no name"); }
+    };
+
+    let voice = voiceOf(table, name);
+    let pitch = match table["pitch"]? {
+        Ok(Float(value-> f)) => { cast!f32(f) }
+        Ok(Int(value-> i)) => { cast!f32(i) }
+        _ => { 0.0f }
+    };
+
+    if pitch <= 0.0f && (voice == Voice::BASS || voice == Voice::VIBES || voice == Voice::BELL) {
+        throw copy BalderError(f"The lane ${name} of ${path} needs a pitch, in hertz");
+    }
+
+    let mut times: [f32] = [];
+    if let Ok(numbers: &Array) = table["steps"]? {
+        for v in numbers[] {
+            match v {
+                Int(value-> i) => {
+                    if i < 0i64 || i >= cast!i64(STEPS) {
+                        throw copy BalderError(f"The step ${i} of the lane ${name} is not from 0 to ${STEPS - 1u32}");
+                    }
+
+                    times ~= [cast!f32(i) * STEP];
+                }
+                _ => { throw copy BalderError(f"The steps of the lane ${name} must be whole numbers"); }
+            }
+        }
+    }
+
+    if times.len == 0us { throw copy BalderError(f"The lane ${name} is never struck"); }
+
+    for i in 0us .. times.len {
+        let next = if i + 1us == times.len { times[0us] + cast!f32(STEPS) * STEP } else { times[i + 1us] };
+        if next < times[i] + gap {
+            throw copy BalderError(f"The lane ${name} is struck again less than ${gap} seconds after the step ${cast!u32(times[i] / STEP + 0.5f)}, give the note a second lane");
+        }
+    }
+
+    Lane(name, voice, pitch, times)
+}
+
+fn voiceOf(table: &Config, name: [c8])-> Voice
+    throws BalderError
+{
+    if let Ok(Str(value-> word)) = table["voice"]? {
+        cte for w in VoiceWord::__members__ {
+            if word == w._0 { return w._1; }
+        }
+
+        throw copy BalderError(f"The voice ${word} of the lane ${name} is not kick, snare, hat, crash, wood, bass, vibes nor bell");
+    }
+
+    throw copy BalderError(f"The lane ${name} has no voice");
+}
