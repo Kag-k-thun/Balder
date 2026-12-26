@@ -450,6 +450,51 @@ rig:.restart();                                                       // the cha
 Locked, the rig turns toward its node, the nodes it may be locked on being chosen by the game, and the lock ends when the
 node leaves the scene.
 
+### The interface over the scene
+
+An **interface layer** (`HudLayer`, *Add ▸ Interface layer* in the editor) draws a `.gui` file over the image of the
+scene while it is played: gauges, texts, buttons. Its look comes from the sheets the file names:
+
+```
+@style "hud.style";
+
+FloatingLayout .hud {
+    ProgressBar #health .health 100;
+    Label #hint .hint "";
+}
+```
+
+```
+.hud { width: 100%; height: 100%; }
+.health { left: 48; top: 48; width: 480; height: 22; }
+.hint { right: 48; bottom: 48; font-size: 32; }
+```
+
+A child of a `FloatingLayout` is anchored to the sides its style sets: `left` and `top` to a corner, `right` and
+`bottom` to the opposite one, two opposite sides stretching it.
+
+- **Sizes.** The pixels of the sheets are those of a screen of the size the layer is *made for*, 1920 by 1080 by default.
+  The whole layer, its fonts and its borders included, is scaled so that this screen fits in the image, whatever the
+  size of the window and the scale of the desktop. *Zoom* makes it larger or smaller, for a setting of the player.
+- **Sheets.** They style the widgets of the layer only, and the sheets of the interface around the scene (the editor) do
+  not reach them: a layer looks the same played in the editor and in the game. A widget given no colour is transparent.
+- **Mouse.** The scene takes the clicks and the cursor but over the widgets that use them (a button, a field, a widget
+  with a tooltip or whose click is listened to), and everywhere while it holds the mouse (`capturesMouse`).
+
+The nodes find the widgets by their ids once the scene is played, from its first tick on:
+
+```
+if let Ok(dmut hud: &HudLayer) = self:.getRoot():.find(Path("hud")) {
+    if let Ok(dmut bar: &ProgressBar) = hud:.find("health") { bar:.setValue(self.health); }
+}
+```
+
+An `on-…` attribute names a slot of the program, which a layer has none of: a node listens to the signals of the widgets
+it finds (`button:.clicked():.connect(…)`). `shown` hides a layer and keeps its widgets. Several layers are drawn in the
+order they enter the scene, the last one over the others, and leave it with the nodes they are under.
+
+An export ships the file with what it and its sheets name: the files they import, their fonts and their images.
+
 ## Asking the runtime
 
 The game asks the program running it (the runtime, or the play mode of the editor) to play another scene of the project
