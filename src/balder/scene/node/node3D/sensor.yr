@@ -1,0 +1,344 @@
+in sensor;
+
+use balder::core::application::signal;
+use balder::math::matrix;
+use balder::scene::node::node3D::{body, guide, icon, mesh_instance, sensor_hit, volume, volume_shape};
+use balder::scene::physics;
+use balder::scene::property::{group, kind, name_kind, name_source, node_schema, typed_property};
+
+/**
+ * A volume telling the bodies it meets, moved by the nodes it is under: the blade of a sword under the socket of a hand,
+ * the reach of a door, the line of a checkpoint
+ * @info:
+ * At each tick of its scene, once the bodies are placed, a sensor is swept from where it was at the last tick to where it
+ * is, turning on its way (see PhysicsWorld::sweep): it meets a body it went through between the two, however fast it goes.
+ * The bodies are taken where they are at the end of the tick, so one going through a sensor within a tick is not met. A
+ * sensor put elsewhere at once, rather than moved, is told so by restart.
+ *
+ * A sensor under a skinned mesh detects while the clips of the mesh are in an event that lasts, when it is given the name
+ * of one (see event), and all the time otherwise. It meets a body once each time it starts detecting, or each time the body
+ * comes back into it (see once). The signal hit is emitted on the sensor and hitBy on the body, each with both of them,
+ * the point and the direction.
+ *
+ * The bodies the sensor is under, and the others under the closest of them, are its own: it never meets them. The layers of
+ * the bodies it meets are those of its mask, and the triggers are met when they are asked for (see triggers): a trigger
+ * under a joint tells the part of a character that was met.
+ * @example:
+ * ```
+ * let dmut hand = copy Marker3D("hand", alias knight, purpose-> MarkerPurpose::SOCKET);
+ * hand.joint = "handslot.r";
+ * let dmut blade = copy Sensor3D("blade", alias hand, shape-> VolumeShape(VolumeKind::BOX, makeVec3(0.1f, 1.0f, 0.1f), 0.5f, 2.0f));
+ * blade.event = "swing";
+ * blade:.hit():.connect(alias box, &self:.onHit);
+ * ```
+ * */
+pub class Sensor3D over Volume3D {
+
+    // False for a sensor detecting nothing, whatever its event
+    let mut _active: bool = true;
+
+    // The name of the event of the clips it detects in, empty to detect all the time
+    let mut _event: [c8] = "";
+
+    // The layers of the bodies it meets, one bit by layer
+    let mut _mask: u32 = ALL_LAYERS;
+
+    // True when it meets the triggers too
+    let mut _triggers: bool = false;
+
+    // True when it meets a body once until it stops detecting, false for each time the body comes back into it
+    let mut _once: bool = true;
+
+    // Where it was at the last tick, none before the first one
+    let mut _last: (mat4)? = none;
+
+    // The bodies met since it started detecting, by their uniq id
+    let dmut _met: [usize => bool] = copy [];
+
+    // Emitted with each body it meets
+    let dmut _hit: &Signal!{SensorHit} = copy Signal!{SensorHit}();
+
+    /**
+     * @params:
+     *    - name: the name of the node
+     *    - parent: the node the sensor is attached to
+     *    - shape: the shape of the sensor, in the space of the node
+     * */
+    pub self (name: [c8], dmut parent: &Node, shape: VolumeShape = VolumeShape())
+        with super(name, alias parent, shape-> shape)
+    {}
+
+    pub over onEnter(mut self, dmut scene: &Scene) {
+        self:.restart();
+        scene:.registerSensor(alias self);
+    }
+
+    pub over onExit(mut self, dmut scene: &Scene) {
+        scene:.removeSensor(self);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GET/SET          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: false for a sensor detecting nothing, whatever its event
+     * */
+    @field
+    pub fn active(self)-> bool {
+        self._active
+    }
+
+    /**
+     * Let the sensor detect, meeting again the bodies it met, or detect nothing
+     * */
+    @field
+    pub fn active(mut self, active: bool) {
+        if active && !self._active { self._met = copy []; }
+        self._active = active;
+    }
+
+    /**
+     * @returns: the name of the event the sensor detects in, empty when it detects all the time
+     * */
+    @field
+    pub fn event(self)-> [c8] {
+        self._event
+    }
+
+    /**
+     * Make the sensor detect only while the clips of the closest skinned mesh above it are in an event of a name that
+     * lasts (see AnimationClip.addEvent), or all the time for an empty name
+     * */
+    @field
+    pub fn event(mut self, name: [c8]) {
+        self._event = name;
+    }
+
+    /**
+     * @returns: the layers of the bodies the sensor meets, one bit by layer
+     * */
+    @field
+    pub fn mask(self)-> u32 {
+        self._mask
+    }
+
+    /**
+     * Change the layers of the bodies the sensor meets, one bit by layer
+     * */
+    @field
+    pub fn mask(mut self, mask: u32) {
+        self._mask = mask;
+    }
+
+    /**
+     * @returns: true iif the sensor meets the triggers too
+     * */
+    @field
+    pub fn triggers(self)-> bool {
+        self._triggers
+    }
+
+    /**
+     * Make the sensor meet the triggers too, or the other bodies only
+     * */
+    @field
+    pub fn triggers(mut self, triggers: bool) {
+        self._triggers = triggers;
+    }
+
+    /**
+     * @returns: true iif the sensor meets a body once each time it starts detecting, false when it meets it each time the
+     * body comes back into it
+     * */
+    @field
+    pub fn once(self)-> bool {
+        self._once
+    }
+
+    /**
+     * Make the sensor meet a body once each time it starts detecting, or each time the body comes back into it
+     * */
+    @field
+    pub fn once(mut self, once: bool) {
+        self._once = once;
+    }
+
+    /**
+     * @returns: true iif the sensor detects: it is active, and the clips above it are in its event when it has one
+     * */
+    @field
+    pub fn detecting(self)-> bool {
+        if !self._active { return false; }
+        if self._event.len == 0us { return true; }
+        if let Ok(m) = self.mesh() { m.isWithin(self._event) } else { false }
+    }
+
+    /**
+     * @returns: the closest skinned mesh above the sensor, whose clips have its event, none when there is none
+     * */
+    pub fn mesh(self)-> (&MeshInstance3D)? {
+        let mut at = self._parent;
+        while let Ok(n) = at {
+            if let m: &MeshInstance3D = n {
+                if m.skeleton().hasValue { return m?; }
+            }
+
+            at = n.getParent();
+        }
+
+        none
+    }
+
+    /**
+     * @returns: true iif a body is one of the sensor: a body it is under, or a body under the closest of them
+     * */
+    pub fn owns(self, body: &PhysicsBody3D)-> bool {
+        let mut closest = true;
+        let mut at = self._parent;
+        while let Ok(n) = at {
+            if let b: &PhysicsBody3D = n {
+                if b.uid == body.uid || (closest && isUnder(body, b)) { return true; }
+                closest = false;
+            }
+
+            at = n.getParent();
+        }
+
+        false
+    }
+
+    /**
+     * Connect the signal emitted with each body the sensor meets
+     * */
+    pub fn hit(mut self)-> dmut &Signal!{SensorHit} {
+        alias self._hit
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          DETECTION          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Forget where the sensor was and the bodies it met: a sensor put elsewhere at once (a character sent to another
+     * place) meets nothing on the way
+     * */
+    pub fn restart(mut self) {
+        self._last = none;
+        self._met = copy [];
+    }
+
+    /**
+     * Follow the sensor to where it is at the end of a tick, the bodies it met forgotten when its event was entered again
+     * during the tick (see ScenePhysics::advance)
+     * @returns: where it was at the last tick, where it is for the first one
+     * */
+    pub fn follow(mut self)-> mat4 {
+        if self._event.len != 0us {
+            let entered = if let Ok(m) = self.mesh() { m.hasEntered(self._event) } else { false };
+            if entered { self._met = copy []; }
+        }
+
+        let from = if let Ok(m) = self._last { m } else { self.transformation };
+        self._last = self.transformation?;
+        from
+    }
+
+    /**
+     * Keep the bodies the sensor went through during a tick
+     * @params:
+     *    - bodies: the uniq ids of the bodies, those of the sensor left out
+     * @returns: for each of them, true iif it is met: neither met since the sensor started detecting, nor, when a body
+     * may be met again, during the last tick
+     * */
+    pub fn meet(mut self, bodies: [usize])-> [bool] {
+        let news = copy [!self._met[b].hasValue for b in bodies];
+        if !self._once { self._met = copy []; }
+        for b in bodies { self._met[b] = true; }
+
+        news
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          EDITOR          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the glyph of a sensor, waves from a point
+     * */
+    pub over editorIcon(self)-> (NodeIcon)? {
+        NodeIcon::sensor()?
+    }
+
+    /**
+     * @returns: the wireframe of the shape, in the world, told active while the sensor detects
+     * */
+    pub over editorWires(self)-> [NodeGuide] {
+        let active = self.detecting;
+        copy [NodeGuide(from-> w.from, to-> w.to, active-> active) for w in self._super_.editorWires()]
+    }
+
+}
+
+/**
+ * The properties of the sensors
+ * */
+pub mod Sensor3D {
+
+    /**
+     * The groups of the properties of a sensor, its sections of the inspector: when it detects and what, and the layers of
+     * the bodies it meets, folded at first
+     * */
+    pub def GROUP = "Sensor";
+    pub def LAYERS_GROUP = "Collision layers";
+
+    /**
+     * @returns: the schema of the sensors: their shape (see Volume3D::shapeProperties), when they detect and the bodies they
+     * meet
+     * */
+    pub fn schema()-> &NodeSchema {
+        copy NodeSchema("sensor", groups-> copy [PropertyGroup(name-> Volume3D::GROUP), PropertyGroup(name-> GROUP),
+                                                 PropertyGroup(name-> LAYERS_GROUP, folded-> true)],
+                        properties-> Volume3D::shapeProperties() ~ copy [
+            copy Property!{&Sensor3D, bool}("active", true, |dmut s| => s.active, set-> (|dmut s, a| => { s.active = a; })?,
+                                            label-> "Active", group-> GROUP),
+            copy Property!{&Sensor3D, [c8]}("event", "", |dmut s| => s.event, set-> (|dmut s, e| => { s.event = e; })?,
+                                            label-> "Only during the event", group-> GROUP,
+                                            names-> NameSource(kind-> NameKind::EVENT)?,
+                                            suits-> (|s| => s.mesh().hasValue)?),
+            copy Property!{&Sensor3D, bool}("once", true, |dmut s| => s.once, set-> (|dmut s, o| => { s.once = o; })?,
+                                            label-> "Meets a body once", group-> GROUP),
+            copy Property!{&Sensor3D, bool}("triggers", false, |dmut s| => s.triggers,
+                                            set-> (|dmut s, t| => { s.triggers = t; })?,
+                                            label-> "Meets the triggers too", group-> GROUP),
+            copy Property!{&Sensor3D, u32}("mask", ALL_LAYERS, |dmut s| => s.mask, set-> (|dmut s, m| => { s.mask = m; })?,
+                                           kind-> PropertyKind::LAYERS, label-> "Layers it meets", group-> LAYERS_GROUP)
+        ])
+    }
+
+}
+
+/**
+ * @returns: true iif a node is under another one
+ * */
+fn isUnder(node: &Node, above: &Node)-> bool {
+    let mut at = node.getParent();
+    while let Ok(n) = at {
+        if n.uid == above.uid { return true; }
+        at = n.getParent();
+    }
+
+    false
+}
