@@ -336,6 +336,23 @@ the assets, shared by every mesh node drawing it, so a change is seen at once in
   a normal map stored in sRGB, a grey metallic/roughness map, one file read as colours and as data, maps of different
   sizes), and the mesh nodes of the scenes opened drawing it, a row picked showing its scene and selecting it.
 
+An actor of a scene is a document too (`ActorDocument`), opened from the inspector, by the button of its head or by the
+row of one of its lists or structures, in a tab named after it: the actor editor (`ActorPanel`, `editor/ui/actor.gui`)
+takes the place of the panels of the scene, as the material editor does. It belongs to its scene: its changes are
+commands of the history of the scene, undone and saved with it, and it closes with the scene. The actor is looked for by
+its id: the tab of an actor removed says so until the removal is undone, and shows the node played while the scene is
+played, its changes tuning it as those of the inspector do.
+
+- **Preview.** A `Scene3D` of its own (`ActorPreview`) shows a copy of the actor and of the nodes under it, built from
+  their description as a scene played is, under studio lights, the eye turned as in the preview of a material (both are a
+  `StudioPreview`). A change of properties is made on the copy too, another one builds it again. Its first skinned mesh
+  plays its clips (`ClipPreview`, as in the inspector): one picked in the dropdown, or named by a property, the clip played
+  as it is chosen there or by the *Play* button beside it. The game does not run in the preview.
+- **Properties.** The rows of the inspector (`PropertyRows`), the sections of the class of the actor first, then those it
+  has of the engine, the elements of the lists and the fields of the structures a row each: *Add* puts an element at the
+  end of a list, `↑`, `↓` and `×` move it and remove it. A property referring to a node shows the scene to pick it, the tab
+  coming back once it is picked or Escape is pressed.
+
 ## Using it
 
 - **Grid**: a grid in metres lies on the ground (y = 0), a unit of the world being a metre: a line every step, every
@@ -517,6 +534,9 @@ the assets, shared by every mesh node drawing it, so a change is seen at once in
     or in the outline (`NodePicking`), the selection staying as it is, and Escape, or the field clicked again, cancels
     it. `→` goes to it, the file shown in the Files panel or the node selected, and `×` clears it. Each is a change
     undone as the others.
+  - *Lists and structures*: a property of an actor holding others is one row telling what it holds, the number of
+    elements of a list and the first field of each (`3: slice, stab, chop`), clicked to edit it in the tab of the actor
+    (see `ActorDocument`), which the button beside the loupe opens too.
   - *Filter*: the loupe of the head, or Ctrl+F, opens a filter under the head while a node is selected, its text
     focused; each key typed keeps the rows whose label, or the name of whose section, holds the text, whatever the case
     of its letters, a section named by it keeping all of its rows, and the panels below (*Materials*, *Convex hulls*,
@@ -650,7 +670,7 @@ showing it for nodes of both.
 
 The value of a list or of a structure holds others (`PropertyValue.items`), each described by a part of the property
 (`NodeProperty::parts`: the element of a list, the fields of a structure), and named by its address, `[2, 0]` being the
-first field of the third element (`PropertyValue::at`, `replacing`). The inspector adds the address to the key of the
+first field of the third element (`PropertyValue::at`, `replacing`). The tab of an actor adds the address to the key of the
 row (`Attack/combo|2|0`) and gives the whole value to one `PropertyCommand`, an edit of an element being undone as any
 other. Its rows are built again when the library of the game loads, with the properties of its actor classes.
 
