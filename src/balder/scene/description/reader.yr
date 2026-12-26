@@ -1,9 +1,10 @@
 in reader;
 
+use balder::core::error;
 use balder::math::{utils, vector};
 use balder::scene::node;
 use balder::scene::actors::{node_classes, node_connection};
-use balder::scene::asset::material_asset;
+use balder::scene::asset::{assets, material_asset};
 use balder::scene::description::{kind, node_description};
 use balder::scene::property::{choice, kind, node_property, node_schema, value};
 use balder::utils::{syntax, types};
@@ -20,9 +21,9 @@ pub def SCENE_VERSION = 2u32;
  * @info:
  * ```
  * file     = "scene" number ";" { asset | material | node } ;
- * asset    = "asset" key ( "mesh" | "material" ) string ";" ;
+ * asset    = "asset" key ( "mesh" | "material" | "animation" | "prefab" ) string ";" ;
  * material = "material" "#" uuid string "{" { entry } "}" ;
- * node     = "node" "#" uuid kind string "{" { entry } "}" ;
+ * node     = "node" "#" uuid ( kind | "@" key ) string "{" { entry } "}" ;
  * entry    = name ":" value { value } ";" ;
  * value    = number | name | string | "#" uuid | "@" key ;
  * ```
@@ -35,6 +36,9 @@ pub def SCENE_VERSION = 2u32;
  * properties and the connections of its signals, `on-<signal>: #<id> <slot> { #<id> <slot> } ;`. A node of a type no
  * class has is an actor of a class the program does not know (see UnknownActor): its transform is read, its other
  * entries kept as their text.
+ * A node naming the key of a prefab in the place of its kind is an instance of it (see PrefabAsset), the prefab declared
+ * before it: it has the values, the connections and the nodes of the prefab, its entries replacing the values, and all the
+ * connections of a signal (`on-<signal>: none;` for no connection); no node of the file is under it.
  * The blocks of the nodes are flat, each naming its parent by its id: they are put under their parents once every block
  * is read, in the order of the file among their siblings, so a block may come before the block of its parent. The
  * entries of a node are the properties of the schema of its kind (see schemaOf). The reader checks that the ids are
@@ -55,6 +59,9 @@ pub record SceneReader {
     // True iif what the class of an actor does not declare is dropped rather than refused
     let _lenient: bool;
 
+    // The paths of the files being read that hold this one, this one the last (see Assets::prefab)
+    let _within: [[c8]];
+
     // What a lenient reader dropped, in the order of the file
     let mut _dropped: [[c8]];
 
@@ -65,10 +72,13 @@ pub record SceneReader {
      * @params:
      *    - content: the content of the scene file
      *    - lenient: drop what the class of an actor does not declare rather than refuse it
+     *    - within: the paths of the files being read that hold this one, this one the last, none of them being a prefab
+     *              of the content
      * */
-    pub self (content: [c8], lenient: bool = false)
+    pub self (content: [c8], lenient: bool = false, within: [[c8]] = [])
         with _scanner = copy Scanner(content)
         , _lenient = lenient
+        , _within = within
         , _dropped = []
         , _materials = []
     {}
@@ -105,7 +115,7 @@ pub record SceneReader {
             if tok.kind == TokenKind::EOF { break; }
 
             if tok.kind == TokenKind::IDENT && tok.text == "node" {
-                nodes = nodes ~ [self:.readNode(tok)];
+                nodes = nodes ~ [self:.readNode(tok, assets)];
             } else if tok.kind == TokenKind::IDENT && tok.text == "asset" {
                 let asset = self:.readAsset();
                 for a in assets if a.key == asset.key {
@@ -133,7 +143,7 @@ pub record SceneReader {
         }
 
         SceneReader::checkConnections(nodes);
-        SceneReader::assemble(SceneReader::resolveAssets(nodes, assets, self._materials))
+        SceneReader::assemble(SceneReader::withShared(SceneReader::resolveAssets(nodes, assets, self._materials)))
     }
 
     /*!
@@ -176,8 +186,8 @@ pub record SceneReader {
         }
 
         let kind = self._scanner:.next();
-        if kind.kind != TokenKind::IDENT || (kind.text != "mesh" && kind.text != "material" && kind.text != "animation") {
-            throw self._scanner.expected(kind, "the kind of the asset, mesh, material or animation");
+        if kind.kind != TokenKind::IDENT || kind.text !in ["mesh", "material", "animation", "prefab"] {
+            throw self._scanner.expected(kind, "the kind of the asset, mesh, material, animation or prefab");
         }
 
         let path = self._scanner:.next();
@@ -234,21 +244,24 @@ pub record SceneReader {
     }
 
     /**
-     * Read the block of a node after its keyword, `node #<id> <kind> "<name>" { <entries> }`
+     * Read the block of a node after its keyword, `node #<id> <kind> "<name>" { <entries> }`, or of an instance of a
+     * prefab, `node #<id> @<key> "<name>" { <entries> }`
      * @params:
      *    - at: the keyword, where the node is
+     *    - assets: the assets declared before it
      * */
-    fn readNode(mut self, at: Token)-> FlatNode
+    fn readNode(mut self, at: Token, assets: [Asset])-> FlatNode
         throws SyntaxError
     {
         let id = self.readId(self._scanner:.next(), "the id of the node, #<uuid>");
 
         let kindTok = self._scanner:.next();
-        if kindTok.kind != TokenKind::IDENT {
-            throw self._scanner.expected(kindTok, "the kind of the node, empty, mesh, light, marker, path, path-point, volume, sensor, body, character, camera, or the type of an actor class");
+        let isInstance = kindTok.kind == TokenKind::DIRECTIVE;
+        if kindTok.kind != TokenKind::IDENT && !isInstance {
+            throw self._scanner.expected(kindTok, "the kind of the node, empty, mesh, light, marker, path, path-point, volume, sensor, body, character, camera, the type of an actor class, or a prefab, @<key>");
         }
 
-        if let Ok(former) = formerKind(kindTok.text) {
+        if let Ok(former) = formerKind(kindTok.text) && !isInstance {
             throw copy SyntaxError(former, kindTok.line, kindTok.col);
         }
 
@@ -261,13 +274,14 @@ pub record SceneReader {
             throw copy SyntaxError(f"node name '${nameTok.text}', empty or holding a '/'", nameTok.line, nameTok.col);
         }
 
-        let mut d = if let Ok(k) = kindNamed(kindTok.text) { NodeDescription(nameTok.text, k) } else {
+        let mut d = if isInstance { self.instanceOf(kindTok, assets, id, nameTok.text) } else if let Ok(k) = kindNamed(kindTok.text) { NodeDescription(nameTok.text, k) } else {
             NodeDescription::actor(nameTok.text, kindTok.text)
         };
         d.id = id;
 
         let schema = d.schema();
         let mut node = FlatNode(d, at.line, at.col);
+        node.description.connections = [];
         let mut given: [[c8]] = [];
         self._scanner:.expect("{");
         loop {
@@ -289,6 +303,26 @@ pub record SceneReader {
 
         SceneReader::checkGiven(node, schema, given);
         node
+    }
+
+    /**
+     * @returns: an instance of the prefab a token names, `@<key>`, holding the values, the connections and the nodes of the
+     * prefab
+     * @throws:
+     *    - &SyntaxError: at the token, if no prefab of that key is declared before it, or if its file cannot be read
+     * */
+    fn instanceOf(self, tok: Token, assets: [Asset], id: Uuid, name: [c8])-> NodeDescription
+        throws SyntaxError
+    {
+        for a in assets if a.key == tok.text && a.kind == "prefab" {
+            {
+                return Assets::prefab(a.path, lenient-> self._lenient, within-> self._within).instance(id, name);
+            } catch {
+                err: &BalderError => { throw copy SyntaxError(err.msg, tok.line, tok.col); }
+            }
+        }
+
+        throw copy SyntaxError(f"'${name}' is an instance of the prefab '${tok.text}', not declared before it", tok.line, tok.col);
     }
 
     /**
@@ -352,7 +386,9 @@ pub record SceneReader {
         let p = if let Ok(p) = schema.property(key.text) { p } else {
             if d.kind == NodeKind::ACTOR && !actorClass(d.className).hasValue {
                 let text = if values.len == 0us { "" } else { self._scanner.source(values[0].start, values[$ - 1us].end) };
-                node.description.entries ~= [(key.text, text)];
+                let mut entries: [([c8], [c8])] = [];
+                for e in d.entries if e._0 != key.text { entries ~= [e]; }
+                node.description.entries = entries ~ [(key.text, text)];
                 return;
             }
 
@@ -374,7 +410,7 @@ pub record SceneReader {
 
     /**
      * Read the connections of a signal of a node, `on-pressed: #<id> open #<id> unlock;`, a signal its class has (any
-     * signal for a class the program does not know)
+     * signal for a class the program does not know), or none for an instance dropping those of its prefab
      * */
     fn readConnections(mut self, ref mut node: FlatNode, key: Token, values: [Token])
         throws SyntaxError
@@ -393,6 +429,8 @@ pub record SceneReader {
             }
         }
 
+        node.connected ~= [signal];
+        if values.len == 1us && SceneReader::isNone(values[0]) { return; }
         if values.len == 0us || values.len % 2us != 0us {
             throw copy SyntaxError(f"${key.text} must be the nodes and the slots it is connected to, #<uuid> <slot>", key.line, key.col);
         }
@@ -427,7 +465,10 @@ pub record SceneReader {
             PropertyKind::CHOICE => { return PropertyValue::choice(self.choice(p, key, values)); }
             PropertyKind::STRING => { return PropertyValue::text(self.string(key, values)); }
             PropertyKind::TEXTS  => { return PropertyValue::texts(self.strings(key, values)); }
-            PropertyKind::NODE   => { return PropertyValue::node(self.readId(self.single(key, values), f"${key.text}, the id of a node, #<uuid>")); }
+            PropertyKind::NODE   => {
+                if values.len == 1us && SceneReader::isNone(values[0]) { return PropertyValue::node(Uuid::nil()); }
+                return PropertyValue::node(self.readId(self.single(key, values), f"${key.text}, the id of a node, #<uuid>, or none"));
+            }
             PropertyKind::COUNT  => { return PropertyValue::count(self.count(key, values)); }
             PropertyKind::LAYERS => { return PropertyValue::layers(self.layers(key, values)); }
             PropertyKind::LIST      => { return self:.list(p, key, values); }
@@ -569,14 +610,15 @@ pub record SceneReader {
     }
 
     /**
-     * @returns: the key of the asset of an entry, @<key>
+     * @returns: the key of the asset of an entry, @<key>, empty for none
      * */
     fn asset(self, key: Token, values: [Token])-> [c8]
         throws SyntaxError
     {
         let tok = self.single(key, values);
+        if SceneReader::isNone(tok) { return ""; }
         if tok.kind != TokenKind::DIRECTIVE {
-            throw copy SyntaxError(f"${key.text} must be an asset, @<key>", tok.line, tok.col);
+            throw copy SyntaxError(f"${key.text} must be an asset, @<key>, or none", tok.line, tok.col);
         }
 
         tok.text
@@ -768,6 +810,10 @@ record FlatNode {
     // The properties of the kind ASSETS the block gives, each with its slots (see SceneReader::slots)
     pub let mut slots: [([c8], [[c8]])];
 
+    // The connections of the prefab of an instance, and the signals whose connections the block gives in their place
+    pub let mut shared: [NodeConnection];
+    pub let mut connected: [[c8]];
+
     // The place of the block, quoted in the errors
     pub let mut line: usize;
     pub let mut col: usize;
@@ -780,6 +826,8 @@ record FlatNode {
         , parent = none
         , assets = []
         , slots = []
+        , shared = description.connections
+        , connected = []
         , line = line
         , col = col
         , connectedAt = []
@@ -795,7 +843,7 @@ record Asset {
     // The key the nodes name it by, after a '@'
     pub let key: [c8];
 
-    // The kind of the asset, mesh, material or animation
+    // The kind of the asset, mesh, material, animation or prefab
     pub let kind: [c8];
 
     // The path of the asset
@@ -814,6 +862,50 @@ record Asset {
  * */
 @companion
 mod SceneReader {
+
+    /**
+     * @returns: true iif a token is the name none, the value of an entry naming nothing
+     * */
+    pub fn isNone(tok: Token)-> bool {
+        tok.kind == TokenKind::IDENT && tok.text == "none"
+    }
+
+    /**
+     * @returns: nodes and the nodes of the instances among them, with the place of the block giving each
+     * */
+    pub fn described(nodes: [FlatNode])-> [(NodeDescription, usize, usize)] {
+        let mut res: [(NodeDescription, usize, usize)] = [];
+        for n in nodes {
+            let mut left = copy [n.description];
+            while left.len != 0us {
+                let mut under: [NodeDescription] = [];
+                for d in left {
+                    res ~= [(d, n.line, n.col)];
+                    under ~= d.children;
+                }
+
+                left = under;
+            }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the nodes, each instance having the connections of its prefab for the signals its block does not give
+     * */
+    pub fn withShared(nodes: [FlatNode])-> [FlatNode] {
+        let mut res: [FlatNode] = [];
+        for n in nodes {
+            let mut r = n;
+            let mut kept: [NodeConnection] = [];
+            for c in n.shared if c.signal !in n.connected { kept ~= [c]; }
+            r.description.connections = kept ~ n.description.connections;
+            res ~= [r];
+        }
+
+        res
+    }
 
     /**
      * @returns: the place after the '}' closing the block a token opens, the place after the token when it opens none
@@ -863,7 +955,7 @@ mod SceneReader {
 
             let applies = d.applies(p);
             let shaped = if let Ok(c) = p.condition { f" of ${SceneReader::article(d.value(c.property).text)} ${c.property}" } else { "" };
-            if p.required && applies && !isGiven {
+            if p.required && applies && !isGiven && d.prefab.len == 0us {
                 throw copy SyntaxError(f"${what}${shaped} without a ${p.name}", node.line, node.col);
             }
 
@@ -890,7 +982,8 @@ mod SceneReader {
         for n in nodes {
             let mut r = n;
             for named in n.assets {
-                r.description:.set(named._0, PropertyValue::asset(SceneReader::pathOf(n, named._0, "@" ~ named._1, assets, materials)));
+                let key = if (named._1).len == 0us { "" } else { "@" ~ named._1 };
+                r.description:.set(named._0, PropertyValue::asset(SceneReader::pathOf(n, named._0, key, assets, materials)));
             }
 
             for named in n.slots {
@@ -921,6 +1014,10 @@ mod SceneReader {
         if named == "" { return ""; }
         if MaterialAsset::isLocalPath(named) {
             for m in materials if m.path == named { return named; }
+            if n.description.prefab.len != 0us {
+                for m in SceneReader::materialsOf(n.description.prefab) if m.path == named { return named; }
+            }
+
             throw copy SyntaxError(f"${what} names the material #${named[MaterialAsset::LOCAL_PREFIX.len .. $]}, not in the file", n.line, n.col);
         }
 
@@ -938,6 +1035,13 @@ mod SceneReader {
     }
 
     /**
+     * @returns: the materials local to the file of a prefab, already read
+     * */
+    fn materialsOf(prefab: [c8])-> [&MaterialAsset] {
+        if let Ok(p) = Assets::prefab(prefab)? { p.materials } else { [] }
+    }
+
+    /**
      * Check that one node at most has each unique property true: one active camera, an actor over a camera counted
      * @throws:
      *    - &SyntaxError: at the second node having one
@@ -946,16 +1050,17 @@ mod SceneReader {
         throws SyntaxError
     {
         let dmut first: [[c8] => [c8]] = copy [];
-        for n in nodes {
-            let kind = n.description.typeName();
-            for p in n.description.schema().properties if p.unique && n.description.value(p.name).flag {
+        for given in SceneReader::described(nodes) {
+            let (d, line, col) = given;
+            let kind = d.typeName();
+            for p in d.schema().properties if p.unique && d.value(p.name).flag {
                 let key = p.key();
                 if let Ok(other) = first[key] {
-                    throw copy SyntaxError(f"${kind} '${n.description.name}' is ${p.name}, and so is ${other}: one ${kind} of a scene at most is ${p.name}",
-                                           n.line, n.col);
+                    throw copy SyntaxError(f"${kind} '${d.name}' is ${p.name}, and so is ${other}: one ${kind} of a scene at most is ${p.name}",
+                                           line, col);
                 }
 
-                first[key] = f"${kind} '${n.description.name}'";
+                first[key] = f"${kind} '${d.name}'";
             }
         }
     }
@@ -973,7 +1078,7 @@ mod SceneReader {
         let index = SceneReader::indexOf(nodes);
         for n in nodes {
             for i in 0us .. n.description.connections.len {
-                if let Ok(err) = SceneReader::connectionError(nodes, index, n, i) { throw err; }
+                if let Ok(err) = SceneReader::connectionError(index, n, i) { throw err; }
             }
         }
     }
@@ -991,7 +1096,7 @@ mod SceneReader {
             kept.description.connections = [];
             kept.connectedAt = [];
             for i, c in n.description.connections {
-                if let Ok(err) = SceneReader::connectionError(nodes, index, n, i) {
+                if let Ok(err) = SceneReader::connectionError(index, n, i) {
                     dropped ~= [err.msg];
                 } else {
                     kept.description.connections ~= [c];
@@ -1006,26 +1111,26 @@ mod SceneReader {
     }
 
     /**
-     * @returns: the indexes of the nodes by their ids
+     * @returns: the nodes, and those of the instances among them, by their ids
      * */
-    pub fn indexOf(nodes: [FlatNode])-> [Uuid => usize] {
-        let dmut index: [Uuid => usize] = copy [];
-        for i, n in nodes { index[n.description.id] = i; }
+    pub fn indexOf(nodes: [FlatNode])-> [Uuid => NodeDescription] {
+        let dmut index: [Uuid => NodeDescription] = copy [];
+        for d in SceneReader::described(nodes) { index[(d._0).id] = d._0; }
         index
     }
 
     /**
      * @returns: why a connection of a node is refused (see checkConnections), at its slot, none when it is not
      * @params:
-     *    - index: the indexes of the nodes by their ids
+     *    - index: the nodes by their ids (see indexOf)
      *    - i: the index of the connection among those of the node
      * */
-    pub fn connectionError(nodes: [FlatNode], index: [Uuid => usize], n: FlatNode, i: usize)-> (&SyntaxError)? {
+    pub fn connectionError(index: [Uuid => NodeDescription], n: FlatNode, i: usize)-> (&SyntaxError)? {
         let d = n.description;
         let c = d.connections[i];
         let at = n.connectedAt[i];
         let what = f"${d.typeName()} '${d.name}'";
-        let t = if let Ok(j) = index[c.target] { nodes[j].description } else {
+        let t = if let Ok(named) = index[c.target] { named } else {
             return (copy SyntaxError(f"${what} connects ${c.signal} to #${c.target}, no node of the file", at._0, at._1))?;
         };
 
@@ -1056,19 +1161,21 @@ mod SceneReader {
      * Put each node under its parent
      * @returns: the nodes under the root, in the order of the file, each with the nodes under it in that order
      * @throws:
-     *    - &SyntaxError: if two nodes have the same id, a node names a parent that is not in the file, or a node is under
-     *                    itself
+     *    - &SyntaxError: if two nodes have the same id, a node names a parent that is not in the file or an instance of a
+     *                    prefab, or a node is under itself
      * */
     pub fn assemble(nodes: [FlatNode])-> [NodeDescription]
         throws SyntaxError
     {
         let dmut index: [Uuid => usize] = copy [];
         for i, n in nodes {
-            if index[n.description.id].hasValue {
-                throw copy SyntaxError(f"id #${n.description.id} given to two nodes", n.line, n.col);
-            }
-
             index[n.description.id] = i;
+        }
+
+        let dmut ids: [Uuid => ()] = copy [];
+        for d in SceneReader::described(nodes) {
+            if ids[(d._0).id].hasValue { throw copy SyntaxError(f"id #${(d._0).id} given to two nodes", d._1, d._2); }
+            ids[(d._0).id] = ();
         }
 
         let dmut children: [usize => [usize]] = copy [];
@@ -1076,6 +1183,11 @@ mod SceneReader {
         for i, n in nodes {
             if let Ok(p) = n.parent {
                 if let Ok(j) = index[p] {
+                    if nodes[j].description.prefab.len != 0us {
+                        throw copy SyntaxError(f"${n.description.typeName()} '${n.description.name}' is under '${nodes[j].description.name}', an instance of ${nodes[j].description.prefab}, which has the nodes of its prefab",
+                                               n.line, n.col);
+                    }
+
                     children[j] = SceneReader::under(children, j) ~ [i];
                 } else {
                     throw copy SyntaxError(f"${n.description.typeName()} '${n.description.name}' is under #${p}, no node of the file", n.line, n.col);
@@ -1113,7 +1225,7 @@ mod SceneReader {
             under = under ~ [SceneReader::build(nodes, children, c, ref placed)];
         }
 
-        d.children = under;
+        if d.prefab.len == 0us { d.children = under; }
         d
     }
 
