@@ -795,7 +795,7 @@ the schema of its kind, those that do not apply (the cone of a point light, the 
 of a body that is not dynamic) and those holding their default left out; each number the shortest decimal reading back
 the same float. A scene
 started from a template (the main scene of a new project, see `ProjectTemplate`) gives its nodes and its local materials
-ids of their own (`SceneDescription.withoutIds`).
+ids of their own (`SceneDescription.withNewIds`).
 
 The file is the source of a scene, the one edited and versioned; the game will load a binary file cooked from it
 (BAL-187).
