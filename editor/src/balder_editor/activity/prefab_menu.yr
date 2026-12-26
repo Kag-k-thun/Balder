@@ -1,0 +1,179 @@
+in prefab_menu;
+
+use balder_editor::{editor, naming};
+use balder_editor::activity::{documents, editor_context, file_choice, instance_update};
+use balder_editor::command::{refusal, replace};
+use balder::core::application::signal;
+use balder::core::error;
+use balder::interface::dialog;
+use balder::interface::loader::registry::behaviors;
+use balder::scene::asset::assets;
+use balder::scene::description;
+use balder::scene::description::node_description;
+use balder::scene::edit::prefab_extraction;
+use balder::scene::node::node3D;
+use balder::utils::{log, path};
+
+use std::fs;
+
+use ::sdl3::mouse;
+
+/**
+ * The items of the Edit menu making the prefabs, mounted under the behavior 'prefab': the node selected saved in a file of
+ * its own, an instance of it taking its place, the prefab of an instance opened in a tab, and an instance unpacked into
+ * nodes of the scene
+ * */
+#[behavior]
+pub class PrefabMenu over Behavior {
+
+    // What the behaviors of the editor share
+    let dmut _ctx: &EditorContext;
+
+    // The documents opened, the prefabs among them
+    let dmut _docs: &Documents;
+
+    // The files of the prefabs, scene files, the dialogs starting from the directory of the one chosen last
+    let dmut _files: &FileChoice = copy FileChoice(copy ["scene"], "prefabs");
+
+    // The node to save as a prefab while its file is asked for
+    let dmut _saved: (&Node3D)? = none;
+
+    /**
+     * @params:
+     *    - ctx: what the behaviors of the editor share
+     *    - docs: the documents opened
+     * */
+    pub self (dmut ctx: &EditorContext, dmut docs: &Documents)
+        with _ctx = alias ctx
+        , _docs = alias docs
+    {}
+
+    #[slot (name-> "save")]
+    fn onSaveClicked(mut self, b: u8) {
+        if b == SDL_BUTTON_LEFT { self:.askFile(); }
+    }
+
+    #[slot (name-> "open")]
+    fn onOpenClicked(mut self, b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+        if let Ok(dmut n) = alias self:.selected() {
+            let path = prefabOf(n);
+            if path.len == 0us { self._ctx:.setStatus(f"${n.name.file()} is not an instance of a prefab"); } else { self:.openPrefab(path); }
+        }
+    }
+
+    #[slot (name-> "unpack")]
+    fn onUnpackClicked(mut self, b: u8) {
+        if b == SDL_BUTTON_LEFT { self:.unpack(); }
+    }
+
+    /**
+     * Open a prefab in a tab, as a scene, or show its tab when it is open
+     * */
+    pub fn openPrefab(mut self, path: [c8]) {
+        self._docs:.openScene(path);
+    }
+
+    /**
+     * @returns: the only node selected, none otherwise, the status bar telling to select one
+     * */
+    fn selected(mut self)-> dmut (&Node3D)? {
+        let dmut nodes = alias self._ctx:.selectedNodes();
+        if nodes.len == 1us { return (alias nodes[0])?; }
+
+        self._ctx:.setStatus("Select one node");
+        none
+    }
+
+    /**
+     * Ask for the file to save the node selected in as a prefab
+     * */
+    fn askFile(mut self) {
+        let dmut n = if let Ok(dmut n) = alias self:.selected() { alias n } else { return; };
+        let refused = changeRefusal(n);
+        if refused.len != 0us {
+            self._ctx:.setStatus(refused);
+            return;
+        }
+
+        if let Ok(e) = self._ctx.editor && e.played {
+            self._ctx:.setStatus(SceneEditor::PLAYED);
+            return;
+        }
+
+        self._saved = (alias n)?;
+        self._ctx:.choose(alias self._files, FileDialogMode::SAVE, "Save as a prefab", &self:.onFileChosen, name-> f"${n.name.file()}.scene");
+    }
+
+    fn onFileChosen(mut self, path: ([c8])?) {
+        let dmut n = if let Ok(dmut n) = alias self._saved { alias n } else { return; };
+        self._saved = none;
+        if let Ok(p) = path { self:.savePrefab(alias n, qualifiedPath(self._files.withExtension(p))); }
+    }
+
+    /**
+     * Save a node as a prefab, with the nodes under it, an instance of it taking its place, in one change; the file of a
+     * prefab instanced in the other tabs is replaced, their instances updated
+     * @params:
+     *    - path: the path of the file, replaced when there is one
+     * */
+    pub fn savePrefab(mut self, dmut node: &Node3D, path: [c8]) {
+        let dmut e = if let Ok(dmut e) = alias self._ctx.editor { alias e } else { return; };
+        let file = Path(path).file();
+        if path == e.document.path {
+            self._ctx:.setStatus(f"${file} is the scene shown: save the prefab in another file");
+            return;
+        }
+
+        if holdsInstanceOf(alias e:.editedRoot(), path) {
+            self._ctx:.setStatus(f"The scene holds instances of ${file}: save the prefab in another file, or open it to change it");
+            return;
+        }
+
+        for d in self._docs:.scenes() if d.path == path {
+            self._ctx:.setStatus(f"${file} is open in another tab: close it, or save the prefab in another file");
+            return;
+        }
+
+        {
+            let extraction = copy PrefabExtraction(alias node);
+            let dmut update = copy InstanceUpdate(alias self._ctx, alias self._docs, path);
+            extraction.file.save(path);
+            update:.finish();
+
+            let instance = extraction.instanceOf(Assets::prefab(path));
+            self._ctx:.run(copy ReplaceCommand(alias node, copy SceneDescription(copy [instance]), f"Saved ${node.name.file()} as the prefab ${file}"));
+        } catch {
+            err: &BalderError => {
+                log::error #("Editor", "Failed to save the prefab", err);
+                self._ctx:.setStatus(err.msg);
+            }
+        }
+    }
+
+    /**
+     * Make the nodes of the instance selected nodes of the scene, the instances under it staying instances, the materials
+     * local to the file of the prefab copied into the scene
+     * */
+    pub fn unpack(mut self) {
+        let dmut n = if let Ok(dmut n) = alias self:.selected() { alias n } else { return; };
+        if n.prefab.len == 0us {
+            self._ctx:.setStatus(f"${n.name.file()} is not an instance of a prefab");
+            return;
+        }
+
+        {
+            let prefab = Assets::prefab(n.prefab);
+            let mut d = NodeDescription(alias n);
+            d.prefab = "";
+            let own = (copy SceneDescription(copy [d], materials-> prefab.materials)).withNewMaterials();
+            self._ctx:.run(copy ReplaceCommand(alias n, own, f"Unpacked ${n.name.file()}, an instance of ${Path(prefab.path).file()}"));
+        } catch {
+            err: &BalderError => {
+                log::error #("Editor", "Failed to unpack the instance", err);
+                self._ctx:.setStatus(err.msg);
+            }
+        }
+    }
+
+}
