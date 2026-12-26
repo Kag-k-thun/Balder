@@ -1,0 +1,689 @@
+in activity;
+
+use main::{bar, gear, lane, mesh_builder, piece, roll, sound, striker, supply, voice_switch};
+
+use balder::core::{_, application::_};
+use balder::interface::widget::button::check;
+use balder::interface::widget::layout::_;
+use balder::math::_;
+use balder::scene::node::{node3D::_, node3D::body, node3D::camera, node3D::empty, node3D::joint, node3D::visual::_, node3D::visual::material::_};
+use balder::scene::physics;
+use balder::utils::log;
+
+use sdl3::_;
+
+use std::{math, time};
+
+/**
+ * The categories of the debug view of the physics drawn from the start (see Scene::physicsDebug), set by '--debug'
+ * */
+pub lazy dmut __DEBUG__ = copy [0u32];
+
+/**
+ * The point the camera turns about
+ * */
+def CENTRE = makeVec3(0.85f, -0.35f, 0.0f);
+
+/**
+ * The height of the floor the machine stands on
+ * */
+def FLOOR = -1.35f;
+
+/**
+ * The boxes of the menu of the instruments (res/config/marble.gui), and the instrument each lets be heard
+ * */
+enum VoiceBox
+| KICK  = ("KICK", Voice::KICK)
+| SNARE = ("SNARE", Voice::SNARE)
+| HAT   = ("HAT", Voice::HAT)
+| CRASH = ("CRASH", Voice::CRASH)
+| WOOD  = ("WOOD", Voice::WOOD)
+| BASS  = ("BASS", Voice::BASS)
+| VIBES = ("VIBES", Voice::VIBES)
+| BELL  = ("BELL", Voice::BELL);
+
+/**
+ * A marble machine after the one of Wintergatan, run by its physics: nothing is animated, the crank turns the two wheels by
+ * their gears, the pegs of the programming wheel tip the levers, each letting a marble fall on its instrument, and the lift
+ * wheel brings the marbles back.
+ *
+ * Space stops the crank and starts it again, 'M' mutes it; the right button turns the camera, the wheel zooms; 'S', 'C' and 'J' toggle
+ * the debug view of the colliders, of the contacts and of the joints. The menu on the right mutes each instrument
+ * */
+pub class MarbleActivity over Activity {
+
+    let dmut _scene: (&Scene)? = none;
+    let dmut _cam: (&PerspectiveCamera)? = none;
+
+    // The hinges of the crank and of the lift wheel, their motors turning the machine, and whether it is stopped
+    let dmut _crank: (&Joint3D)? = none;
+    let dmut _lift: (&Joint3D)? = none;
+    let mut _stopped: bool = false;
+
+    let dmut _sound: &Sound = copy Sound(tune::lanes());
+    let dmut _strikers: [&Striker] = [];
+    let dmut _switches: [&VoiceSwitch] = [];
+
+    // The programming wheel, its hinge, its pegs, and the drawing of those of each part of the tune
+    let dmut _drum: (&PhysicsBody3D)? = none;
+    let dmut _drumHinge: (&Joint3D)? = none;
+    let dmut _roll: &Roll = copy Roll();
+    let dmut _pegs: [&Node3D] = [];
+
+    // The marbles, the lane of each, and what brings them back
+    let dmut _marbles: [&PhysicsBody3D] = [];
+    let mut _lanes: [u32] = [];
+    let dmut _supply: &Supply = copy Supply(cast!u32(tune::lanes().len));
+
+    let mut _birch: MaterialConfig = MaterialConfig();
+    let mut _walnut: MaterialConfig = MaterialConfig();
+    let mut _steel: MaterialConfig = MaterialConfig();
+    let mut _brass: MaterialConfig = MaterialConfig();
+    let mut _skin: MaterialConfig = MaterialConfig();
+    let mut _red: MaterialConfig = MaterialConfig();
+
+    // The camera turning about the centre: its yaw and its pitch, in degrees, and its distance
+    let mut _yaw: f32 = 58.0f;
+    let mut _pitch: f32 = -18.0f;
+    let mut _distance: f32 = 3.3f;
+    let mut _turning: bool = false;
+    let mut _turnStart: (i32, i32) = (0, 0);
+
+    pub self (uid: usize, dmut app: &Application, dmut window: &Window)
+        with super(uid, alias app, alias window)
+    {
+        self._birch.baseColor = makeVec3(0.42f, 0.23f, 0.09f);
+        self._birch.roughness = 0.6f;
+        self._walnut.baseColor = makeVec3(0.1f, 0.045f, 0.018f);
+        self._walnut.roughness = 0.55f;
+        self._steel.baseColor = makeVec3(0.75f, 0.76f, 0.8f);
+        self._steel.metallic = 1.0f;
+        self._steel.roughness = 0.25f;
+        self._brass.baseColor = makeVec3(0.95f, 0.58f, 0.18f);
+        self._brass.metallic = 1.0f;
+        self._brass.roughness = 0.35f;
+        self._skin.baseColor = makeVec3(0.9f, 0.88f, 0.82f);
+        self._skin.roughness = 0.7f;
+        self._red.baseColor = makeVec3(0.38f, 0.012f, 0.01f);
+        self._red.roughness = 0.35f;
+    }
+
+    over onStart(mut self) {
+        self.input:.quit():.connect(self.box, &self:.onQuit);
+        self.input:.keyboard(KeyInfo(SDLK_SPACE, KeyEvent::DOWN)):.connect(self.box, &self:.onStop);
+        self.input:.keyboard(KeyInfo(SDLK_M, KeyEvent::DOWN)):.connect(self.box, &self:.onMute);
+        self.input:.keyboard(KeyInfo(SDLK_S, KeyEvent::DOWN)):.connect(self.box, &self:.onToggleShapes);
+        self.input:.keyboard(KeyInfo(SDLK_C, KeyEvent::DOWN)):.connect(self.box, &self:.onToggleContacts);
+        self.input:.keyboard(KeyInfo(SDLK_J, KeyEvent::DOWN)):.connect(self.box, &self:.onToggleJoints);
+        self.input:.mouse(MouseInfo(SDL_BUTTON_RIGHT, KeyEvent::DOWN)):.connect(self.box, &self:.onTurnStart);
+        self.input:.mouse(MouseInfo(SDL_BUTTON_RIGHT, KeyEvent::RELEASE)):.connect(self.box, &self:.onTurnEnd);
+        self.input:.mouseMotion():.connect(self.box, &self:.onMouseMove);
+        self.input:.mouseWheel():.connect(self.box, &self:.onWheel);
+
+        {
+            self.gui:.loadStyleFile("res:/config/marble.style");
+            self.gui:.loadGUIFile("res:/config/marble.gui");
+        } catch {
+            err => {
+                log::error #("Marble", "Failed to load the interface", err);
+                return;
+            }
+        }
+
+        self:.createMenu();
+
+        if let Ok(dmut w: &Scene3DLayout) = self.gui:.find("scene") {
+            self._scene = w:.getScene();
+        }
+
+        {
+            if let Ok(dmut s: &Scene) = alias self._scene {
+                s.background = makeVec3(0.1f, 0.1f, 0.12f);
+                s.ambient = makeVec3(0.25f, 0.24f, 0.25f);
+                s.ambientOcclusion = true;
+                s.physicsDebug = __DEBUG__[0];
+                self:.createLight(alias s);
+                self:.createRoom(alias s);
+                let frame = self:.createFrame(alias s);
+                self:.createWheels(alias s, frame);
+                for l in 0u32 .. cast!u32(tune::lanes().len) {
+                    self:.createLane(alias s, frame, l);
+                }
+
+                self:.createCamera(alias s);
+            }
+        } catch {
+            err => {
+                log::error #("Marble", "Failed to build the machine", err);
+            }
+        }
+    }
+
+    over onUpdate(mut self, _: Duration) {
+        self:.followCentre();
+        self:.bringBack();
+        self:.renewPegs();
+    }
+
+    pub fn onQuit(mut self) {
+        self._sound:.close();
+        self.app:.close(alias self);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          INPUTS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Connect the boxes of the menu to the instruments, those the tune does not play put away
+     * */
+    fn createMenu(mut self) {
+        cte for b in VoiceBox::__members__ {
+            let mut played = false;
+            for l in tune::lanes() {
+                if l.voice == b._1 { played = true; }
+            }
+
+            if let Ok(dmut box: &CheckBox) = self.gui:.find("INSTRUMENTS/" ~ b._0) {
+                if played {
+                    let dmut switch = copy VoiceSwitch(b._1, alias self._sound);
+                    box:.toggled():.connect(self.box, &switch:.onToggled);
+                    box:.toggled():.connect(self.box, &self:.onSwitched);
+                    self._switches ~= [alias switch];
+                } else {
+                    box:.setClasses(copy ["voice", "unused"]);
+                }
+            }
+        }
+    }
+
+    /**
+     * Slot of the boxes of the menu: the keyboard goes back to the machine, Space stopping the crank rather than checking
+     * the last box clicked
+     * */
+    pub fn onSwitched(mut self, _: bool) {
+        self.gui:.setFocus(none);
+    }
+
+    /**
+     * Stop the crank and the lift wheel, their motors holding them still, or start them again
+     * */
+    pub fn onStop(mut self, _: KeyInfo) {
+        self._stopped = !self._stopped;
+        if let Ok(dmut j) = alias self._lift {
+            let mut settings = j.settings;
+            settings.motorSpeed = if self._stopped { 0.0f } else { machine::liftSpeed() };
+            j.settings = settings;
+        }
+
+        if let Ok(dmut j) = alias self._crank {
+            let mut settings = j.settings;
+            settings.motorSpeed = if self._stopped { 0.0f } else { machine::crankSpeed() };
+            j.settings = settings;
+        }
+    }
+
+    pub fn onMute(mut self, _: KeyInfo) {
+        self._sound:.toggle();
+    }
+
+    pub fn onToggleShapes(mut self, _: KeyInfo) {
+        self:.toggleDebug(PhysicsDebug::SHAPES);
+    }
+
+    pub fn onToggleContacts(mut self, _: KeyInfo) {
+        self:.toggleDebug(PhysicsDebug::CONTACTS);
+    }
+
+    pub fn onToggleJoints(mut self, _: KeyInfo) {
+        self:.toggleDebug(PhysicsDebug::JOINTS);
+    }
+
+    pub fn onTurnStart(mut self, x: i32, y: i32, _: MouseInfo) {
+        self._turning = true;
+        self._turnStart = (x, y);
+    }
+
+    pub fn onTurnEnd(mut self, _: i32, _: i32, _: MouseInfo) {
+        self._turning = false;
+    }
+
+    pub fn onMouseMove(mut self, x: i32, y: i32, _: f32, _: f32) {
+        if !self._turning { return; }
+
+        self._yaw = (self._yaw + cast!f32(x - self._turnStart._0) * 0.2f) % 360.0f;
+        self._pitch = std::algorithm::comparison::clamp(self._pitch + cast!f32(self._turnStart._1 - y) * 0.2f, -80.0f, 60.0f);
+        self._turnStart = (x, y);
+    }
+
+    pub fn onWheel(mut self, _: i32, _: i32, _: i32, w: i32) {
+        self._distance = std::algorithm::comparison::clamp(self._distance - cast!f32(w) * 0.25f, 0.8f, 12.0f);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          SCENE          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * The frame: a static body holding the hinges, drawn as the floors the marbles roll on, the slats between the lanes and
+     * the two sides holding the axles; the floors and the walls the marbles meet are bodies of their own
+     * */
+    fn createFrame(mut self, dmut scene: &Scene)-> dmut &PhysicsBody3D
+        throws BalderError
+    {
+        let dmut frame = copy PhysicsBody3D("frame", alias scene:.getRootNode(),
+                                            shape-> ColliderShape::box(makeVec3(0.05f, 0.05f, 0.05f)),
+                                            settings-> BodySettings(layer-> 0u32, mask-> 0u32));
+
+        let mut count = 0u32;
+        let dmut boards = copy MeshBuilder();
+        for b in machine::floors() {
+            b.draw(alias boards);
+            self:.createFixed(alias scene, f"board-${count}", b, machine::fixedSettings());
+            count += 1u32;
+        }
+
+        for b in machine::walls() {
+            self:.createFixed(alias scene, f"slat-${count}", b, machine::fixedSettings());
+            count += 1u32;
+        }
+
+        self:.drawMesh(alias frame, "boards", boards, self._birch);
+
+        // the slats between the lanes, as high as the middle of the marbles, the walls themselves not drawn
+        let h = machine::halfDepth();
+        let up = makeVec2(0.0f, 0.012f);
+        let dmut slats = copy MeshBuilder();
+        for i in 0u32 ... cast!u32(tune::lanes().len) {
+            let z = -h + cast!f32(i) * machine::LANE;
+            let z0 = z - machine::WALL / 2.0f, z1 = z + machine::WALL / 2.0f;
+            slats:.bar(machine::QUEUE_FROM + up, machine::QUEUE_TO + up + makeVec2(0.06f, -0.006f), 0.03f, z0, z1);
+            slats:.bar(machine::RAMP_FROM + up, machine::RAMP_TO + up, 0.03f, z0, z1);
+        }
+
+        self:.drawMesh(alias frame, "slats", slats, self._walnut);
+
+        // the two sides: posts from the axles down to the floor, a beam between them
+        let c = machine::crankAt();
+        let dmut sides = copy MeshBuilder();
+        for z in [-h - 0.04f, h + 0.17f] {
+            let z0 = z - 0.015f, z1 = z + 0.015f;
+            for at in [machine::LIFT, machine::DRUM] {
+                sides:.bar(at, makeVec2(at.x - 0.28f, FLOOR), 0.05f, z0, z1);
+                sides:.bar(at, makeVec2(at.x + 0.28f, FLOOR), 0.05f, z0, z1);
+                sides:.cylinder(at, 0.05f, z0 - 0.005f, z1 + 0.005f);
+            }
+
+            sides:.bar(machine::LIFT, machine::DRUM, 0.05f, z0, z1);
+            sides:.cylinder(c, 0.04f, z0 - 0.005f, z1 + 0.005f);
+            sides:.bar(machine::DRUM, machine::PIVOT, 0.04f, z0, z1);
+            sides:.bar(machine::PIVOT, machine::QUEUE_FROM - makeVec2(0.0f, 0.02f), 0.03f, z0, z1);
+            sides:.bar(machine::DRUM, machine::STRIKE_TO - makeVec2(0.0f, 0.06f), 0.04f, z0, z1);
+            sides:.bar(makeVec2(machine::RAMP_TO.x, FLOOR), machine::RAMP_TO + makeVec2(0.0f, 0.3f), 0.05f, z0, z1);
+        }
+
+        // the axle of the levers, across the lanes
+        sides:.cylinder(machine::PIVOT, 0.009f, -h - 0.05f, h + 0.18f, segments-> 16u32);
+        self:.drawMesh(alias frame, "sides", sides, self._walnut);
+
+        alias frame
+    }
+
+    /**
+     * The lift wheel, the programming wheel and the crank, dynamic bodies on hinges of the frame
+     * */
+    fn createWheels(mut self, dmut scene: &Scene, frame: &PhysicsBody3D)
+        throws BalderError
+    {
+        let h = machine::halfDepth();
+        for p in machine::wheels(self._roll.pins()) {
+            let dmut body = self:.createPiece(alias scene, frame, p);
+            let dmut wood = copy MeshBuilder();
+            let dmut metal = copy MeshBuilder();
+            match p.name {
+                "lift" => {
+                    for b in machine::liftBars() { b.draw(alias wood); }
+
+                    // a wheel at each end, spokes holding the rim
+                    for z in [-h + 0.01f, 0.0f, h - 0.01f] {
+                        wood:.ring(vec2(), machine::LIFT_RADIUS - 0.1f, machine::LIFT_RADIUS - 0.045f, z - 0.01f, z + 0.01f, segments-> 96u32);
+                        for s in 0 .. 6 {
+                            wood:.bar(vec2(), polar(cast!f32(s) * TURN / 6.0f, machine::LIFT_RADIUS - 0.08f), 0.04f, z - 0.008f, z + 0.008f);
+                        }
+                    }
+
+                    metal:.cylinder(vec2(), 0.02f, -h - 0.06f, h + 0.19f);
+                    machine::liftGear().draw(alias metal, 0.02f);
+                }
+                "drum" => {
+                    wood:.ring(vec2(), machine::DRUM_RADIUS - 0.03f, machine::DRUM_RADIUS, -h, h, segments-> 96u32);
+                    for z in [-h + 0.01f, h - 0.01f] {
+                        for s in 0 .. 6 {
+                            wood:.bar(vec2(), polar(cast!f32(s) * TURN / 6.0f, machine::DRUM_RADIUS - 0.015f), 0.04f, z - 0.008f, z + 0.008f);
+                        }
+                    }
+
+                    self._drum = (alias body)?;
+                    self:.createPegs(alias body);
+
+                    metal:.cylinder(vec2(), 0.02f, -h - 0.06f, h + 0.19f);
+                    machine::drumGear().draw(alias metal, 0.02f);
+                }
+                _ => {
+                    let z = machine::flywheelPlane();
+                    machine::crankGear().draw(alias metal, 0.02f);
+                    wood:.ring(vec2(), machine::FLYWHEEL - 0.05f, machine::FLYWHEEL, z - 0.015f, z + 0.015f, segments-> 96u32);
+                    for s in 0 .. 5 {
+                        wood:.bar(vec2(), polar(cast!f32(s) * TURN / 5.0f, machine::FLYWHEEL - 0.03f), 0.03f, z - 0.01f, z + 0.01f);
+                    }
+
+                    // the crank and its handle, outside the frame
+                    metal:.cylinder(vec2(), 0.016f, h, h + 0.22f);
+                    metal:.bar(vec2(), makeVec2(0.0f, 0.18f), 0.03f, h + 0.205f, h + 0.22f);
+                    metal:.cylinder(makeVec2(0.0f, 0.18f), 0.016f, h + 0.205f, h + 0.32f);
+                }
+            }
+
+            self:.drawMesh(alias body, p.name ~ "-wood", wood, if p.name == "crank" { self._red } else { self._birch });
+            self:.drawMesh(alias body, p.name ~ "-metal", metal, self._brass);
+        }
+    }
+
+    /**
+     * A lane: its lever, its instrument and its marbles
+     * */
+    fn createLane(mut self, dmut scene: &Scene, frame: &PhysicsBody3D, l: u32)
+        throws BalderError
+    {
+        let lane = tune::lanes()[l];
+
+        let dmut lever = self:.createPiece(alias scene, frame, machine::leverOf(l));
+        let dmut arm = copy MeshBuilder();
+        for b in machine::leverBars() {
+            arm:.bar(b.from, b.to, 0.012f, b.z0, b.z1);
+        }
+
+        arm:.cylinder(vec2(), 0.016f, -0.02f, 0.02f, segments-> 20u32);
+        arm:.cylinder(makeVec2(0.0f, -machine::TAIL), machine::PIN, -0.012f, 0.012f, segments-> 12u32);
+        self:.drawMesh(alias lever, "arm", arm, self._steel);
+        let dmut pad = copy MeshBuilder();
+        pad:.prism(machine::padOutline(), -machine::PAD_HALF, machine::PAD_HALF);
+        self:.drawMesh(alias lever, "pad", pad, self._red);
+
+        self:.createFixed(alias scene, f"strike-${l}", machine::strikeOf(l), machine::strikeSettings());
+        self:.createInstrument(alias scene, lane, l);
+
+        let box = machine::sensorOf(l);
+        let dmut sensor = copy PhysicsBody3D(f"sensor-${l}", alias scene:.getRootNode(), shape-> box.shape,
+                                             settings-> machine::sensorSettings());
+        sensor:.setTransform(box.place.position, box.place.rotation, makeVec3(1.0f, 1.0f, 1.0f));
+        let dmut striker = copy Striker(l, alias self._sound);
+        sensor:.contactBegan():.connect(self.box, &striker:.onStruck);
+        self._strikers ~= [alias striker];
+
+        let (array, indices) = sphereMesh(rings-> 14u32, segments-> 28u32);
+        let mut count = 0u32;
+        for at in machine::marblesOf(l) {
+            let dmut marble = copy PhysicsBody3D(f"marble-${l}-${count}", alias scene:.getRootNode(),
+                                                 shape-> ColliderShape::sphere(machine::MARBLE), settings-> machine::marbleSettings());
+            count += 1u32;
+            marble.position = at;
+            self._marbles ~= [alias marble];
+            self._lanes ~= [l];
+            let dmut ball = copy IndexedMesh3D("ball", alias marble, LodChain(indices), array, copy ConstantMaterial(self._steel));
+            ball.position = makeVec3(0.0f, -machine::MARBLE, 0.0f);
+            ball.scale = makeVec3(2.0f * machine::MARBLE, 2.0f * machine::MARBLE, 2.0f * machine::MARBLE);
+        }
+    }
+
+    /**
+     * Draw the instrument of a lane under the place its marbles strike
+     * */
+    fn createInstrument(mut self, dmut scene: &Scene, lane: Lane, l: u32)
+        throws BalderError
+    {
+        let top = machine::strikeOf(l);
+        let z = machine::laneAt(l), half = 0.031f;
+        let middle = (machine::STRIKE_FROM + machine::STRIKE_TO) / 2.0f;
+        let along = (machine::STRIKE_TO - machine::STRIKE_FROM).normalized();
+        let dmut root = alias scene:.getRootNode();
+        let dmut a = copy MeshBuilder();
+        let dmut b = copy MeshBuilder();
+        match lane.voice {
+            Voice::KICK => {
+                // a drum on its side, a pad struck over it
+                a:.ring(middle - makeVec2(0.0f, 0.17f), 0.125f, 0.145f, z - half, z + half);
+                b:.cylinder(middle - makeVec2(0.0f, 0.17f), 0.125f, z - half + 0.008f, z + half - 0.008f);
+                top.draw(alias b);
+                self:.drawMesh(alias root, lane.name ~ "-kick-shell", a, self._red);
+                self:.drawMesh(alias root, lane.name ~ "-kick-skin", b, self._skin);
+            }
+            Voice::SNARE => {
+                a:.bar(middle - along * 0.09f - makeVec2(0.0f, 0.05f), middle + along * 0.09f - makeVec2(0.0f, 0.05f), 0.07f, z - half, z + half);
+                top.draw(alias b);
+                self:.drawMesh(alias root, lane.name ~ "-snare-shell", a, self._steel);
+                self:.drawMesh(alias root, lane.name ~ "-snare-skin", b, self._skin);
+            }
+            Voice::HAT | Voice::CRASH => {
+                b:.bar(middle - along * 0.11f - makeVec2(0.0f, 0.004f), middle + along * 0.11f - makeVec2(0.0f, 0.004f), 0.006f, z - half, z + half);
+                a:.bar(middle, middle - makeVec2(0.0f, 0.3f), 0.012f, z - 0.006f, z + 0.006f);
+                self:.drawMesh(alias root, lane.name ~ "-hat-stand", a, self._steel);
+                self:.drawMesh(alias root, lane.name ~ "-hat-plate", b, self._brass);
+            }
+            Voice::WOOD => {
+                a:.bar(middle - along * 0.08f - makeVec2(0.0f, 0.03f), middle + along * 0.08f - makeVec2(0.0f, 0.03f), 0.06f, z - half, z + half);
+                self:.drawMesh(alias root, lane.name ~ "-wood", a, self._walnut);
+            }
+            Voice::BASS => {
+                // a string over a neck
+                b:.bar(middle - along * 0.16f - makeVec2(0.0f, 0.004f), middle + along * 0.2f - makeVec2(0.0f, 0.004f), 0.008f, z - 0.004f, z + 0.004f);
+                a:.bar(middle - along * 0.16f - makeVec2(0.0f, 0.035f), middle + along * 0.2f - makeVec2(0.0f, 0.035f), 0.03f, z - 0.04f, z + 0.04f);
+                self:.drawMesh(alias root, lane.name ~ "-bass-neck", a, self._red);
+                self:.drawMesh(alias root, lane.name ~ "-bass-string", b, self._steel);
+            }
+            Voice::VIBES => {
+                let long = 0.17f - 0.00016f * (lane.pitch - 329.0f);
+                b:.bar(middle - along * long - makeVec2(0.0f, 0.006f), middle + along * long - makeVec2(0.0f, 0.006f), 0.012f, z - half, z + half);
+                self:.drawMesh(alias root, lane.name ~ "-vibes-bar", b, self._brass);
+            }
+            _ => {
+                let long = 0.42f - 0.0001f * lane.pitch;
+                b:.bar(middle, middle - makeVec2(0.0f, long), 0.036f, z - 0.018f, z + 0.018f);
+                top.draw(alias a);
+                self:.drawMesh(alias root, lane.name ~ "-bell-cap", a, self._brass);
+                self:.drawMesh(alias root, lane.name ~ "-bell-tube", b, self._steel);
+            }
+        }
+    }
+
+    /**
+     * @returns: a moving piece of the machine on its hinge, drawing nothing yet
+     * */
+    fn createPiece(mut self, dmut scene: &Scene, frame: &PhysicsBody3D, p: Piece)-> dmut &PhysicsBody3D {
+        let dmut body = copy PhysicsBody3D(p.name, alias scene:.getRootNode(), shape-> p.shape, settings-> p.settings);
+        body.position = p.at;
+
+        let dmut j = copy Joint3D(p.name ~ "-hinge", alias scene:.getRootNode(), frame, body, settings-> p.hinge);
+        j:.setTransform(p.at, machine::hingeTurn(), makeVec3(1.0f, 1.0f, 1.0f));
+        if p.name == "crank" { self._crank = (alias j)?; }
+        if p.name == "drum" { self._drumHinge = (alias j)?; }
+        if p.name == "lift" { self._lift = (alias j)?; }
+
+        alias body
+    }
+
+    /**
+     * A static body the marbles meet, drawing nothing
+     * */
+    fn createFixed(mut self, dmut scene: &Scene, name: [c8], b: Bar, settings: BodySettings) {
+        let dmut body = copy PhysicsBody3D(name, alias scene:.getRootNode(), shape-> b.shape, settings-> settings);
+        let place = b.place;
+        body:.setTransform(place.position, place.rotation, makeVec3(1.0f, 1.0f, 1.0f));
+    }
+
+    /**
+     * A wall behind the machine, and the floor it stands on
+     * */
+    fn createRoom(mut self, dmut scene: &Scene)
+        throws BalderError
+    {
+        let mut wood = MaterialConfig();
+        wood.baseColor = makeVec3(0.16f, 0.09f, 0.05f);
+        wood.roughness = 0.75f;
+
+        let (array, indices) = cubeMesh();
+        let dmut wall = copy IndexedMesh3D("wall", alias scene:.getRootNode(), LodChain(indices), array,
+                                           copy ConstantMaterial(wood));
+        wall.position = makeVec3(-2.0f, FLOOR, 0.0f);
+        wall.scale = makeVec3(0.1f, 5.0f, 12.0f);
+
+        let mut stone = MaterialConfig();
+        stone.baseColor = makeVec3(0.12f, 0.12f, 0.13f);
+        stone.roughness = 0.9f;
+
+        let (plane, planeIndices) = planeMesh();
+        let dmut floor = copy IndexedMesh3D("floor", alias scene:.getRootNode(), LodChain(planeIndices), plane,
+                                            copy ConstantMaterial(stone));
+        floor.position = makeVec3(2.0f, FLOOR, 0.0f);
+        floor.scale = makeVec3(12.0f, 1.0f, 12.0f);
+    }
+
+    /**
+     * A sun from the front, casting the shadows of the machine on itself and on the floor
+     * */
+    fn createLight(mut self, dmut scene: &Scene) {
+        let dmut sun = copy Light("sun", scene:.getRootNode(), castShadow-> true);
+        sun.direction = makeVec3(-0.6f, -0.75f, -0.4f);
+        sun.intensity = 2.6f;
+        sun.color = makeVec3(1.0f, 0.95f, 0.85f);
+    }
+
+    fn createCamera(mut self, dmut scene: &Scene) {
+        let dmut cam = copy PerspectiveCamera("cam", scene:.getRootNode());
+        cam.fov = 50.0f;
+        cam.near = 0.05f;
+        cam.far = 60.0f;
+        self._cam = (alias cam)?;
+        self:.followCentre();
+    }
+
+    /**
+     * Draw the solids of a builder as a mesh of a material under a node, in its space
+     * */
+    fn drawMesh(mut self, dmut parent: &Node, name: [c8], mesh: &MeshBuilder, material: MaterialConfig)
+        throws BalderError
+    {
+        let (array, indices) = mesh.finish();
+        copy IndexedMesh3D(name, alias parent, LodChain(indices), array, copy ConstantMaterial(material));
+    }
+
+    /**
+     * Draw a category of the debug view of the physics, or stop drawing it
+     * */
+    fn toggleDebug(mut self, category: u32) {
+        if let Ok(dmut s) = alias self._scene {
+            s.physicsDebug = s.physicsDebug ^ category;
+        }
+    }
+
+    /**
+     * Put the marbles at the end of the ramp back in the notches of the lift wheel (see Supply)
+     * */
+    fn bringBack(mut self) {
+        let mut angle = 0.0f;
+        if let Ok(dmut j) = alias self._lift { angle = j.jointPosition; }
+
+        for i in 0us .. self._marbles.len {
+            if !self._supply.isSpent(self._marbles[i].position) { continue; }
+
+            if let Ok(at) = self._supply:.take(self._lanes[i], angle) {
+                self.window:.lockFrame();
+                self._marbles[i].position = at;
+                self._marbles[i]:.setVelocity(self._supply.velocityAt(at));
+                self.window:.unlockFrame();
+            }
+        }
+    }
+
+    /**
+     * Draw the pegs of every part of the tune, all but those on the wheel put away
+     * */
+    fn createPegs(mut self, dmut drum: &PhysicsBody3D)
+        throws BalderError
+    {
+        for i, part in self._roll.parts {
+            let dmut metal = copy MeshBuilder();
+            for b in part {
+                b.draw(alias metal);
+                metal:.cylinder(b.to, machine::PIN, b.z0, b.z1, segments-> 10u32);
+            }
+
+            let dmut node = copy Empty3D(f"pegs-${i}", alias drum);
+            if part.len != 0us { self:.drawMesh(alias node, "metal", metal, self._brass); }
+            self._pegs ~= [alias node];
+        }
+
+        self:.placePegs();
+    }
+
+    /**
+     * Turn the pegs on the wheel to the place they stand at; the others are kept in the axle, too small to be seen
+     * */
+    fn placePegs(mut self) {
+        let dmut shown = copy [false ; self._pegs.len];
+        for s in self._roll.sectors() {
+            shown[s._0] = true;
+            self._pegs[s._0]:.setTransform(vec3(), Quaternion::fromAxisAngle(s._1, makeVec3(0.0f, 0.0f, 1.0f)), makeVec3(1.0f, 1.0f, 1.0f));
+        }
+
+        for i in 0us .. shown.len {
+            if !shown[i] { self._pegs[i].scale = makeVec3(0.01f, 0.01f, 0.01f); }
+        }
+    }
+
+    /**
+     * Follow the programming wheel, replacing the pegs that played at its bottom (see Roll)
+     * */
+    fn renewPegs(mut self) {
+        if let Ok(dmut j) = alias self._drumHinge {
+            if !self._roll:.turn(j.jointPosition) { return; }
+        }
+
+        if let Ok(dmut drum) = alias self._drum {
+            self.window:.lockFrame();
+            {
+                drum.shape = machine::drumShape(self._roll.pins());
+            } catch {
+                err => { log::error #("Marble", "Failed to renew the pegs", err); }
+            }
+
+            self:.placePegs();
+            self.window:.unlockFrame();
+        }
+    }
+
+    /**
+     * Place the camera about the centre, along the yaw and the pitch
+     * */
+    fn followCentre(mut self) {
+        if let Ok(dmut cam) = alias self._cam {
+            let pitch = math::utils::radian(self._pitch);
+            let yaw = math::utils::radian(self._yaw);
+            let look = makeVec3(-cos(pitch) * sin(yaw), sin(pitch), -cos(pitch) * cos(yaw));
+            let position = CENTRE - look * self._distance;
+            if position != cam.position {
+                cam.position = position;
+                cam.target = CENTRE;
+            }
+        }
+    }
+}
+

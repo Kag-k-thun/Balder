@@ -1,0 +1,215 @@
+/**
+ * The sound of the machine: a recording of the instrument of each lane (res/sounds/marble), brought to its note and played by
+ * SDL each time a marble strikes. The engine has no audio, and the SDL bindings leave it out, so the few functions used are
+ * declared here
+ * */
+in sound;
+
+use main::lane;
+
+use balder::utils::{log, path};
+
+use sdl3::init;
+
+use std::{conv, math};
+
+/**
+ * The default device sounds are played on (SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)
+ * */
+def DEFAULT_DEVICE = 0xFFFFFFFFu32;
+
+/**
+ * The streams of a lane, played in turn so that a note rings on under the next one, each with its own take of a drum: the same
+ * recording struck again and again sounds like a machine
+ * */
+def VOICES = 4u32;
+
+/**
+ * The part of their level the recordings are played at, several ringing at once staying under the full scale
+ * */
+def GAIN = 0.4f;
+
+/**
+ * The keys recorded of the instruments playing notes, as MIDI numbers them
+ * */
+def BASS_KEYS = [28u32, 31u32, 34u32, 36u32, 40u32, 44u32, 49u32, 52u32, 59u32];
+def VIBES_KEYS = [53u32, 57u32, 60u32, 64u32, 67u32, 71u32, 74u32, 77u32, 81u32, 84u32, 88u32];
+def BELL_KEYS = [60u32, 64u32, 68u32, 72u32, 76u32];
+
+extern (C) fn SDL_SetHint(name: *c8, value: *c8)-> bool;
+extern (C) fn SDL_OpenAudioDevice(device: u32, spec: *void)-> u32;
+extern (C) fn SDL_CloseAudioDevice(device: u32);
+extern (C) fn SDL_LoadWAV(path: *c8, spec: *void, buf: *void, len: *void)-> bool;
+extern (C) fn SDL_CreateAudioStream(src: *void, dst: *void)-> *void;
+extern (C) fn SDL_DestroyAudioStream(stream: *void);
+extern (C) fn SDL_BindAudioStream(device: u32, stream: *void)-> bool;
+extern (C) fn SDL_ClearAudioStream(stream: *void)-> bool;
+extern (C) fn SDL_PutAudioStreamData(stream: *void, buf: *void, len: i32)-> bool;
+extern (C) fn SDL_SetAudioStreamFrequencyRatio(stream: *void, ratio: f32)-> bool;
+extern (C) fn SDL_SetAudioStreamGain(stream: *void, gain: f32)-> bool;
+
+/**
+ * The instruments of the machine, a note by lane
+ * */
+pub class Sound {
+
+    // The recording each stream plays, kept until the end, and its size in bytes, 0 when it could not be read
+    let mut _samples: [*void] = [];
+    let mut _sizes: [u32] = [];
+
+    // The streams of the lanes, VOICES by lane, and the one each lane plays next
+    let mut _streams: [*void] = [];
+    let dmut _next: [u32] = [];
+
+    // The instrument of each lane, and whether it is heard
+    let mut _voices: [Voice] = [];
+    let dmut _heard: [bool] = [];
+
+    let mut _device: u32 = 0u32;
+    let mut _muted: bool = false;
+
+    /**
+     * Open the default device and read the recordings of lanes; the machine stays silent without a device
+     * */
+    pub self (lanes: [Lane]) {
+        // SDL plays as a game by default, the system keeping a volume for all the games: this is music
+        SDL_SetHint(conv::toStringZ("SDL_AUDIO_DEVICE_STREAM_ROLE"), conv::toStringZ("Music"));
+
+        if !SDL_InitSubSystem(SDL_INIT_AUDIO) {
+            log::warn #("Marble", "No audio, the machine is silent");
+            return;
+        }
+
+        self._device = SDL_OpenAudioDevice(DEFAULT_DEVICE, null);
+        if self._device == 0u32 {
+            log::warn #("Marble", "No audio device, the machine is silent");
+            return;
+        }
+
+        for l in lanes { self:.addLane(l); }
+    }
+
+    /**
+     * Play the note of a lane
+     * */
+    pub fn strike(mut self, lane: u32) {
+        if self._muted || self._device == 0u32 || !self._heard[lane] { return; }
+
+        let voice = lane * VOICES + self._next[lane];
+        let stream = self._streams[voice];
+        self._next[lane] = (self._next[lane] + 1u32) % VOICES;
+
+        SDL_ClearAudioStream(stream);
+        if self._sizes[voice] != 0u32 { SDL_PutAudioStreamData(stream, self._samples[voice], cast!i32(self._sizes[voice])); }
+    }
+
+    /**
+     * Silence the machine, or let it be heard again
+     * */
+    pub fn toggle(mut self) {
+        self._muted = !self._muted;
+    }
+
+    /**
+     * Let an instrument be heard, or silence it, its notes still ringing cut short
+     * */
+    pub fn setHeard(mut self, voice: Voice, heard: bool) {
+        for l in 0us .. self._voices.len {
+            if self._voices[l] != voice { continue; }
+
+            self._heard[l] = heard;
+            if heard { continue; }
+
+            for i in 0us .. cast!usize(VOICES) { SDL_ClearAudioStream(self._streams[l * cast!usize(VOICES) + i]); }
+        }
+    }
+
+    /**
+     * Close the device and its streams
+     * */
+    pub fn close(mut self) {
+        for s in self._streams { SDL_DestroyAudioStream(s); }
+        if self._device != 0u32 { SDL_CloseAudioDevice(self._device); }
+        self._streams = [];
+        self._device = 0u32;
+    }
+
+    /**
+     * Read the recordings of a lane, and make its streams, playing them faster or slower to reach the note
+     * */
+    fn addLane(mut self, lane: Lane) {
+        let (file, ratio) = recordingOf(lane);
+        let takes = takesOf(lane.voice);
+
+        // two lanes of a drum start on different takes
+        self._next ~= [cast!u32(self._voices.len) % VOICES];
+        self._voices = self._voices ~ [lane.voice];
+        self._heard ~= [true];
+        for i in 0u32 .. VOICES {
+            self:.addStream(lane.name, if takes == 1u32 { file } else { f"${file}-${i % takes + 1u32}" }, ratio);
+        }
+    }
+
+    /**
+     * Read a recording, and make the stream playing it
+     * */
+    fn addStream(mut self, lane: [c8], file: [c8], ratio: f32) {
+        // an SDL_AudioSpec: the format, the channels, the samples a second
+        let spec = copy [0i32 ; 3u32];
+        let sample = copy [0us];
+        let dmut size = copy [0u32];
+        let path = projectPath(f"res:/sounds/marble/${file}.wav").toStr();
+        if !SDL_LoadWAV(conv::toStringZ(path), cast!{*void}(spec.ptr), cast!{*void}(sample.ptr), cast!{*void}(size.ptr)) {
+            log::warn #("Marble", f"No recording ${path}, the lane ${lane} misses it");
+            size[0] = 0u32;
+        }
+
+        let stream = SDL_CreateAudioStream(cast!{*void}(spec.ptr), cast!{*void}(spec.ptr));
+        if size[0] != 0u32 && (stream == null || !SDL_BindAudioStream(self._device, stream)) {
+            log::warn #("Marble", f"No sound for the lane ${lane}");
+        }
+
+        SDL_SetAudioStreamFrequencyRatio(stream, ratio);
+        SDL_SetAudioStreamGain(stream, GAIN);
+        self._samples = self._samples ~ [unsafe { cast!{*void}(sample[0]) }];
+        self._sizes ~= [size[0]];
+        self._streams = self._streams ~ [stream];
+    }
+}
+
+/**
+ * @returns: the takes recorded of an instrument, in files numbered from 1 when there are several
+ * */
+fn takesOf(voice: Voice)-> u32 {
+    match voice {
+        Voice::KICK | Voice::SNARE | Voice::HAT => { 4u32 }
+        Voice::CRASH                            => { 2u32 }
+        _                                       => { 1u32 }
+    }
+}
+
+/**
+ * @returns: the file of the recording of a lane, the one of the nearest key, and the ratio of its note to the one recorded
+ * */
+fn recordingOf(lane: Lane)-> ([c8], f32) {
+    match lane.voice {
+        Voice::KICK  => { ("kick", 1.0f) }
+        Voice::SNARE => { ("snare", 1.0f) }
+        Voice::HAT   => { ("hat", 1.0f) }
+        Voice::CRASH => { ("crash", 1.0f) }
+        Voice::WOOD  => { ("wood", 1.0f) }
+        Voice::BASS  => { nearestOf("bass", copy BASS_KEYS, lane.pitch) }
+        Voice::VIBES => { nearestOf("vibes", copy VIBES_KEYS, lane.pitch) }
+        _            => { nearestOf("bell", copy BELL_KEYS, lane.pitch) }
+    }
+}
+
+fn nearestOf(name: [c8], keys: [u32], pitch: f32)-> ([c8], f32) {
+    let key = 69.0f + 12.0f * math::log2(pitch / 440.0f);
+    let mut best = keys[0us];
+    for k in keys {
+        if math::abs(cast!f32(k) - key) < math::abs(cast!f32(best) - key) { best = k; }
+    }
+
+    (f"${name}-${best}", math::pow(2.0f, (key - cast!f32(best)) / 12.0f))
+}
