@@ -152,8 +152,8 @@ The field is mutable, private ones included, of one of the types of the properti
 | `vec3` | three numbers (a colour with `color-> true`) | `tint: 1 0.5 0;` |
 | `bool` | a box | `locked: true;` |
 | `u32` | a whole number (the 32 layers with `layers-> true`) | `keys: 2;` |
-| `[c8]` | a text (a file of the project with `asset-> true`, told, not edited) | `label: "north";` |
-| `Uuid` | told, not edited | `partner: #<id>;` |
+| `[c8]` | a text (a file of the project with `asset-> true`, chosen in a dialog or dropped from the Files panel) | `label: "north";` |
+| `Uuid` | a node of the scene, clicked in the viewport or in the outline | `partner: #<id>;` |
 | an enum | a dropdown of its members | `opening: slide-up;` |
 | a structure (see `#[structure]`) | its fields, a row each | `swing: { clip: "chop"; speed: 1.2; };` |
 | a list `[T]` of any of these but a list | its elements, a row each, moved, removed and added | `tags: "red" "big";` |

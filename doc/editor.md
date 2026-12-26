@@ -484,8 +484,7 @@ the assets, shared by every mesh node drawing it, so a change is seen at once in
 - **Inspector**: a head telling the node selected last, its icon beside its name, edited in place (applied when
   Enter is pressed), over its kind (*Nothing selected* when no node is), then a section for each group of the
   properties its class declares (see the property schemas below), refreshed as the gizmo moves it: *Transform* for
-  every node (its position, its rotation in degrees, its scale), then *Mesh* (the mesh drawn and the material of each part, told by their names,
-  `own` for a part drawn with the material of its mesh, whether the levels of detail of a model file are built, whether
+  every node (its position, its rotation in degrees, its scale), then *Mesh* (the mesh drawn, whether the levels of detail of a model file are built, whether
   it casts shadows), *Light* (its type, its colour, its intensity,
   its direction, its range for a point or a spot light, the angles of its cone for a spot light, its shadows),
   *Marker* (its purpose, its tags separated by spaces, applied when Enter is pressed), *Path* (its curve, whether it is
@@ -507,6 +506,13 @@ the assets, shared by every mesh node drawing it, so a change is seen at once in
     before an ellipsis when longer, and its field filling the rest: a spin box, the three spin boxes of a vector
     lettered X, Y and Z (R, G and B for a colour) by their prefix, a box, a dropdown, a text, or the 32 boxes of the
     layers under their label.
+  - *References*: a property naming a file of the project (the mesh of a mesh node, an exported field of an actor with
+    `asset-> true`) or a node of the scene (an exported `Uuid`) is a field telling its name, `none` without one, a node no
+    longer in the scene told missing. A click on the field of a file asks for one in a dialog, a file dragged from the
+    Files panel being dropped on it too; a click on the field of a node waits for the next node clicked, in the viewport
+    or in the outline (`NodePicking`), the selection staying as it is, and Escape, or the field clicked again, cancels
+    it. `→` goes to it, the file shown in the Files panel or the node selected, and `×` clears it. Each is a change
+    undone as the others.
   - *Filter*: the loupe of the head, or Ctrl+F, opens a filter under the head while a node is selected, its text
     focused; each key typed keeps the rows whose label, or the name of whose section, holds the text, whatever the case
     of its letters, a section named by it keeping all of its rows, and the panels below (*Materials*, *Convex hulls*,
@@ -519,12 +525,12 @@ the assets, shared by every mesh node drawing it, so a change is seen at once in
 
   The head, the filter and the footer stay in place, the sections and the panels scrolling between them instead of
   growing the editor.
-- **Materials**: a mesh node has a panel of the materials of its parts (`MaterialSlotsPanel`): a row per part, the
-  material it is drawn with and where it comes from (a file, local to the scene, embedded in the model, built in, `own:`
-  before the material of the mesh itself). The part picked has its material edited in a tab of its own (*Edit the
-  material*, its preview drawing the mesh), is given a copy of it local to the scene (*Make unique*) or in a
-  `.material` file (*Duplicate to a file…*, opened in a tab), a material file chosen (*Use a material file…*), or its
-  own material again (*Use the part's own*), each a change of the materials of the node.
+- **Materials**: a mesh node has a panel of the materials of its parts (`MaterialSlotsPanel`), a reference per part
+  naming the material it is drawn with, its tooltip telling where it comes from (a file, local to the scene, embedded in
+  the model, built in): a click chooses a material file, `→` opens the material in a tab of its own, its preview drawing
+  the mesh, and `×`, present for a part given a material, gives it its own again. The part a material was opened from is
+  named in the material editor, while it draws it, and is given a copy of it there, opened in turn: local to the scene
+  (*Make unique*) or in a `.material` file (*Duplicate to a file…*). Each is a change of the materials of the node.
 - **Convex hulls**: a mesh node of a model file has a panel of the convex decomposition saved next to its file (`teapot.obj` giving
   `teapot.hulls`, see the convex decomposition of `doc/physics.md`), the shape of a body of the hulls of the model: the
   hulls and their vertices, the settings they were made with, drawn over the model, each in its colour, in the `hulls`
