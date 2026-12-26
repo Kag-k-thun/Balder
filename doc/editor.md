@@ -154,8 +154,9 @@ The choice before Play names the camera the game is played through, kept by each
 Through a camera of the scene, the viewport leaves its controls (the keys and the moves of the mouse going to the game)
 and its overlays out (the grid, the icons, the colliders, the axes of the view); through the editor camera they stay. In
 both, a click selects nothing and the gizmo draws no handle. A scene without a camera is played through the editor
-camera. The outline shows the nodes played. The scene cannot change while it is played: a command is refused, the
-status bar telling to stop the game first, undo and redo do nothing; *Save* writes the nodes edited, not the nodes
+camera. The outline shows the nodes played. Only the properties of the nodes change while the scene is played (see
+*Live tuning*): adding, removing, renaming and moving nodes in the tree are refused, the status bar telling to stop the
+game first, undo and redo do nothing; *Save* writes the nodes edited, not the nodes
 played; showing another tab, closing the scene, compiling the library of the game or going back to the project manager
 stops the game first.
 
@@ -163,6 +164,26 @@ The game played reads the input actions of the project (`[actions]`, installed a
 settings are saved), through the scene while the viewport has the focus: typing in a field of the inspector moves
 nothing. Its requests are run at the next update of the editor (`PlayBar::update`): `changeScene` stops the game, opens
 the scene named in its tab and plays it, `quitGame` stops it. Nothing is played while the game is exported.
+
+### Live tuning
+
+A node played, selected in the outline, shows its values in the inspector as the game changes them, read ten times a
+second (`InspectorPanel::update`), the field being typed left alone. A field changed is given to the node played at
+once, between two ticks, the shape of a body and the capsule of a character included; the projection of a camera and
+the active camera, which replace or choose a node, wait for the game to stop, and a property without a setter is told.
+These changes stay out of the history, and Stop drops them with the nodes played.
+
+They are listed at the bottom of the inspector (`TuningPanel`), a box each, with the value of the scene edited and the
+one given: `player: Dodge speed 6.5 → 6.7`. **Keep the checked** gives those checked to the nodes edited as one change
+(`TuningCommand`), undone at once, while the game is played or once it is stopped; **Forget them** clears the list. The
+list belongs to the document: it stays after Stop, and goes when the scene is played again or the library of the game
+is reloaded.
+
+What is kept is the part changed by hand (`Tuning`, `balder::scene::edit`), not the whole property: the height typed of
+a node the game moved leaves its other coordinates as the scene has them, the speed of the second step of a combo leaves
+its other steps; a list whose elements were added or removed is kept whole. The nodes played are matched with the nodes
+edited by their ids: a node the game spawned has no counterpart, its changes are made but not listed, the status bar
+telling so.
 
 ## Project settings
 
@@ -554,6 +575,9 @@ executed after commands undone drops them; an open starts the history again (`st
 - **Merging.** A command executed right after another one may merge into it (`merge`), the two being undone as one: the
   inspector names the field a change was typed in, and the changes of the same nodes in the same field merge
   (`PropertyEdit::extendedTo`). An undo, a redo or a save ends the merging.
+- **While the scene is played**, `execute` takes the commands changing properties alone (`isLive`: `PropertyCommand` and
+  `BodyCommand`), makes them on the nodes played without keeping them in the history, and gives their values to the
+  `Tuning` of the document (`tune`); `SceneEditor::keepTuned` makes a `TuningCommand` of them.
 - **Unsaved changes.** The editor keeps the position of its history at the last save (`markSaved`): the scene has
   unsaved changes while the history is elsewhere, and for good once the commands undone past that save are dropped.
 
@@ -571,6 +595,7 @@ executed after commands undone drops them; an open starts the history again (`st
 | `ReparentCommand` | nodes and the nodes under them moved under another parent or among their siblings, dropped in the outline | moving them back to their parents, places, names and transforms |
 | `WrapCommand` | nodes put under new bodies at their places, of shapes fitted to them, a volume turned into a trigger, the bodies selected | the nodes moved back to their parents, places and transforms, the bodies detached |
 | `DuplicateCommand` | copies of nodes beside them, sharing the geometry of their meshes, selected | detaching the copies |
+| `TuningCommand` | the values changed by hand while the scene was played, those checked, given to the nodes edited, the shapes of the bodies first | the values and the shapes before |
 | `ConnectionsCommand` | the connections of the signals of an actor, one made or removed in the inspector | the connections before |
 | `OpenCommand` | the nodes of the scene replaced by those of a scene file | attaching the nodes replaced again |
 
