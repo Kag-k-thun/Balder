@@ -278,6 +278,7 @@ SpinBox #COUNT 3 { min: 1; max: 12; decimals: 0; on-change: count; }
 SpinBox #X 0 { prefix: "X"; decimals: 2; on-change: moved; }            // the letter of an axis before the value
 InputText #FIND { on-edit: search; on-validate: found; }                // fn search (mut self, text: [c8])
 ProgressBar #LEVEL 0.25 { max: 1; }
+RadialGauge #CHARGE 0.4 { max: 1; start: -135; sweep: 270; }             // a dial open at the bottom, in degrees from the top
 Dropdown #THEME "Dark", "Light" { selected: 0; on-change: theme; }      // fn theme (mut self, index: usize)
 ListView #FILES { multiple: true; on-select: picked; on-activate: open; }  // fn picked (mut self, rows: [usize])
 TreeView #FOLDERS { on-select: browsed; on-activate: reached; }         // fn browsed (mut self, nodes: [[usize]])
@@ -1202,6 +1203,17 @@ The attributes of a type are set in the block of a node, `max-length: 64;`, its 
 - **States:** `hover`, `focus`, `pressed`
 - **Parts:** `label`, `shortcut`
 - **Properties:** none
+
+### `RadialGauge`
+
+- **Attributes:** `tab-index`: an integer; `tooltip`: a string; `tooltip-shortcut`: a string; `value`: a number; `min`: a number; `max`: a number; `start`: a number; `sweep`: a number
+- **Default attribute:** `value`
+- **Children:** none
+- **Attributes of the children:** none
+- **Signals:** `on-click` (u8), `on-focus`, `on-blur`
+- **States:** `hover`, `focus`, `pressed`
+- **Parts:** `track`, `fill`
+- **Properties:** `thickness`: a length in px
 
 ### `RadioButton`
 
