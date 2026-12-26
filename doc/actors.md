@@ -178,7 +178,7 @@ tagged #[export] is a f32, a vec3, …`).
 ### `#[structure]`, on a record: a value of several fields
 
 A record tagged `#[structure]`, built without argument, groups values that go together; its fields tagged `#[export]`
-are the ones the inspector edits and the scene files hold, of the types above but the path of a file (`asset`), with the
+are the ones the editor edits, in the tab of the actor, and the scene files hold, of the types above but the path of a file (`asset`), with the
 same parameters (`group` and `set` apart). A property holds one, or a list of them:
 
 ```

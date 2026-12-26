@@ -1,0 +1,1793 @@
+in property_rows;
+
+use balder_editor::{body_reshape, command, editor, naming, node_picking, value_text};
+use balder_editor::command::{active_camera, body, projection, property};
+use balder::core::application::signal;
+use balder::core::error;
+use balder::interface;
+use balder::interface::loader::registry::behaviors;
+use balder::interface::widget;
+use balder::interface::widget::button::{check, dropdown, push};
+use balder::interface::widget::layout::{collapsible, linear};
+use balder::interface::widget::text::_;
+use balder::math::{_, utils};
+use balder::scene::actors::node_classes;
+use balder::scene::description::kind;
+use balder::scene::edit::{body_edit, property_edit};
+use balder::scene::node::node3D;
+use balder::scene::node::node3D::{body, body_shape, camera};
+use balder::scene::property::{kind, name_kind, name_source, node_property, node_schema, value};
+use balder::utils::path;
+
+use std::{char, fs, stream, time, uuid};
+
+use ::sdl3::mouse;
+
+// The fields of the axes of a vector row
+def AXES = ["X", "Y", "Z"];
+
+// The class of a section or of a row the nodes shown do not use, displayed none (see inspector.style)
+def ABSENT = "absent";
+
+// The class of the field of a reference waiting for a node to be clicked, or for the file dragged over it (see
+// inspector.style)
+def WAITING = "waiting";
+
+// The keys of the properties the editor changes through commands of their own: the projection of a camera replaces it
+// (see ProjectionCommand), the active camera is one of the scene (see ActiveCameraCommand); the shape of a body is
+// another one (see body_reshape)
+def PROJECTION = "Camera/projection";
+def ACTIVE = "Camera/active";
+
+// What a change typed in a row gives a node (see RowChange): a number, a component of a vector, a box toggled, a
+// choice, a text, a layer set or cleared, the node referred to
+def CHANGE_NUMBER = 0u32;
+def CHANGE_AXIS = 1u32;
+def CHANGE_FLAG = 2u32;
+def CHANGE_CHOICE = 3u32;
+def CHANGE_TEXT = 4u32;
+def CHANGE_BIT = 5u32;
+def CHANGE_NODE = 6u32;
+
+// The time between two readings of the node played, in milliseconds
+def LIVE_PERIOD = 100u64;
+
+// What the paths of the files of the project start with
+def PROJECT_PREFIX = "res:/";
+
+// What a row writes of the nodes selected (see writeRow): it is shown; it is hidden, nothing being selected or its
+// property not applying to the node inspected; it is hidden as the node inspected has its property but another node
+// selected does not
+def ROW_SHOWN = 0u32;
+def ROW_HIDDEN = 1u32;
+def ROW_UNSHARED = 2u32;
+
+/**
+ * A row, the fields of the property of a key, shared by the classes declaring that key (see
+ * NodeProperty::key)
+ * */
+record InspectorRow {
+
+    // The key of the property
+    pub let key: [c8];
+
+    // The first declaration of the key, giving the row its kind, its label and its range
+    pub let property: &NodeProperty;
+
+    // The path of the section holding the row, and of the row
+    pub let section: [c8];
+    pub let path: [c8];
+
+    // True when the row changes the property, false when it only tells its value
+    pub let editable: bool;
+
+    pub self (key: [c8], property: &NodeProperty, section: [c8], path: [c8], editable: bool)
+        with key = key
+        , property = property
+        , section = section
+        , path = path
+        , editable = editable
+    {}
+
+}
+
+/**
+ * The value a row shows, compared with the one of the node played (see PropertyRows::update)
+ * */
+@data
+record WrittenRow {
+
+    // The index of the row
+    pub let row: usize = 0us;
+
+    // The value its fields hold
+    pub let value: PropertyValue = PropertyValue();
+}
+
+/**
+ * A change typed in a row, given to the property of each node selected (see changedValue)
+ * */
+@data
+record RowChange {
+
+    // What the change is, CHANGE_NUMBER to CHANGE_NODE
+    pub let how: u32 = CHANGE_NUMBER;
+
+    // The number typed, of a number or of a component of a vector, in degrees for the angles
+    pub let number: f32 = 0.0f;
+
+    // The component of a vector, the choice, the layer changed
+    pub let index: u32 = 0u32;
+
+    // The box toggled on, the layer set
+    pub let on: bool = false;
+
+    // The text validated, the path of the file chosen
+    pub let text: [c8] = "";
+
+    // The id of the node referred to
+    pub let node: Uuid = Uuid::nil();
+}
+
+/**
+ * The rows of the properties of nodes, under a widget of the interface of the editor (the inspector): a section for each
+ * group of the properties the schemas of the node classes declare (see NodeSchema), holding a row for each property
+ * @info:
+ * The rows are built from the schemas of every class a scene file describes (see schemas), again when the library of the
+ * game changes its actor classes (see rebuild): a property of a key has one row, shared by the classes declaring that
+ * key. A row is shown when every node has its property and the property applies to the last node (the cone of a spot
+ * light, see NodeProperty.condition), its fields holding the values of that node; a section is shown while one of its
+ * rows is. A property given to a node only at its creation is told, not changed, but those the editor changes its own
+ * way: the projection and the activation of a camera (the last node only), the shape of a body and its sizes, the
+ * capsule of a character.
+ *
+ * A list or a structure has a group of rows, one per element or per field, built again when its elements change; a list is
+ * edited while the nodes all hold the same one. The key of a part of a property is the one of the property followed by its
+ * address (see partKey).
+ *
+ * A field changed gives each node the value through a PropertyCommand, a component of a vector or a layer changing that
+ * component or that layer of each node, its others kept; the steps of one field merge into one command.
+ *
+ * The rows of the inspector are compact: a list or a structure is one row telling what it holds, the tab editing the
+ * actor being asked for as it is clicked (see detailsAsked), which has the full rows, those of the properties the actor
+ * classes declare first, a button playing the clip a property names (see clipAsked).
+ *
+ * A property referring to a node takes the next node clicked in the viewport or in the outline (see NodePicking), one
+ * referring to a file a file asked of the activity (see fileAsked) or dropped from the Files panel (see dropFile).
+ *
+ * While the scene is played, the rows follow the values the game gives the last node (see update), but the field having
+ * the focus, whose text is being typed; a field changed is given to the nodes played, the box emitting the slots between
+ * two ticks of the scene (see SceneEditor::execute).
+ * */
+#[behavior]
+pub class PropertyRows over Behavior {
+
+    // The interface holding the fields
+    let dmut _gui: &WidgetManager;
+
+    // The mailbox the slot of the picking of a node is emitted in
+    let dmut _box: &SlotEmitter;
+
+    // Shows a message in the status bar
+    let _status: dg ([c8])-> void;
+
+    // The name the behavior is mounted under, naming the slots of the rows, and the path of the widget holding the sections
+    let _name: [c8];
+    let _root: [c8];
+
+    // True for the rows of the elements of the lists and of the fields of the structures, false for a row telling each
+    let _full: bool;
+
+    // The editor of the scene, once bound
+    let dmut _editor: (&SceneEditor)? = none;
+
+    // The nodes whose properties are shown, and the schema of the class of each
+    let dmut _selection: [&Node3D] = [];
+    let mut _schemas: [&NodeSchema] = [];
+
+    // The rows of the properties, in the order of their sections
+    let mut _rows: [InspectorRow] = [];
+
+    // The sections of the groups, by name, with their paths
+    let mut _sections: [([c8], [c8])] = [];
+
+    // The text the rows are filtered by, in lower case, empty to show them all
+    let mut _filter: [c8] = "";
+
+    // The number of the rows passing the filter hidden by the last write as a node does not have their property
+    let mut _unshared: u32 = 0u32;
+
+    // What the rows of the parts of each list and structure are built for, by the key of the property (see shapeOf)
+    let dmut _shapes: [[c8] => [c8]] = copy [];
+
+    // The values the rows shown were given last, a row with a field left as it is typed keeping the value before
+    let mut _written: [mut WrittenRow] = [];
+
+    // True while the rows are written as the game changes the node played, the field having the focus being left alone,
+    // and true once one was
+    let mut _live: bool = false;
+    let mut _skipped: bool = false;
+
+    // The time since the node played was read
+    let mut _sinceRead: u64 = 0u64;
+
+    // Whether each section was expanded, by path, when a filter was typed, restored once it is cleared
+    let dmut _folds: [[c8] => bool] = copy [];
+
+    // The picking of the node a property refers to, and the key of that property
+    let dmut _picking: &NodePicking;
+    let mut _pickKey: [c8] = "";
+
+    // The key of the property a file is asked for
+    let mut _fileKey: [c8] = "";
+
+    // The row a file is dragged over, none without
+    let mut _dropRow: (usize)? = none;
+
+    // Emitted with the kind of the asset to choose a file of, and with the path of the file to show in the Files panel
+    let dmut _fileAsked: &Signal!{[c8]} = copy Signal!{[c8]} ();
+    let dmut _fileShown: &Signal!{[c8]} = copy Signal!{[c8]} ();
+
+    // Emitted when a compact row is clicked, its list or its structure to be edited in the tab of the actor
+    let dmut _detailsAsked: &Signal!{()} = copy Signal!{()} ();
+
+    // Emitted with the name of a clip to play
+    let dmut _clipAsked: &Signal!{[c8]} = copy Signal!{[c8]} ();
+
+    // Emitted when a node waits to be picked in the scene, or the scene is to be shown where a reference goes, and once
+    // the node is picked, or its picking cancelled
+    let dmut _sceneAsked: &Signal!{()} = copy Signal!{()} ();
+    let dmut _picked: &Signal!{()} = copy Signal!{()} ();
+
+    /**
+     * @params:
+     *    - gui: the interface holding the fields
+     *    - box: the mailbox the slot of the picking of a node is emitted in
+     *    - status: shows a message in the status bar
+     *    - picking: the picking of a node, answered by the viewport and the outline
+     *    - name: the name the behavior is mounted under
+     *    - root: the path of the widget receiving the sections
+     *    - full: true for a row per element of the lists and per field of the structures, false for compact rows
+     * */
+    pub self (dmut gui: &WidgetManager, dmut box: &SlotEmitter, status: dg ([c8])-> void, dmut picking: &NodePicking,
+              name: [c8], root: [c8], full: bool = false)
+        with _gui = alias gui
+        , _box = alias box
+        , _status = status
+        , _name = name
+        , _root = root
+        , _full = full
+        , _picking = alias picking
+    {}
+
+    /**
+     * Change the nodes through the editor of a scene, once the interface is loaded
+     * */
+    pub fn bind(mut self, dmut editor: &SceneEditor) {
+        self._picking:.answered():.connect(alias self._box, &self:.onNodePicked);
+        self._editor = (alias editor)?;
+    }
+
+    /**
+     * @returns: the signal emitted when a file is to be chosen for a property, with the kind of its assets, empty for any
+     * file (see giveFile)
+     * */
+    pub fn fileAsked(mut self)-> dmut &Signal!{[c8]} {
+        alias self._fileAsked
+    }
+
+    /**
+     * @returns: the signal emitted when the file of a property is to be shown in the Files panel, with its project path
+     * */
+    pub fn fileShown(mut self)-> dmut &Signal!{[c8]} {
+        alias self._fileShown
+    }
+
+    /**
+     * @returns: the signal emitted when a list or a structure of a compact row is to be edited in the tab of its actor
+     * */
+    pub fn detailsAsked(mut self)-> dmut &Signal!{()} {
+        alias self._detailsAsked
+    }
+
+    /**
+     * @returns: the signal emitted with the name of the clip to play, chosen in a full row or played by its button
+     * */
+    pub fn clipAsked(mut self)-> dmut &Signal!{[c8]} {
+        alias self._clipAsked
+    }
+
+    /**
+     * @returns: the signal emitted when the panels of the scene are to be shown: a node is to be picked in them, or a
+     * reference was gone to
+     * */
+    pub fn sceneAsked(mut self)-> dmut &Signal!{()} {
+        alias self._sceneAsked
+    }
+
+    /**
+     * @returns: the signal emitted once the node waited for is picked, or its picking cancelled
+     * */
+    pub fn picked(mut self)-> dmut &Signal!{()} {
+        alias self._picked
+    }
+
+    /**
+     * @returns: true iif a node is waited for
+     * */
+    @field
+    pub fn isPicking(self)-> bool {
+        self._pickKey.len != 0us
+    }
+
+    /**
+     * @returns: true iif the rows are built (see build)
+     * */
+    @field
+    pub fn isBuilt(self)-> bool {
+        self._rows.len != 0us
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          ROWS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Drop the rows with what they know of the classes they were built for, no node shown any longer: the library of the
+     * game is closed
+     * */
+    pub fn clear(mut self) {
+        self:.endPicking();
+        self._gui:.holdLayout();
+        if let Ok(dmut l: &LinearLayout) = self._gui:.find(self._root) { l:.removeChilds(); }
+        self._selection = [];
+        self._schemas = [];
+        self._rows = [];
+        self._written = [];
+        self._sections = [];
+        self._shapes = copy [];
+        self._folds = copy [];
+        self._dropRow = none;
+        self._gui:.releaseLayout();
+    }
+
+    /**
+     * Create the section of each group and the row of each property of the schemas, in the order of the schemas, the
+     * interface laid out once they are all created
+     * */
+    pub fn build(mut self) {
+        self._gui:.holdLayout();
+        if self._full { self:.buildOwnSections(); }
+
+        for schema in self.shownSchemas() {
+            for g in schema.groups {
+                self:.sectionOf(g.name, folded-> g.folded);
+            }
+
+            for p in schema.properties {
+                // the materials of a mesh have a panel of their own (see MaterialSlotsPanel)
+                if p.kind == PropertyKind::ASSETS && p.asset == "material" { continue; }
+
+                let mut known = false;
+                for r in self._rows if r.key == p.key() { known = true; }
+                if !known { self:.addRow(p); }
+            }
+        }
+
+        self._gui:.releaseLayout();
+    }
+
+    /**
+     * @returns: the schemas the rows are built from: those of the actor classes for the full rows, which show actors
+     * */
+    fn shownSchemas(self)-> [&NodeSchema] {
+        if !self._full { return schemas(); }
+        copy [c.schema() for c in actorClasses()]
+    }
+
+    /**
+     * Create the sections of the groups the actor classes declare of their own, before those they have of the classes of
+     * the engine
+     * */
+    fn buildOwnSections(mut self) {
+        let all = schemas();
+        let engine = all[0us .. all.len - actorClasses().len];
+        for schema in self.shownSchemas() {
+            for g in schema.groups {
+                let mut own = true;
+                for s in engine {
+                    for x in s.groups if x.name == g.name { own = false; }
+                }
+
+                if own { self:.sectionOf(g.name, folded-> g.folded); }
+            }
+        }
+    }
+
+    /**
+     * @returns: the path of the section of a group, created after the others the first time
+     * @params:
+     *    - folded: true for a section folded at first
+     * */
+    fn sectionOf(mut self, group: [c8], folded: bool = false)-> [c8] {
+        for s in self._sections if s._0 == group { return s._1; }
+
+        let id = idOf(group);
+        let path = self._root ~ "/" ~ id;
+        {
+            self._gui:.instantiate("PropertySection", group, parent-> self._root, id-> id,
+                                   attributes-> if folded { "expanded: false;" } else { "" });
+        } catch {
+            err: &BalderError => { self._status(err.msg); }
+        }
+
+        self._sections ~= [(group, path)];
+        path
+    }
+
+    /**
+     * Create the row of a property in the section of its group, of the kind of the property, or telling its value when
+     * the editor does not change it
+     * */
+    fn addRow(mut self, p: &NodeProperty) {
+        let key = p.key();
+        let section = self:.sectionOf(p.group);
+        let id = idOf(p.name);
+        let path = section ~ "/" ~ id;
+        let editable = p.settable() || isOwnEdit(key);
+        {
+            if editable {
+                self:.addField(p, key, section, id, labelOf(p));
+            } else {
+                self._gui:.instantiate("NoteRow", labelOf(p), parent-> section, id-> id);
+            }
+        } catch {
+            err: &BalderError => { self._status(err.msg); }
+        }
+
+        self._rows ~= [InspectorRow(key, p, section, path, editable && !isTold(p))];
+    }
+
+    /**
+     * Create the fields changing a property, or a part of one (see NodeProperty::parts), of its kind, under a widget; a
+     * list and a structure get their group, empty until a node is inspected (see syncParts)
+     * @params:
+     *    - key: the key of the property, followed by the address of the part (see partKey)
+     *    - parent: the path of the widget receiving the row
+     *    - id: the id of the row
+     * */
+    fn addField(mut self, p: &NodeProperty, key: [c8], parent: [c8], id: [c8], label: [c8])
+        throws BalderError
+    {
+        let r = p.range;
+        let bounds = f"min: ${decimal(r.min)}; max: ${decimal(r.max)}; step: ${decimal(r.step)}; ";
+        let slot = quoted(key);
+        if !self._full && isCompound(p) {
+            self._gui:.instantiate("PartsRow", label, parent-> parent, id-> id,
+                                   attributes-> f"on-open: ${self._name}::details;");
+            return;
+        }
+
+        match p.kind {
+            PropertyKind::NUMBER => {
+                self._gui:.instantiate("NumberRow", label, parent-> parent, id-> id,
+                                       attributes-> bounds ~ f"decimals: ${r.decimals}; on-change: ${self._name}::number(${slot});");
+            }
+            PropertyKind::COUNT => {
+                self._gui:.instantiate("NumberRow", label, parent-> parent, id-> id,
+                                       attributes-> bounds ~ f"decimals: 0; on-change: ${self._name}::number(${slot});");
+            }
+            PropertyKind::VECTOR | PropertyKind::COLOR => {
+                self._gui:.instantiate("VectorRow", label, parent-> parent, id-> id,
+                                       attributes-> bounds ~ f"decimals: ${r.decimals}; "
+                                       ~ f"on-x: ${self._name}::axis(${slot}, 0); on-y: ${self._name}::axis(${slot}, 1); on-z: ${self._name}::axis(${slot}, 2);");
+            }
+            PropertyKind::BOOL => {
+                self._gui:.instantiate("CheckRow", label, parent-> parent, id-> id,
+                                       attributes-> f"on-toggle: ${self._name}::flag(${slot});");
+            }
+            PropertyKind::CHOICE => {
+                let mut items = "";
+                for i, c in p.choices {
+                    items = items ~ (if i == 0us { "" } else { ", " }) ~ quoted(c.label);
+                }
+
+                self._gui:.instantiate("ChoiceRow", label, parent-> parent, id-> id,
+                                       attributes-> f"items: ${items}; on-change: ${self._name}::choice(${slot});");
+            }
+            PropertyKind::STRING | PropertyKind::TEXTS => {
+                if p.names.hasValue {
+                    // its items are those of the node inspected, given as it is written (see writeName)
+                    if self._full && isClip(p) {
+                        self._gui:.instantiate("ClipRow", label, parent-> parent, id-> id,
+                                               attributes-> f"on-change: ${self._name}::name(${slot}); on-play: ${self._name}::play(${slot});");
+                        return;
+                    }
+
+                    self._gui:.instantiate("ChoiceRow", label, parent-> parent, id-> id,
+                                           attributes-> f"items: \"\"; on-change: ${self._name}::name(${slot});");
+                    return;
+                }
+
+                self._gui:.instantiate("TextRow", label, parent-> parent, id-> id,
+                                       attributes-> f"on-validate: ${self._name}::text(${slot});");
+            }
+            PropertyKind::ASSET | PropertyKind::NODE => {
+                let hint = if p.kind == PropertyKind::NODE {
+                    "Click, then click the node in the viewport or in the outline"
+                } else if self._full { "Choose a file" } else { "Choose a file, or drop one from the Files panel" };
+                self._gui:.instantiate("ReferenceRow", label, parent-> parent, id-> id,
+                                       attributes-> f"hint: ${quoted(hint)}; on-choose: ${self._name}::choose(${slot}); on-show: ${self._name}::show(${slot}); on-clear: ${self._name}::clear(${slot});");
+            }
+            PropertyKind::LAYERS => {
+                self._gui:.instantiate("LayersRow", label, parent-> parent, id-> id);
+                self:.addBits(parent ~ "/" ~ id, slot);
+            }
+            PropertyKind::LIST => {
+                self._gui:.instantiate("ListRow", label, parent-> parent, id-> id,
+                                       attributes-> f"on-add: ${self._name}::add(${slot});");
+            }
+            PropertyKind::STRUCTURE => {
+                self._gui:.instantiate("StructureRow", label, parent-> parent, id-> id);
+            }
+            _ => {
+                self._gui:.instantiate("NoteRow", label, parent-> parent, id-> id);
+            }
+        }
+    }
+
+    /**
+     * Make the rows of a list or a structure those of its value: a row per element, with the buttons moving and removing
+     * it, or per field, built again when elements were added or removed, the fields kept otherwise
+     * @params:
+     *    - row: the path of the group of the property
+     *    - shape: what the rows built are for, empty for none (see shapeOf)
+     * */
+    fn syncParts(mut self, row: [c8], p: &NodeProperty, key: [c8], v: PropertyValue, shape: [c8]) {
+        if let Ok(known) = self._shapes[key] {
+            if known == shape { return; }
+        }
+
+        self._shapes[key] = dcopy shape;
+        if let Ok(dmut l: &LinearLayout) = self._gui:.find(row ~ "/ITEMS") { l:.removeChilds(); }
+        if shape.len == 0us { return; }
+
+        {
+            self:.addParts(row, p, key, v);
+        } catch {
+            err: &BalderError => { self._status(err.msg); }
+        }
+    }
+
+    /**
+     * Create the rows of the parts of a value in its group (see syncParts)
+     * */
+    fn addParts(mut self, row: [c8], p: &NodeProperty, key: [c8], v: PropertyValue)
+        throws BalderError
+    {
+        let items = row ~ "/ITEMS";
+        for i, item in v.items {
+            let part = if let Ok(d) = p.partAt(copy [i]) { d } else { continue; };
+            let at = partKey(key, i);
+            if p.kind == PropertyKind::STRUCTURE {
+                self:.addField(part, at, items, f"P${i}", labelOf(part));
+                if isCompound(part) { self:.addParts(partPath(row, p, i), part, at, item); }
+                continue;
+            }
+
+            let slot = quoted(at);
+            self._gui:.instantiate("ItemRow", parent-> items, id-> f"P${i}",
+                                   attributes-> f"on-up: ${self._name}::up(${slot}); on-down: ${self._name}::down(${slot}); on-remove: ${self._name}::remove(${slot});");
+            if part.kind == PropertyKind::STRUCTURE {
+                self._gui:.instantiate("ItemTitle", f"${i + 1us}", parent-> f"${items}/P${i}/FIELD", id-> "TITLE");
+                self:.addParts(partPath(row, p, i), part, at, item);
+            } else {
+                self:.addField(part, at, f"${items}/P${i}/FIELD", "VALUE_ROW", f"${i + 1us}");
+            }
+        }
+    }
+
+    /**
+     * Create the 32 boxes of the layers of a row, in four rows of eight, each toggled to the slot 'bit' of its layer
+     * @params:
+     *    - slot: the key of the property, quoted
+     * */
+    fn addBits(mut self, row: [c8], slot: [c8])
+        throws BalderError
+    {
+        for r in 0u32 .. 4u32 {
+            let line = f"R${r}";
+            self._gui:.instantiate("BitRow", parent-> row, id-> line);
+            for b in r * 8u32 .. r * 8u32 + 8u32 {
+                self._gui:.instantiate("BitBox", f"${b}", parent-> row ~ "/" ~ line, id-> f"B${b}",
+                                       attributes-> f"on-toggle: ${self._name}::bit(${slot}, ${b});");
+            }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          SHOWING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Show the properties of nodes, the last one giving the values of the rows, no row being shown without a node
+     * */
+    pub fn show(mut self, dmut nodes: [&Node3D]) {
+        self:.endPicking();
+        self._selection = alias nodes;
+        self._schemas = copy [schemaOfNode(n) for n in self._selection];
+        self:.refresh();
+    }
+
+    /**
+     * Write the properties of the last node in the rows again, without emitting their signals, the interface laid out
+     * once they are all written
+     * */
+    pub fn refresh(mut self) {
+        self._gui:.holdLayout();
+        self:.writeRows();
+        self._gui:.releaseLayout();
+    }
+
+    /**
+     * @returns: the last node, giving the values of the rows, none without a node
+     * */
+    fn lastNode(mut self)-> dmut (&Node3D)? {
+        if self._selection.len == 0us { return none; }
+        (alias self._selection[$ - 1us])?
+    }
+
+    /**
+     * @returns: the number of the rows passing the filter hidden as a node does not have their property
+     * */
+    @field
+    pub fn unshared(self)-> u32 {
+        self._unshared
+    }
+
+    /**
+     * @returns: true iif the nodes inspected are played
+     * */
+    @field
+    fn played(self)-> bool {
+        if let Ok(e) = self._editor { e.played } else { false }
+    }
+
+    /**
+     * Write what the game changed of the node played in the rows showing it, ten times a second, the field having the
+     * focus left as it is typed; called at each update of the editor, after the ticks of the scene
+     * */
+    pub fn update(mut self, delta: Duration) {
+        if !self.played || self._selection.len == 0us { return; }
+
+        self._sinceRead += delta.allMillis;
+        if self._sinceRead < LIVE_PERIOD { return; }
+        self._sinceRead = 0u64;
+
+        let schema = self._schemas[$ - 1us];
+        let dmut node = alias self._selection[$ - 1us];
+        let mut changed: [usize] = [];
+        let mut chosen = false;
+        for w in self._written {
+            if let Ok(p) = schema.propertyOfKey(self._rows[w.row].key) {
+                if p.get(alias node) == w.value { continue; }
+                changed ~= [w.row];
+
+                // the rows shown may depend on a choice
+                if p.kind == PropertyKind::CHOICE { chosen = true; }
+            }
+        }
+
+        if changed.len == 0us { return; }
+
+        self._gui:.holdLayout();
+        self._live = true;
+        if chosen { self:.writeRows(); } else {
+            for i in changed { self:.writeRow(i); }
+        }
+
+        self._live = false;
+        self._gui:.releaseLayout();
+    }
+
+    /**
+     * Write the properties of the node inspected in the rows, those the nodes selected use present with their sections,
+     * the others absent, those hidden as a node does not have their property counted
+     * */
+    fn writeRows(mut self) {
+        let mut shownSections: [[c8]] = [];
+        let mut unshared = 0u32;
+        for i, row in self._rows {
+            let written = self:.writeRow(i);
+            if written != ROW_SHOWN { self:.forgetWritten(i); }
+            let matching = self.matches(row);
+            let shown = written == ROW_SHOWN && matching;
+            self:.setPresent(row.path, shown);
+            if shown { shownSections ~= [row.section]; }
+            if written == ROW_UNSHARED && matching { unshared += 1u32; }
+        }
+
+        for s in self._sections {
+            let mut shown = false;
+            for p in shownSections if p == s._1 { shown = true; }
+            self:.setPresent(s._1, shown);
+        }
+
+        self._unshared = unshared;
+    }
+
+    /**
+     * Keep the rows whose label, or the name of whose section, holds a text, whatever the case of its letters: the first
+     * filter expands every section, their folds saved, restored once the filter is empty
+     * */
+    pub fn filter(mut self, text: [c8]) {
+        let filter = lowerCase(text);
+        self._gui:.holdLayout();
+        if self._filter.len == 0us && filter.len != 0us {
+            self._folds = copy [];
+            for s in self._sections {
+                if let Ok(dmut c: &Collapsible) = self._gui:.find(s._1) {
+                    self._folds[s._1] = c.isExpanded();
+                    c:.setExpanded(true);
+                }
+            }
+        } else if self._filter.len != 0us && filter.len == 0us {
+            for s in self._sections {
+                if let Ok(expanded) = self._folds[s._1] {
+                    if let Ok(dmut c: &Collapsible) = self._gui:.find(s._1) { c:.setExpanded(expanded); }
+                }
+            }
+        }
+
+        self._filter = filter;
+        self:.refresh();
+        self._gui:.releaseLayout();
+    }
+
+    /**
+     * @returns: true iif a row passes the filter: its label or the name of its section holds it, a section named by the
+     * filter keeping all of its rows
+     * */
+    fn matches(self, row: InspectorRow)-> bool {
+        if self.holdsFilter(labelOf(row.property)) { return true; }
+        for s in self._sections if s._1 == row.section {
+            return self.holdsFilter(s._0);
+        }
+
+        false
+    }
+
+    /**
+     * @returns: true iif a text holds the filter, whatever the case of its letters; every text holds an empty filter
+     * */
+    pub fn holdsFilter(self, text: [c8])-> bool {
+        self._filter.len == 0us || contains(lowerCase(text), self._filter)
+    }
+
+    /**
+     * Write the value of the property of a row of the node inspected in its fields
+     * @returns: ROW_SHOWN when every node selected has the property and it applies to the node inspected, ROW_UNSHARED
+     * when the node inspected has it but another node selected does not, ROW_HIDDEN otherwise
+     * @params:
+     *    - index: the index of the row
+     * */
+    fn writeRow(mut self, index: usize)-> u32 {
+        let row = self._rows[index];
+        if self._selection.len == 0us { return ROW_HIDDEN; }
+
+        let schema = self._schemas[$ - 1us];
+        let dmut node = alias self._selection[$ - 1us];
+        let p = if let Ok(p) = schema.propertyOfKey(row.key) { p } else { return ROW_HIDDEN; };
+        for s in self._schemas {
+            if !s.propertyOfKey(row.key).hasValue { return ROW_UNSHARED; }
+        }
+
+        if p.kind != row.property.kind || !schema.applies(p, alias node) { return ROW_HIDDEN; }
+
+        let v = p.get(alias node);
+        self._skipped = false;
+        if !row.editable {
+            self:.keepWritten(index, v);
+            if let Ok(dmut l: &Label) = self._gui:.find(row.path ~ "/VALUE") {
+                l:.setText(f"${row.property.label}: ${display(p, v)}");
+            }
+
+            return ROW_SHOWN;
+        }
+
+        if isCompound(p) && !self._full {
+            let same = self:.sameValue(row.key, v);
+            if let Ok(dmut b: &PushButton) = self._gui:.find(row.path ~ "/VALUE") {
+                b:.setText(if same { summary(p, v) } else { "different ones" });
+            }
+
+            self:.keepWritten(index, v);
+            return ROW_SHOWN;
+        }
+
+        if isCompound(p) {
+            if holdsList(p) && !self:.sameValue(row.key, v) {
+                // the nodes selected would not keep their own elements
+                self:.syncParts(row.path, p, row.key, v, "");
+                self:.setPresent(row.path ~ "/OTHERS", true);
+                self:.setPresent(row.path ~ "/ADD", false);
+                self:.keepWritten(index, v);
+                return ROW_SHOWN;
+            }
+
+            self:.setPresent(row.path ~ "/OTHERS", false);
+            self:.setPresent(row.path ~ "/ADD", true);
+            self:.syncParts(row.path, p, row.key, v, shapeOf(p, v));
+        }
+
+        self:.writeField(row.path, p, v);
+
+        // a row holding the text being typed is written again once the focus leaves it
+        if !self._skipped { self:.keepWritten(index, v); }
+        ROW_SHOWN
+    }
+
+    /**
+     * Keep the value the fields of a row hold
+     * */
+    fn keepWritten(mut self, index: usize, v: PropertyValue) {
+        for i in 0us .. self._written.len {
+            if self._written[i].row == index {
+                self._written[i] = WrittenRow(row-> index, value-> v);
+                return;
+            }
+        }
+
+        self._written ~= [WrittenRow(row-> index, value-> v)];
+    }
+
+    /**
+     * Forget the value of a row hidden
+     * */
+    fn forgetWritten(mut self, index: usize) {
+        let mut kept: [mut WrittenRow] = [];
+        let mut found = false;
+        for w in self._written {
+            if w.row == index { found = true; } else { kept ~= [w]; }
+        }
+
+        if found { self._written = alias kept; }
+    }
+
+    /**
+     * @returns: true iif a field is left as it is, having the focus while the rows follow the node played
+     * */
+    fn isTyped(mut self, w: &Widget)-> bool {
+        if !self._live || !w.hasState("focus") { return false; }
+        self._skipped = true;
+        true
+    }
+
+    /**
+     * @returns: true iif the property of a key of every node selected holds a value
+     * */
+    fn sameValue(mut self, key: [c8], v: PropertyValue)-> bool {
+        for i, dmut n in alias self._selection {
+            if let Ok(p) = self._schemas[i].propertyOfKey(key) {
+                if !(p.get(alias n) == v) { return false; }
+            }
+        }
+
+        true
+    }
+
+    /**
+     * Write a value of a property, or of a part of one, in its fields
+     * @params:
+     *    - path: the path of the row
+     * */
+    fn writeField(mut self, path: [c8], p: &NodeProperty, v: PropertyValue) {
+        match p.kind {
+            PropertyKind::NUMBER => { self:.setNumber(path, if p.degrees { degree(v.number) } else { v.number }); }
+            PropertyKind::COUNT => { self:.setNumber(path, cast!f32(v.bits)); }
+            PropertyKind::VECTOR | PropertyKind::COLOR => {
+                let x = v.vector;
+                self:.setAxes(path, if p.degrees { makeVec3(degree(x.x), degree(x.y), degree(x.z)) } else { x });
+            }
+            PropertyKind::BOOL => { self:.setChecked(path ~ "/VALUE", v.flag); }
+            PropertyKind::CHOICE => {
+                if let Ok(i) = p.choiceIndex(v.text) {
+                    if let Ok(dmut d: &Dropdown) = self._gui:.find(path ~ "/VALUE") { d:.setSelected(i); }
+                }
+            }
+            PropertyKind::STRING | PropertyKind::TEXTS => {
+                if p.names.hasValue {
+                    self:.writeName(path, p, v);
+                    return;
+                }
+
+                if let Ok(dmut input: &InputText) = self._gui:.find(path ~ "/VALUE") {
+                    if self:.isTyped(input) { return; }
+                    input:.setText(if p.kind == PropertyKind::TEXTS { joined(v.texts) } else { v.text });
+                }
+            }
+            PropertyKind::ASSET | PropertyKind::NODE => { self:.writeReference(path, p, v); }
+            PropertyKind::LAYERS => {
+                for i in 0u32 .. 32u32 {
+                    self:.setChecked(path ~ f"/R${i / 8u32}/B${i}", (v.bits & (1u32 << i)) != 0u32);
+                }
+            }
+            PropertyKind::LIST | PropertyKind::STRUCTURE => {
+                for i, item in v.items {
+                    if let Ok(part) = p.partAt(copy [i]) { self:.writeField(partPath(path, p, i), part, item); }
+                }
+            }
+            _ => {
+                if let Ok(dmut l: &Label) = self._gui:.find(path ~ "/VALUE") { l:.setText(f"${labelOf(p)}: ${display(p, v)}"); }
+            }
+        }
+    }
+
+    /**
+     * Write what a property refers to in its field: the name of the file, the path of the node in the scene, told missing
+     * when it has none of that id; the buttons going to it and clearing it are present when they do something
+     * */
+    fn writeReference(mut self, path: [c8], p: &NodeProperty, v: PropertyValue) {
+        let mut text = "none";
+        let mut found = false;
+        let empty = if p.kind == PropertyKind::NODE { v.node.isNil() } else { v.text.len == 0us };
+        if !empty && p.kind == PropertyKind::NODE {
+            text = f"#${v.node} (missing)";
+            if let Ok(n) = self:.nodeReferred(v.node) {
+                text = shownName(n);
+                found = true;
+            }
+        } else if !empty {
+            text = Path(v.text).file();
+            found = isProjectFile(v.text);
+        }
+
+        if let Ok(dmut b: &PushButton) = self._gui:.find(path ~ "/VALUE") { b:.setText(text); }
+        self:.setPresent(path ~ "/SHOW", found);
+        self:.setPresent(path ~ "/CLEAR", !empty && !p.required);
+    }
+
+    /**
+     * @returns: the node of an id in the scene, none when it has none
+     * */
+    fn nodeReferred(mut self, id: Uuid)-> dmut (&Node3D)? {
+        if let Ok(dmut e) = alias self._editor {
+            let dmut scene = alias e.scene;
+            return alias nodeOfId(alias scene:.getRootNode(), id);
+        }
+
+        none
+    }
+
+    /**
+     * Write a text naming a clip in its dropdown, its items those of the mesh of the node inspected (see nameItems)
+     * */
+    fn writeName(mut self, path: [c8], p: &NodeProperty, v: PropertyValue) {
+        let items = self:.nameItems(p, v.text);
+        if let Ok(dmut d: &Dropdown) = self._gui:.find(path ~ "/VALUE") {
+            let labels = copy [i._0 for i in items];
+            if d.getItems() != labels { d:.setItems(labels); }
+            for i, item in items if item._1 == v.text { d:.setSelected(i); }
+        }
+    }
+
+    /**
+     * @returns: the names a text of the node inspected may take, each with its label: none, the names of the mesh (see
+     * NameSource::namesOf), and the one it has when the mesh does not have it
+     * */
+    fn nameItems(mut self, p: &NodeProperty, current: [c8])-> [([c8], [c8])] {
+        let mut items: [([c8], [c8])] = copy [("(none)", "")];
+        if self._selection.len == 0us { return items; }
+
+        let mut known = current.len == 0us;
+        if let Ok(source) = p.names {
+            for n in NameSource::namesOf(source, alias self._selection[$ - 1us]) {
+                items ~= [(n, n)];
+                if n == current { known = true; }
+            }
+        }
+
+        if !known { items ~= [(current ~ " (missing)", current)]; }
+        items
+    }
+
+    /**
+     * Check a box, or uncheck it, without emitting its signal
+     * */
+    fn setChecked(mut self, path: [c8], checked: bool) {
+        if let Ok(dmut c: &CheckBox) = self._gui:.find(path) {
+            c:.setChecked(checked);
+        }
+    }
+
+    /**
+     * Write a vector in a row of three spin boxes (see VectorRow)
+     * */
+    fn setAxes(mut self, row: [c8], value: vec3) {
+        for j, axis in AXES {
+            if let Ok(dmut s: &SpinBox) = self._gui:.find(row ~ "/" ~ axis) {
+                if self:.isTyped(s) { continue; }
+                s:.setValue(component(value, j));
+            }
+        }
+    }
+
+    /**
+     * Write a number in the spin box of a row (see NumberRow)
+     * */
+    fn setNumber(mut self, row: [c8], value: f32) {
+        if let Ok(dmut s: &SpinBox) = self._gui:.find(row ~ "/VALUE") {
+            if self:.isTyped(s) { return; }
+            s:.setValue(value);
+        }
+    }
+
+    /**
+     * Make a section or a row present, or absent, taking no room
+     * */
+    fn setPresent(mut self, path: [c8], present: bool) {
+        self:.setClass(path, ABSENT, !present);
+    }
+
+    /**
+     * Give a widget a class, or take it away, its other classes kept
+     * */
+    fn setClass(mut self, path: [c8], name: [c8], on: bool) {
+        if let Ok(dmut w) = alias self._gui:.find(path) {
+            let mut classes: [[c8]] = [];
+            for c in w.getClasses() if c != name {
+                classes ~= [c];
+            }
+
+            if on { classes ~= [name]; }
+            w:.setClasses(classes);
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          EDITING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * The number of a row changed, in degrees for an angle: every node selected takes it, the radius and the height of a
+     * body reshaping it
+     * */
+    #[slot (name-> "number")]
+    fn onNumber(mut self, key: [c8], value: f32) {
+        if key == BODY_RADIUS { self:.editBodies(SHAPE_RADIUS, 0u32, value, BodyShapeKind::BOX); return; }
+        if key == BODY_HEIGHT { self:.editBodies(SHAPE_HEIGHT, 0u32, value, BodyShapeKind::BOX); return; }
+
+        self:.edit(key, key, RowChange(how-> CHANGE_NUMBER, number-> value));
+    }
+
+    /**
+     * A field of a vector row changed: every node selected takes the value along its axis, the size of a body reshaping
+     * it
+     * @params:
+     *    - axis: 0 for X, 1 for Y, 2 for Z
+     * */
+    #[slot (name-> "axis")]
+    fn onAxis(mut self, key: [c8], axis: u32, value: f32) {
+        if key == BODY_SIZE { self:.editBodies(SHAPE_SIZE, axis, value, BodyShapeKind::BOX); return; }
+
+        self:.edit(key, f"${key} ${axis}", RowChange(how-> CHANGE_AXIS, number-> value, index-> axis));
+    }
+
+    /**
+     * A box was toggled: every node selected takes it; the box of the active camera, checked, makes the camera inspected
+     * the active camera of the scene, and unchecked is checked again, the scene keeping an active camera while it has one
+     * */
+    #[slot (name-> "flag")]
+    fn onFlag(mut self, key: [c8], on: bool) {
+        if key == ACTIVE {
+            if !on {
+                self._status("The scene is seen through one of its cameras: make another one active instead");
+            } else if let Ok(dmut c: &Camera) = alias self:.lastNode() {
+                self:.run(copy ActiveCameraCommand(alias c));
+            }
+
+            self:.refresh();
+            return;
+        }
+
+        self:.edit(key, key, RowChange(how-> CHANGE_FLAG, on-> on));
+    }
+
+    /**
+     * A choice was picked: every node selected takes it; the projection of a camera replaces the camera inspected by a
+     * camera of that projection (see ProjectionCommand), an actor over a camera keeping the one of its class; the shape
+     * of a body reshapes every body selected
+     * */
+    #[slot (name-> "choice")]
+    fn onChoice(mut self, key: [c8], index: usize) {
+        let part = if let Ok(p) = self.partOfKey(key) { p } else { return; };
+        if index >= part.choices.len { return; }
+        let name = part.choices[index].name;
+
+        if key == PROJECTION {
+            if let Ok(dmut c: &Camera) = alias self:.lastNode() {
+                if actorClassOf(c).hasValue {
+                    self._status(f"The projection of ${c.name.file()} is the one of its class");
+                    self:.refresh();
+                    return;
+                }
+
+                let projection = if name == "orthographic" { CameraProjection::ORTHOGRAPHIC } else { CameraProjection::PERSPECTIVE };
+                self:.run(copy ProjectionCommand(alias c, projection));
+            }
+
+            self:.refresh();
+            return;
+        }
+
+        if key == BODY_SHAPE { self:.editBodies(SHAPE_KIND, 0u32, 0.0f, shapeNamed(name)); return; }
+
+        self:.edit(key, key, RowChange(how-> CHANGE_CHOICE, index-> cast!u32(index)));
+    }
+
+    /**
+     * A name was picked in its dropdown: every node selected takes it
+     * */
+    #[slot (name-> "name")]
+    fn onName(mut self, key: [c8], index: usize) {
+        let part = if let Ok(p) = self.partOfKey(key) { p } else { return; };
+        let current = if let Ok(v) = self:.valueOfKey(key) { v.text } else { return; };
+        let items = self:.nameItems(part, current);
+        if index >= items.len { return; }
+
+        let name = (items[index])._1;
+        self:.edit(key, key, RowChange(how-> CHANGE_TEXT, text-> name));
+        if self._full && isClip(part) && name.len != 0us { self._clipAsked:.emit(name); }
+    }
+
+    /**
+     * The button of a clip was clicked: the clip is played
+     * */
+    #[slot (name-> "play")]
+    fn onPlay(mut self, key: [c8], b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+        if let Ok(v) = self:.valueOfKey(key) { self._clipAsked:.emit(v.text); }
+    }
+
+    /**
+     * A compact row was clicked: its list or its structure is edited in the tab of the actor
+     * */
+    #[slot (name-> "details")]
+    fn onDetails(mut self, b: u8) {
+        if b == SDL_BUTTON_LEFT { self._detailsAsked:.emit(); }
+    }
+
+    /**
+     * A text was validated: every node selected takes it, the words of the text for texts (the tags of a marker)
+     * */
+    #[slot (name-> "text")]
+    fn onText(mut self, key: [c8], text: [c8]) {
+        // a text only left, not typed, never takes back what the game gave meanwhile
+        if self.played && self.isWritten(key, text) { return; }
+        self:.edit(key, key, RowChange(how-> CHANGE_TEXT, text-> text));
+    }
+
+    /**
+     * @returns: true iif a text is the one the row of a key was given last
+     * */
+    fn isWritten(self, key: [c8], text: [c8])-> bool {
+        let (property, address) = splitKey(key);
+        for w in self._written if self._rows[w.row].key == property {
+            if let Ok(v) = w.value.at(address) {
+                return text == (if v.kind == PropertyKind::TEXTS { joined(v.texts) } else { v.text });
+            }
+        }
+
+        false
+    }
+
+    /**
+     * A layer was toggled: every node selected is put in it or taken out of it, its other layers kept
+     * */
+    #[slot (name-> "bit")]
+    fn onBit(mut self, key: [c8], bit: u32, on: bool) {
+        self:.edit(key, f"${key} ${bit}", RowChange(how-> CHANGE_BIT, index-> bit, on-> on));
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          REFERENCES          ===================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * The field of a reference was clicked: the next node clicked is the one it refers to, the field clicked again
+     * waiting for none; or a file is asked for
+     * */
+    #[slot (name-> "choose")]
+    fn onChoose(mut self, key: [c8], b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+        let part = if let Ok(p) = self.partOfKey(key) { p } else { return; };
+        let again = self._pickKey == key;
+        self:.endPicking();
+        if part.kind != PropertyKind::NODE {
+            self._fileKey = key;
+            self._fileAsked:.emit(part.asset);
+            return;
+        }
+
+        if again { return; }
+        self._pickKey = key;
+        self._picking:.begin();
+        self:.setWaiting(key, true);
+        self._sceneAsked:.emit();
+        self._status(f"Click the node ${labelOf(part)} refers to, in the viewport or in the outline (Escape to cancel)");
+    }
+
+    /**
+     * A node was clicked while one was waited for: every node selected refers to it; none when the picking is cancelled
+     * */
+    fn onNodePicked(mut self, node: (&Node3D)?) {
+        let key = self._pickKey;
+        if key.len == 0us { return; }
+
+        self:.endPicking();
+        if let Ok(n) = node {
+            self:.edit(key, key, RowChange(how-> CHANGE_NODE, node-> n.guid));
+        } else {
+            self._status("No node picked");
+        }
+
+        self._picked:.emit();
+    }
+
+    /**
+     * Wait for no node any longer (another node is inspected, another field clicked)
+     * */
+    fn endPicking(mut self) {
+        if self._pickKey.len == 0us { return; }
+        self._picking:.stop();
+        self:.setWaiting(self._pickKey, false);
+        self._pickKey = "";
+    }
+
+    /**
+     * Light the field of a reference while it waits for a node, or no longer
+     * */
+    fn setWaiting(mut self, key: [c8], waiting: bool) {
+        if let Ok(path) = self.pathOfKey(key) { self:.setClass(path ~ "/VALUE", WAITING, waiting); }
+    }
+
+    /**
+     * Go to what a property refers to: its node is selected, its file shown in the Files panel
+     * */
+    #[slot (name-> "show")]
+    fn onShow(mut self, key: [c8], b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+        let v = if let Ok(v) = self:.valueOfKey(key) { v } else { return; };
+        if v.kind != PropertyKind::NODE {
+            self._sceneAsked:.emit();
+            self._fileShown:.emit(v.text);
+            return;
+        }
+
+        if let Ok(dmut n) = alias self:.nodeReferred(v.node) {
+            if let Ok(dmut e) = alias self._editor {
+                let dmut scene = alias e.scene;
+                let dmut selection = alias scene.selection;
+                selection:.select(alias n);
+                self._sceneAsked:.emit();
+            }
+        }
+    }
+
+    /**
+     * Make a property refer to nothing
+     * */
+    #[slot (name-> "clear")]
+    fn onClear(mut self, key: [c8], b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+        let part = if let Ok(p) = self.partOfKey(key) { p } else { return; };
+        self:.endPicking();
+        self:.edit(key, key, RowChange(how-> if part.kind == PropertyKind::NODE { CHANGE_NODE } else { CHANGE_TEXT }));
+    }
+
+    /**
+     * Give the property a file was asked for (see fileAsked) the file chosen, nothing when none was asked for
+     * @params:
+     *    - path: the project path of the file, none when the choice is cancelled
+     * */
+    pub fn giveFile(mut self, path: ([c8])?) {
+        if let Ok(p) = path && self._fileKey.len != 0us {
+            self:.edit(self._fileKey, self._fileKey, RowChange(how-> CHANGE_TEXT, text-> p));
+        }
+
+        self._fileKey = "";
+    }
+
+    /**
+     * Light the field a file dragged from the Files panel is over, or none
+     * @returns: true iif it is over the field of a property referring to a file
+     * @params:
+     *    - at: the point, in the layout pixels from the top left corner of the window, none for no field
+     * */
+    pub fn showDropAt(mut self, at: (vec2)?)-> bool {
+        let row = if let Ok(a) = at { self:.fileRowAt(a) } else { none };
+        if row != self._dropRow {
+            if let Ok(r) = self._dropRow && r < self._rows.len { self:.setClass(self._rows[r].path ~ "/VALUE", WAITING, false); }
+            if let Ok(r) = row { self:.setClass(self._rows[r].path ~ "/VALUE", WAITING, true); }
+            self._dropRow = row;
+        }
+
+        row.hasValue
+    }
+
+    /**
+     * Give the property whose field is under a point the file dropped there
+     * @returns: true iif there was one
+     * @params:
+     *    - path: the project path of the file
+     *    - at: the point, in the layout pixels from the top left corner of the window
+     * */
+    pub fn dropFile(mut self, path: [c8], at: vec2)-> bool {
+        self:.showDropAt(none);
+        let row = if let Ok(r) = self:.fileRowAt(at) { self._rows[r] } else { return false; };
+        self:.edit(row.key, row.key, RowChange(how-> CHANGE_TEXT, text-> path));
+        true
+    }
+
+    /**
+     * @returns: the index of the row of a property referring to a file under a point of the window, none over no such row
+     * */
+    fn fileRowAt(mut self, at: vec2)-> (usize)? {
+        // the rows scrolled out of the inspector are not under the cursor
+        if let Ok(w) = self._gui:.find(self._root) {
+            if let Ok(body) = w.getParent() && !covers(body, at) { return none; }
+        }
+
+        for i, r in self._rows if r.editable && r.property.kind == PropertyKind::ASSET {
+            if let Ok(w) = self._gui:.find(r.path) && covers(w, at) { return i?; }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the path of the row of the property a key names, or of the part of it, none when there is none
+     * */
+    fn pathOfKey(self, key: [c8])-> ([c8])? {
+        let (property, address) = splitKey(key);
+        for r in self._rows if r.key == property {
+            let mut path = r.path;
+            let mut p = r.property;
+            for i in address {
+                path = partPath(path, p, i);
+                p = if let Ok(d) = p.partAt(copy [i]) { d } else { return none; };
+            }
+
+            return path?;
+        }
+
+        none
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CHANGES          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Give the property of a key of each node selected, or the part of it the key names, the value a change makes of its
+     * own, through a command
+     * @params:
+     *    - key: the key of the property, followed by the address of the part (see partKey)
+     *    - field: the field the change was typed in, the steps of one field merging into one command
+     * */
+    fn edit(mut self, key: [c8], field: [c8], change: RowChange) {
+        let dmut edits: [PropertyEdit] = [];
+        let (property, address) = splitKey(key);
+        for i, dmut n in alias self._selection {
+            if let Ok(p) = self._schemas[i].propertyOfKey(property) {
+                if !p.settable() { continue; }
+
+                // a part removed since the change was typed is left alone
+                let before = p.get(alias n);
+                let part = if let Ok(d) = p.partAt(address) { d } else { continue; };
+                let held = if let Ok(v) = before.at(address) { v } else { continue; };
+                let after = before.replacing(address, changedValue(part, held, change));
+                if !(after == before) { edits ~= [PropertyEdit(alias n, p, before, after)]; }
+            }
+        }
+
+        if edits.len != 0us {
+            self:.run(copy PropertyCommand(alias edits, field-> field));
+        }
+
+        // a value refused (a null direction, a far plane before the near one...) is written back
+        self:.refresh();
+    }
+
+    /**
+     * The button of a list was clicked: an element is added at its end, holding its default
+     * */
+    #[slot (name-> "add")]
+    fn onAdd(mut self, key: [c8], b: u8) {
+        if b == SDL_BUTTON_LEFT { self:.editList(key, |p, v| => { v.adding(p.parts()[0].defaultValue) }); }
+    }
+
+    /**
+     * The button of an element of a list was clicked: it is taken out of the list
+     * */
+    #[slot (name-> "remove")]
+    fn onRemove(mut self, key: [c8], b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+        let (list, i) = splitLast(key);
+        self:.editList(list, copy |_, v| => { v.removing(i) });
+    }
+
+    /**
+     * The button of an element of a list was clicked: it goes before the one above it
+     * */
+    #[slot (name-> "up")]
+    fn onUp(mut self, key: [c8], b: u8) {
+        let (list, i) = splitLast(key);
+        if b != SDL_BUTTON_LEFT || i == 0us { return; }
+        self:.editList(list, copy |_, v| => { v.swapping(i - 1us) });
+    }
+
+    /**
+     * The button of an element of a list was clicked: it goes after the one under it
+     * */
+    #[slot (name-> "down")]
+    fn onDown(mut self, key: [c8], b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+        let (list, i) = splitLast(key);
+        self:.editList(list, copy |_, v| => { v.swapping(i) });
+    }
+
+    /**
+     * Change the elements of a list of each node selected, through a command merging with none
+     * @params:
+     *    - key: the key of the property, followed by the address of the list (see partKey)
+     *    - change: the list changed, from what it is and what it holds
+     * */
+    fn editList(mut self, key: [c8], change: dg (&NodeProperty, PropertyValue)-> PropertyValue) {
+        let dmut edits: [PropertyEdit] = [];
+        let (property, address) = splitKey(key);
+        for i, dmut n in alias self._selection {
+            if let Ok(p) = self._schemas[i].propertyOfKey(property) {
+                let before = p.get(alias n);
+                let list = if let Ok(d) = p.partAt(address) { d } else { continue; };
+                let held = if let Ok(v) = before.at(address) { v } else { continue; };
+                let after = before.replacing(address, change(list, held));
+                if !(after == before) { edits ~= [PropertyEdit(alias n, p, before, after)]; }
+            }
+        }
+
+        if edits.len != 0us { self:.run(copy PropertyCommand(alias edits)); }
+        self:.refresh();
+    }
+
+    /**
+     * Give each body selected its shape changed, through a command, its settings kept
+     * @params:
+     *    - change: what is changed, SHAPE_KIND to SHAPE_HEIGHT
+     *    - axis: the side of a box changed
+     *    - value: the value of a side, a radius or a height
+     *    - kind: the kind of shape, for SHAPE_KIND
+     * */
+    fn editBodies(mut self, change: u32, axis: u32, value: f32, kind: BodyShapeKind) {
+        {
+            let dmut edits: [BodyEdit] = [];
+            for dmut n in alias self._selection {
+                if let dmut b: &PhysicsBody3D = alias n {
+                    edits ~= [editOf(alias b, change, axis, value, kind)];
+                }
+            }
+
+            if edits.len != 0us {
+                self:.run(copy BodyCommand(alias edits, field-> f"body ${change} ${axis}"));
+            }
+        } catch {
+            err: &BalderError => { self._status(err.msg); }
+        }
+
+        // a value refused (a dynamic plane, a hull without a model...) is written back
+        self:.refresh();
+    }
+
+    /**
+     * @returns: the property of a key of the node inspected, or the part of it the key names, none when it has none
+     * */
+    fn partOfKey(self, key: [c8])-> (&NodeProperty)? {
+        if self._schemas.len == 0us { return none; }
+        let (property, address) = splitKey(key);
+        if let Ok(p) = self._schemas[$ - 1us].propertyOfKey(property) { return p.partAt(address); }
+        none
+    }
+
+    /**
+     * @returns: the value of the property of a key of the node inspected, or of the part of it the key names, none when it
+     * has none
+     * */
+    fn valueOfKey(mut self, key: [c8])-> (PropertyValue)? {
+        if self._schemas.len == 0us { return none; }
+        let (property, address) = splitKey(key);
+        if let Ok(p) = self._schemas[$ - 1us].propertyOfKey(property) {
+            return p.get(alias self._selection[$ - 1us]).at(address);
+        }
+
+        none
+    }
+
+    /**
+     * Change the scene through the editor, telling in the status bar why the change failed
+     * */
+    fn run(mut self, dmut command: &EditCommand) {
+        if let Ok(dmut e) = alias self._editor {
+            {
+                e:.execute(alias command);
+            } catch {
+                err: &BalderError => {
+                    self._status(err.msg);
+                }
+            }
+        }
+    }
+
+}
+
+/**
+ * @returns: true iif the editor changes the property of a key through a command of its own, the property having no
+ * setter
+ * */
+fn isOwnEdit(key: [c8])-> bool {
+    key == PROJECTION || key == ACTIVE || key == BODY_SHAPE || key == BODY_SIZE || key == BODY_RADIUS || key == BODY_HEIGHT
+}
+
+/**
+ * @returns: true iif a path is the one of a file of the project, which the Files panel shows
+ * */
+fn isProjectFile(path: [c8])-> bool {
+    path.len > PROJECT_PREFIX.len && path[0us .. PROJECT_PREFIX.len] == PROJECT_PREFIX && isFile(projectPath(path))
+}
+
+/**
+ * @returns: true iif a widget is drawn under a point of the window, none of the widgets it is in being hidden
+ * */
+fn covers(w: &Widget, at: vec2)-> bool {
+    let from = w.getAbsolutePosition();
+    let to = from + w.getAbsoluteSize();
+    if at.x < from.x || at.y < from.y || at.x >= to.x || at.y >= to.y { return false; }
+
+    let mut shown: &Widget = w;
+    while shown.isDrawn() {
+        shown = if let Ok(p) = shown.getParent() { p } else { return true; };
+    }
+
+    false
+}
+
+/**
+ * @returns: true iif a row tells the value of a property without changing it, whatever its setter
+ * */
+fn isTold(p: &NodeProperty)-> bool {
+    p.kind == PropertyKind::ASSETS
+}
+
+/**
+ * @returns: true iif the values of a property hold others, a list or a structure
+ * */
+fn isCompound(p: &NodeProperty)-> bool {
+    p.kind == PropertyKind::LIST || p.kind == PropertyKind::STRUCTURE
+}
+
+/**
+ * @returns: true iif a property names a clip of a mesh
+ * */
+fn isClip(p: &NodeProperty)-> bool {
+    if let Ok(source) = p.names { return source.kind == NameKind::CLIP; }
+    false
+}
+
+/**
+ * @returns: true iif a property is a list, or a structure holding one
+ * */
+fn holdsList(p: &NodeProperty)-> bool {
+    if p.kind == PropertyKind::LIST { return true; }
+    for d in p.parts() if holdsList(d) { return true; }
+    false
+}
+
+/**
+ * @returns: what the rows of a value are built for, two values of the same shape having the same rows: the kinds and the
+ * names of what it holds, the elements of its lists each
+ * */
+fn shapeOf(p: &NodeProperty, v: PropertyValue)-> [c8] {
+    let mut res = f"${cast!u32(p.kind)}${p.name}";
+    if !isCompound(p) { return res; }
+
+    res = res ~ "(";
+    for i, item in v.items {
+        if let Ok(d) = p.partAt(copy [i]) { res = res ~ shapeOf(d, item) ~ " "; }
+    }
+
+    res ~ ")"
+}
+
+/**
+ * @returns: the key of a part of a property, or of a part of that one: `Attack/combo|2|1`, the second field of the third
+ * element of the combo
+ * */
+fn partKey(key: [c8], index: usize)-> [c8] {
+    f"${key}|${index}"
+}
+
+/**
+ * @returns: the key of the property a key names a part of, and the address of the part (see PropertyValue::at), empty for
+ * the property itself
+ * */
+fn splitKey(key: [c8])-> ([c8], [usize]) {
+    let mut property = key;
+    let mut address: [usize] = [];
+    let mut index = 0us;
+    let mut inside = false;
+    for i, c in key {
+        if c == '|' {
+            if inside { address ~= [index]; } else { property = key[0us .. i]; }
+            inside = true;
+            index = 0us;
+        } else if inside {
+            index = index * 10us + cast!usize(cast!u8(c) - cast!u8('0'));
+        }
+    }
+
+    if inside { address ~= [index]; }
+    (property, address)
+}
+
+/**
+ * @returns: the key of the list an element is in, and the place of the element in it
+ * */
+fn splitLast(key: [c8])-> ([c8], usize) {
+    let (_, address) = splitKey(key);
+    if address.len == 0us { return (key, 0us); }
+
+    let mut end = key.len;
+    while key[end - 1us] != '|' { end -= 1us; }
+    (key[0us .. end - 1us], address[$ - 1us])
+}
+
+/**
+ * @returns: the path of the row of a part of a list or a structure, from the path of its row (see PropertyRows::addParts)
+ * */
+fn partPath(row: [c8], p: &NodeProperty, index: usize)-> [c8] {
+    let item = f"${row}/ITEMS/P${index}";
+    if p.kind == PropertyKind::STRUCTURE { return item; }
+    if p.parts()[0].kind == PropertyKind::STRUCTURE { item } else { item ~ "/FIELD/VALUE_ROW" }
+}
+
+/**
+ * @returns: the value a change typed in a row makes of the value of a property of a node, the angles typed in degrees
+ * */
+fn changedValue(p: &NodeProperty, before: PropertyValue, c: RowChange)-> PropertyValue {
+    let typed = if p.degrees { radian(c.number) } else { c.number };
+    if c.how == CHANGE_NUMBER {
+        if p.kind == PropertyKind::COUNT { return PropertyValue::count(cast!u32((if c.number < 0.0f { 0.0f } else { c.number }) + 0.5f)); }
+        return PropertyValue::number(typed);
+    }
+
+    if c.how == CHANGE_AXIS {
+        let v = withComponent(before.vector, c.index, typed);
+        return if p.kind == PropertyKind::COLOR { PropertyValue::color(v) } else { PropertyValue::vector(v) };
+    }
+
+    if c.how == CHANGE_FLAG { return PropertyValue::flag(c.on); }
+    if c.how == CHANGE_CHOICE {
+        if cast!usize(c.index) < p.choices.len { return PropertyValue::choice(p.choices[c.index].name); }
+        return before;
+    }
+
+    if c.how == CHANGE_NODE { return PropertyValue::node(c.node); }
+    if c.how == CHANGE_TEXT {
+        if p.kind == PropertyKind::ASSET { return PropertyValue::asset(c.text); }
+        return if p.kind == PropertyKind::TEXTS { PropertyValue::texts(wordsOf(c.text)) } else { PropertyValue::text(c.text) };
+    }
+
+    if c.how == CHANGE_BIT { return PropertyValue::layers(withBit(before.bits, c.index, c.on)); }
+
+    before
+}
+
+/**
+ * @returns: a text, its letters in lower case
+ * */
+fn lowerCase(text: [c8])-> [c8] {
+    copy [toLower(c) for c in text]
+}
+
+/**
+ * @returns: true iif a word appears in a text
+ * */
+fn contains(text: [c8], word: [c8])-> bool {
+    if word.len > text.len { return false; }
+    for i in 0us .. text.len - word.len + 1us {
+        if text[i .. i + word.len] == word { return true; }
+    }
+
+    false
+}
+
+/**
+ * @returns: the id of the widget of a group or a property, its letters in upper case, the others '_': `INNER_ANGLE`
+ * */
+fn idOf(name: [c8])-> [c8] {
+    let dmut s = copy StringStream();
+    for c in name {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            s:.write(toUpper(c));
+        } else {
+            s:.write('_');
+        }
+    }
+
+    s[]
+}
+
+/**
+ * @returns: a text between double quotes, as the .gui files write it, its quotes and backslashes escaped
+ * */
+fn quoted(text: [c8])-> [c8] {
+    let dmut s = copy StringStream();
+    s:.write('"');
+    for c in text {
+        if c == '"' || c == '\\' { s:.write('\\'); }
+        s:.write(c);
+    }
+
+    s:.write('"');
+    s[]
+}
+
+/**
+ * @returns: a component of a vector, 0 for x, 1 for y, 2 for z
+ * */
+fn component(v: vec3, axis: usize)-> f32 {
+    if axis == 0us { v.x } else if axis == 1us { v.y } else { v.z }
+}
+
+/**
+ * @returns: the words of a text, separated by spaces, tabs or commas, the tags of a marker
+ * */
+fn wordsOf(text: [c8])-> [[c8]] {
+    let mut words: [[c8]] = [];
+    let mut start = 0us;
+    for i in 0us .. text.len + 1us {
+        let end = i == text.len || text[i] == ' ' || text[i] == '\t' || text[i] == ',';
+        if end {
+            if i > start { words ~= [text[start .. i]]; }
+            start = i + 1us;
+        }
+    }
+
+    words
+}
+
+/**
+ * @returns: bits, one of them set or cleared
+ * */
+fn withBit(bits: u32, bit: u32, on: bool)-> u32 {
+    if on { bits | (1u32 << bit) } else { bits & (u32::max ^ (1u32 << bit)) }
+}
