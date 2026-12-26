@@ -1,0 +1,853 @@
+in camera_rig;
+
+mod ::utils;
+
+use balder::core::application::input::action_state;
+use balder::math::{matrix, quaternion, rigid_transform, vector};
+use balder::scene::physics;
+use balder::scene::node::node3D::{camera, icon};
+use balder::scene::property::{group, kind, node_schema, range, typed_property};
+use balder::utils::log;
+
+use std::{math, uuid};
+
+/**
+ * What holds a camera around a node it follows: a third person view, a view from above, a camera going around a machine
+ * @info:
+ * The camera is the first one right under the rig, and the place it is given there is the end of the arm: behind the
+ * rig, above it, over a shoulder. The rig stands at the point it turns around, by its place from the node it follows as
+ * the scene starts, and its rotation then is the one it starts from; the node followed turning does not turn it.
+ *
+ * At each tick of a scene played, once the bodies are placed, a rig (see advance):
+ *   - turns by the look actions, the strengths of the keys and of the sticks being a speed and the motions of the mouse
+ *     an angle, or toward the node it is locked on (see lockOn);
+ *   - goes where the node followed is, both smoothed;
+ *   - pulls the camera in along its arm when a body is between the point it turns around and it, at once, and lets it
+ *     back out slowly. The bodies of the node followed never pull it in.
+ * The rigs of a scene edited stay where they are placed.
+ * @example:
+ * ```
+ * let dmut rig = copy CameraRig3D("rig", alias player);
+ * rig.position = makeVec3(0.0f, 1.6f, 0.0f);
+ * let dmut camera = copy PerspectiveCamera("camera", alias rig);
+ * camera.position = makeVec3(0.0f, 0.3f, 4.0f);
+ * camera.rotation = vec3();
+ * ```
+ * */
+pub class CameraRig3D over Node3D {
+
+    // The node followed, the one the rig is under for a nil id
+    let mut _target: Uuid = Uuid::nil();
+
+    // The times the rig takes to close most of the gap to the node followed, to where it is turned, and to the node it is
+    // locked on, in seconds
+    let mut _followTime: f32 = 0.08f;
+    let mut _turnTime: f32 = 0.03f;
+    let mut _lockTime: f32 = 0.15f;
+
+    // The names of the actions turning it to the left, to the right, down and up, empty for none
+    let mut _lookLeft: [c8] = "look-left";
+    let mut _lookRight: [c8] = "look-right";
+    let mut _lookDown: [c8] = "look-down";
+    let mut _lookUp: [c8] = "look-up";
+
+    // How fast the actions held turn it, in degrees a second, and how much the mouse does, in degrees for a unit
+    let mut _lookSpeed: f32 = 150.0f;
+    let mut _mouseTurn: f32 = 0.12f;
+
+    // The lowest and the highest it looks, in degrees
+    let mut _lowest: f32 = -70.0f;
+    let mut _highest: f32 = 40.0f;
+
+    // How far down it looks past the node it is locked on, in degrees
+    let mut _lockTilt: f32 = 8.0f;
+
+    // True when it asks for the mouse as the scene starts (see Scene::capturesMouse)
+    let mut _capturesMouse: bool = true;
+
+    // True when the bodies pull the camera in, the layers of those that do, the radius kept clear around the camera and
+    // the time it takes to go back out, in seconds
+    let mut _collides: bool = true;
+    let mut _mask: u32 = ALL_LAYERS;
+    let mut _radius: f32 = 0.2f;
+    let mut _returnTime: f32 = 0.25f;
+
+    prv { // While the scene is played
+
+        // True once the rig took its place from the node followed (see start)
+        let mut _started: bool = false;
+
+        // The node followed, the place of the rig from it, and its bodies, by their handles
+        let dmut _followed: (&Node3D)? = none;
+        let mut _offset: vec3 = vec3();
+        let mut _own: [u32] = [];
+
+        // The camera held, the end of its arm, and where it was last put along it, moved by hand when it is not there
+        let dmut _camera: (&Camera)? = none;
+        let mut _arm: vec3 = vec3();
+        let mut _put: vec3 = vec3();
+        let mut _reach: f32 = 1.0f;
+
+        // The point it turns around, in the world
+        let mut _pivot: vec3 = vec3();
+
+        // The turn asked and the one shown, about the vertical and up, in radians
+        let mut _yaw: f32 = 0.0f;
+        let mut _pitch: f32 = 0.0f;
+        let mut _shownYaw: f32 = 0.0f;
+        let mut _shownPitch: f32 = 0.0f;
+
+        // The node it is locked on
+        let dmut _locked: (&Node3D)? = none;
+
+        // The shake: its largest angle, in radians, its duration and the time since it started, in seconds
+        let mut _shaken: f32 = 0.0f;
+        let mut _shakeTime: f32 = 0.0f;
+        let mut _shakeAge: f32 = 0.0f;
+    }
+
+    /**
+     * @params:
+     *    - name: the name of the node
+     *    - parent: the node the rig is attached to
+     * */
+    pub self (name: [c8], dmut parent: &Node)
+        with super(name, alias parent)
+    {}
+
+    pub over onEnter(mut self, dmut scene: &Scene) {
+        self:.restart();
+        scene:.registerRig(alias self);
+    }
+
+    pub over onExit(mut self, dmut scene: &Scene) {
+        self:.restart();
+        scene:.removeRig(self);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GET/SET          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the id of the node followed, nil for the one the rig is under
+     * */
+    @field
+    pub fn target(self)-> Uuid {
+        self._target
+    }
+
+    /**
+     * Follow another node, from the place the rig has from it at the next tick, or the one it is under for a nil id
+     * */
+    @field
+    pub fn target(mut self, v: Uuid) {
+        self._target = v;
+        self._started = false;
+    }
+
+    /**
+     * @returns: the time the rig takes to close most of the gap to the node followed, in seconds
+     * */
+    @field
+    pub fn followTime(self)-> f32 {
+        self._followTime
+    }
+
+    /**
+     * Change how smoothly the rig follows, 0 for no smoothing
+     * */
+    @field
+    pub fn followTime(mut self, v: f32) {
+        self._followTime = v;
+    }
+
+    /**
+     * @returns: the time the rig takes to close most of the gap to where it is turned, in seconds
+     * */
+    @field
+    pub fn turnTime(self)-> f32 {
+        self._turnTime
+    }
+
+    /**
+     * Change how smoothly the rig turns, 0 for no smoothing
+     * */
+    @field
+    pub fn turnTime(mut self, v: f32) {
+        self._turnTime = v;
+    }
+
+    /**
+     * @returns: the name of the action turning the rig to the left
+     * */
+    @field
+    pub fn lookLeft(self)-> [c8] {
+        self._lookLeft
+    }
+
+    /**
+     * Change the action turning the rig to the left, an empty name leaving the rig to the game
+     * */
+    @field
+    pub fn lookLeft(mut self, v: [c8]) {
+        self._lookLeft = v;
+    }
+
+    /**
+     * @returns: the name of the action turning the rig to the right
+     * */
+    @field
+    pub fn lookRight(self)-> [c8] {
+        self._lookRight
+    }
+
+    /**
+     * Change the action turning the rig to the right, an empty name leaving the rig to the game
+     * */
+    @field
+    pub fn lookRight(mut self, v: [c8]) {
+        self._lookRight = v;
+    }
+
+    /**
+     * @returns: the name of the action turning the rig down
+     * */
+    @field
+    pub fn lookDown(self)-> [c8] {
+        self._lookDown
+    }
+
+    /**
+     * Change the action turning the rig down, an empty name leaving the rig to the game
+     * */
+    @field
+    pub fn lookDown(mut self, v: [c8]) {
+        self._lookDown = v;
+    }
+
+    /**
+     * @returns: the name of the action turning the rig up
+     * */
+    @field
+    pub fn lookUp(self)-> [c8] {
+        self._lookUp
+    }
+
+    /**
+     * Change the action turning the rig up, an empty name leaving the rig to the game
+     * */
+    @field
+    pub fn lookUp(mut self, v: [c8]) {
+        self._lookUp = v;
+    }
+
+    /**
+     * @returns: how fast the keys and the sticks turn the rig, in degrees a second
+     * */
+    @field
+    pub fn lookSpeed(self)-> f32 {
+        self._lookSpeed
+    }
+
+    /**
+     * Change how fast the keys and the sticks turn the rig, in degrees a second
+     * */
+    @field
+    pub fn lookSpeed(mut self, v: f32) {
+        self._lookSpeed = v;
+    }
+
+    /**
+     * @returns: how much the mouse turns the rig, in degrees for a unit of the screen
+     * */
+    @field
+    pub fn mouseTurn(self)-> f32 {
+        self._mouseTurn
+    }
+
+    /**
+     * Change how much the mouse turns the rig, in degrees for a unit of the screen
+     * */
+    @field
+    pub fn mouseTurn(mut self, v: f32) {
+        self._mouseTurn = v;
+    }
+
+    /**
+     * @returns: the lowest the rig looks, in degrees, negative looking down
+     * */
+    @field
+    pub fn lowest(self)-> f32 {
+        self._lowest
+    }
+
+    /**
+     * Change the lowest the rig looks, in degrees
+     * */
+    @field
+    pub fn lowest(mut self, v: f32) {
+        self._lowest = v;
+    }
+
+    /**
+     * @returns: the highest the rig looks, in degrees
+     * */
+    @field
+    pub fn highest(self)-> f32 {
+        self._highest
+    }
+
+    /**
+     * Change the highest the rig looks, in degrees
+     * */
+    @field
+    pub fn highest(mut self, v: f32) {
+        self._highest = v;
+    }
+
+    /**
+     * @returns: true iif the rig asks for the mouse as the scene starts
+     * */
+    @field
+    pub fn capturesMouse(self)-> bool {
+        self._capturesMouse
+    }
+
+    /**
+     * Ask for the mouse as the scene starts (see Scene::capturesMouse), or leave it to the game
+     * */
+    @field
+    pub fn capturesMouse(mut self, v: bool) {
+        self._capturesMouse = v;
+    }
+
+    /**
+     * @returns: the time the rig takes to close most of the gap to the node it is locked on, in seconds
+     * */
+    @field
+    pub fn lockTime(self)-> f32 {
+        self._lockTime
+    }
+
+    /**
+     * Change how smoothly the rig turns to the node it is locked on, 0 for no smoothing
+     * */
+    @field
+    pub fn lockTime(mut self, v: f32) {
+        self._lockTime = v;
+    }
+
+    /**
+     * @returns: how far down the rig looks past the node it is locked on, in degrees
+     * */
+    @field
+    pub fn lockTilt(self)-> f32 {
+        self._lockTilt
+    }
+
+    /**
+     * Change how far down the rig looks past the node it is locked on, in degrees, the node followed hiding it less
+     * */
+    @field
+    pub fn lockTilt(mut self, v: f32) {
+        self._lockTilt = v;
+    }
+
+    /**
+     * @returns: true iif the bodies pull the camera in
+     * */
+    @field
+    pub fn collides(self)-> bool {
+        self._collides
+    }
+
+    /**
+     * Let the bodies pull the camera in, or let it go through them
+     * */
+    @field
+    pub fn collides(mut self, v: bool) {
+        self._collides = v;
+    }
+
+    /**
+     * @returns: the radius kept clear around the camera, in metres
+     * */
+    @field
+    pub fn radius(self)-> f32 {
+        self._radius
+    }
+
+    /**
+     * Change the radius kept clear around the camera, more than the distance of its near plane
+     * */
+    @field
+    pub fn radius(mut self, v: f32) {
+        self._radius = v;
+    }
+
+    /**
+     * @returns: the time the camera takes to go back out, in seconds
+     * */
+    @field
+    pub fn returnTime(self)-> f32 {
+        self._returnTime
+    }
+
+    /**
+     * Change how smoothly the camera goes back out once nothing is in its way
+     * */
+    @field
+    pub fn returnTime(mut self, v: f32) {
+        self._returnTime = v;
+    }
+
+    /**
+     * @returns: the layers of the bodies pulling the camera in, one bit by layer
+     * */
+    @field
+    pub fn mask(self)-> u32 {
+        self._mask
+    }
+
+    /**
+     * Change the layers of the bodies pulling the camera in, one bit by layer
+     * */
+    @field
+    pub fn mask(mut self, v: u32) {
+        self._mask = v;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          TURN          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the angle the rig is turned by about the vertical, in radians, 0 looking along -Z: what a character walks
+     * along when it goes forward for the player
+     * */
+    @field
+    pub fn yaw(self)-> f32 {
+        self._yaw
+    }
+
+    /**
+     * @returns: the angle the rig looks up by, in radians, negative looking down
+     * */
+    @field
+    pub fn pitch(self)-> f32 {
+        self._pitch
+    }
+
+    /**
+     * Turn the rig, smoothly (see turnTime): behind a character, along a corridor
+     * @params:
+     *    - yaw: the angle about the vertical, in radians
+     *    - pitch: the angle up, in radians, kept between the lowest and the highest it looks
+     * */
+    pub fn turnTo(mut self, yaw: f32, pitch: f32) {
+        self._yaw = yaw;
+        self._pitch = self.heldPitch(pitch);
+    }
+
+    /**
+     * Shake the camera, less and less, a stronger shake being kept over a weaker one
+     * @params:
+     *    - angle: the largest angle it is shaken by, in radians
+     *    - seconds: the time it lasts
+     * */
+    pub fn shake(mut self, angle: f32, seconds: f32) {
+        if seconds <= 0.0f || angle < self.shakeLeft() { return; }
+
+        self._shaken = angle;
+        self._shakeTime = seconds;
+        self._shakeAge = 0.0f;
+    }
+
+    /**
+     * Take the place of the rig from the node followed again at the next tick, going there at once: the node followed
+     * was sent somewhere else
+     * */
+    pub fn restart(mut self) {
+        self._started = false;
+        self._followed = none;
+        self._locked = none;
+        self._camera = none;
+        self._shakeTime = 0.0f;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          LOCK          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the node the rig is locked on, none when it turns freely
+     * */
+    @field
+    pub fn locked(mut self)-> dmut (&Node3D)? {
+        alias self._locked
+    }
+
+    /**
+     * Lock the rig on a node: it turns toward it instead of by the look actions, the node followed and the node locked
+     * staying in view, until it is unlocked or the node leaves its scene
+     * */
+    pub fn lockOn(mut self, dmut node: &Node3D) {
+        self._locked = (alias node)?;
+    }
+
+    /**
+     * Let the rig turn freely again, from where it is
+     * */
+    pub fn unlock(mut self) {
+        self._locked = none;
+    }
+
+    /**
+     * Lock the rig on the closest of some nodes to the middle of the view
+     * @params:
+     *    - candidates: the nodes it may be locked on, chosen by the game
+     *    - within: the largest angle between the middle of the view and a node, in radians
+     * @returns: false when none is close enough, the rig being left as it is
+     * */
+    pub fn lockClosest(mut self, dmut candidates: [&Node3D], within: f32)-> bool {
+        let mut best = within;
+        let mut found = false;
+        for dmut n in alias candidates {
+            let (yaw, pitch) = utils::anglesTo(self._pivot, placeOf(n));
+            let side = utils::wrapped(yaw - self._shownYaw), up = pitch - self._shownPitch;
+            let away = sqrt(side * side + up * up);
+            if away <= best {
+                best = away;
+                found = true;
+                self._locked = (alias n)?;
+            }
+        }
+
+        found
+    }
+
+    /**
+     * Lock the rig on the next of some nodes on a side of the one it is locked on
+     * @params:
+     *    - candidates: the nodes it may be locked on, chosen by the game, the one it is locked on left out
+     *    - right: true for the next one to the right, false to the left
+     * @returns: false when it is not locked, or none is on that side, the rig being left as it is
+     * */
+    pub fn lockNext(mut self, dmut candidates: [&Node3D], right: bool)-> bool {
+        let (from, uid) = if let Ok(l) = self._locked { (utils::anglesTo(self._pivot, placeOf(l))._0, l.uid) } else { return false; };
+
+        let mut best = cast!f32(PI);
+        let mut found = false;
+        for dmut n in alias candidates if n.uid != uid {
+            let turn = utils::wrapped(utils::anglesTo(self._pivot, placeOf(n))._0 - from);
+            let away = if right { turn } else { -turn };
+            if away > 0.0f && away < best {
+                best = away;
+                found = true;
+                self._locked = (alias n)?;
+            }
+        }
+
+        found
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          TICK          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Turn the rig and put it and its camera where they are at the end of a tick
+     * @info: called by the scene at each tick, while it is played, once the bodies are placed
+     * @params:
+     *    - seconds: the time since the last tick
+     *    - actions: the input actions of the tick
+     *    - physics: the bodies pulling the camera in
+     * */
+    pub fn advance(mut self, seconds: f32, dmut actions: &ActionState, dmut physics: &ScenePhysics) {
+        let starts = !self._started;
+        if starts { self:.start(); }
+
+        if self:.lockEnded() { self._locked = none; }
+        if let Ok(l) = self._locked {
+            let (yaw, pitch) = utils::anglesTo(self._pivot, placeOf(l));
+            self:.turnTo(yaw, pitch - balder::math::utils::radian(self._lockTilt));
+        } else if self:.isLookedThrough() {
+            self:.look(seconds, alias actions);
+        }
+
+        let turned = if starts { 1.0f } else {
+            utils::shareOf(seconds, if self._locked.hasValue { self._lockTime } else { self._turnTime })
+        };
+        self._shownYaw = self._shownYaw + utils::wrapped(self._yaw - self._shownYaw) * turned;
+        self._shownPitch = self._shownPitch + (self._pitch - self._shownPitch) * turned;
+
+        let wanted = if let Ok(f) = self._followed { placeOf(f) + self._offset } else { self._pivot };
+        self._pivot = self._pivot + (wanted - self._pivot) * (if starts { 1.0f } else { utils::shareOf(seconds, self._followTime) });
+
+        self._shakeAge += seconds;
+        let left = self.shakeLeft();
+        let rotation = utils::turned(self._shownYaw + left * sin(self._shakeAge * 61.0f),
+                                     self._shownPitch + left * sin(self._shakeAge * 47.0f + 1.0f));
+        self:.place(rotation);
+        self:.extend(seconds, rotation, alias physics, atOnce-> starts);
+    }
+
+    /**
+     * Take the place of the rig from the node followed, its turn, its camera and the arm of the camera, as the scene has
+     * them
+     * */
+    fn start(mut self) {
+        self._started = true;
+        self._followed = alias self:.findFollowed();
+
+        let at = RigidTransform(self.transformation);
+        self._pivot = at.position;
+        self._offset = if let Ok(f) = self._followed { at.position - placeOf(f) } else { vec3() };
+
+        let ahead = at.rotation * makeVec3(0.0f, 0.0f, -1.0f);
+        let (yaw, pitch) = utils::anglesTo(vec3(), ahead);
+        self:.turnTo(yaw, pitch);
+        self._shownYaw = yaw;
+        self._shownPitch = self._pitch;
+
+        self._reach = 1.0f;
+        for dmut c in alias self:.getChildrenInOrder() {
+            if let dmut cam: &Camera = alias c {
+                self._arm = cam.position;
+                self._put = cam.position;
+                self._camera = (alias cam)?;
+                break;
+            }
+        }
+
+        self._own = [];
+        if let Ok(dmut f) = alias self._followed { self._own = utils::bodiesOf(alias f); }
+        if self._capturesMouse {
+            if let Ok(dmut s) = alias self:.getScene() { s.capturesMouse = true; }
+        }
+    }
+
+    /**
+     * @returns: the node followed: the one of the id given, the one the rig is under when none is or the scene does not
+     * have it
+     * */
+    fn findFollowed(mut self)-> dmut (&Node3D)? {
+        if !self._target.isNil() {
+            let dmut all: [&Node] = [];
+            for dmut n in alias self:.getRoot():.getAllNodes(ref all) {
+                if let dmut m: &Node3D = alias n {
+                    if m.guid.opCmp(self._target) == 0 { return (alias m)?; }
+                }
+            }
+
+            log::warn #("CameraRig3D", f"${self.name.file()} follows a node its scene does not have:", self._target);
+        }
+
+        if let Ok(dmut p: &Node3D) = alias self:.getParent() { return (alias p)?; }
+        none
+    }
+
+    /**
+     * @returns: true iif the look actions are for the rig: its camera is the one the scene is seen through, or it is in no
+     * scene
+     * */
+    fn isLookedThrough(mut self)-> bool {
+        if let Ok(dmut s) = alias self:.getScene() {
+            if let Ok(a) = s:.getActiveCamera() {
+                if let Ok(c) = self._camera { return a.uid == c.uid; }
+                return false;
+            }
+        }
+
+        true
+    }
+
+    /**
+     * Turn by the look actions of a tick, a rig whose actions are not all named being turned by the game alone
+     * */
+    fn look(mut self, seconds: f32, dmut actions: &ActionState) {
+        if self._lookLeft.len == 0us || self._lookRight.len == 0us || self._lookDown.len == 0us || self._lookUp.len == 0us {
+            return;
+        }
+
+        let held = actions:.vector(self._lookLeft, self._lookRight, self._lookDown, self._lookUp);
+        let moved = actions:.motionVector(self._lookLeft, self._lookRight, self._lookDown, self._lookUp);
+        let turn = held * balder::math::utils::radian(self._lookSpeed * seconds) + moved * balder::math::utils::radian(self._mouseTurn);
+        if turn.x != 0.0f || turn.y != 0.0f {
+            self:.turnTo(self._yaw + turn.x, self._pitch + turn.y);
+        }
+    }
+
+    /**
+     * Put the rig at the point it turns around, turned in the world, whatever the node it is under
+     * */
+    fn place(mut self, rotation: Quaternion) {
+        let above = self.parentTransformation;
+        let local = (above.inversed() * makeVec4(self._pivot, 1.0f)).xyz;
+        self:.setTransform(local, RigidTransform(above).rotation.conjugate() * rotation, self.scale);
+    }
+
+    /**
+     * Put the camera at the end of its arm, or as far along it as the bodies let it; a camera moved by hand since the last
+     * tick moves the end of the arm
+     * @params:
+     *    - atOnce: true to put it back out at once
+     * */
+    fn extend(mut self, seconds: f32, rotation: Quaternion, dmut physics: &ScenePhysics, atOnce: bool) {
+        let dmut camera = if let Ok(dmut c) = alias self._camera { alias c } else { return; };
+        if (camera.position - self._put).length() > 0.0001f { self._arm = camera.position; }
+
+        let mut clear = 1.0f;
+        let length = self._arm.length();
+        if self._collides && length > 0.0001f {
+            let filter = QueryFilter(mask-> self._mask, exclude-> self._own);
+            if let Ok(hit) = physics:.sphereCast(self._pivot, self._radius, rotation * (self._arm / length), length, filter-> filter) {
+                clear = hit.distance / length;
+            }
+        }
+
+        if atOnce || clear < self._reach {
+            self._reach = clear;
+        } else {
+            self._reach = self._reach + (clear - self._reach) * utils::shareOf(seconds, self._returnTime);
+        }
+
+        self._put = self._arm * self._reach;
+        camera.position = self._put;
+    }
+
+    /**
+     * @returns: true iif the node the rig is locked on left the tree of the rig
+     * */
+    fn lockEnded(mut self)-> bool {
+        if let Ok(dmut l) = alias self._locked {
+            return l:.getRoot().uid != self:.getRoot().uid;
+        }
+
+        false
+    }
+
+    /**
+     * @returns: a pitch kept between the lowest and the highest the rig looks, in radians
+     * */
+    fn heldPitch(self, pitch: f32)-> f32 {
+        let low = balder::math::utils::radian(self._lowest), high = balder::math::utils::radian(self._highest);
+        if pitch < low { return low; }
+        if pitch > high { return high; }
+        pitch
+    }
+
+    /**
+     * @returns: the largest angle of the shake now, in radians, 0 once it is over
+     * */
+    fn shakeLeft(self)-> f32 {
+        if self._shakeAge >= self._shakeTime { return 0.0f; }
+
+        let left = 1.0f - self._shakeAge / self._shakeTime;
+        self._shaken * left * left
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          EDITOR          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the glyph of a rig, a ring a camera goes around
+     * */
+    pub over editorIcon(self)-> (NodeIcon)? {
+        NodeIcon::rig()?
+    }
+
+}
+
+/**
+ * @returns: where a node is in the world
+ * */
+fn placeOf(node: &Node3D)-> vec3 {
+    let m = node.transformation;
+    makeVec3(m.a4, m.b4, m.c4)
+}
+
+/**
+ * The properties of the camera rigs
+ * */
+pub mod CameraRig3D {
+
+    /**
+     * The groups of the properties of a rig, its sections of the inspector: what it follows, how the player turns it, its
+     * lock and what pulls its camera in
+     * */
+    pub def GROUP = "Rig";
+    pub def LOOK_GROUP = "Look";
+    pub def COLLISION_GROUP = "Collision";
+
+    /**
+     * @returns: the schema of the camera rigs
+     * */
+    pub fn schema()-> &NodeSchema {
+        let times = NumberRange(min-> 0.0f, max-> 10.0f, step-> 0.01f, decimals-> 2u32);
+        let angles = NumberRange(min-> -89.0f, max-> 89.0f, step-> 1.0f, decimals-> 0u32);
+        copy NodeSchema("camera-rig", groups-> copy [PropertyGroup(name-> GROUP), PropertyGroup(name-> LOOK_GROUP),
+                                                     PropertyGroup(name-> COLLISION_GROUP)],
+                        properties-> copy [
+            copy Property!{&CameraRig3D, Uuid}("target", Uuid::nil(), |dmut r| => r.target, set-> (|dmut r, v| => { r.target = v; })?,
+                                               label-> "Follows", group-> GROUP),
+            copy Property!{&CameraRig3D, f32}("follow-time", 0.08f, |dmut r| => r.followTime, set-> (|dmut r, v| => { r.followTime = v; })?,
+                                               label-> "Follow time", group-> GROUP, range-> times),
+            copy Property!{&CameraRig3D, f32}("turn-time", 0.03f, |dmut r| => r.turnTime, set-> (|dmut r, v| => { r.turnTime = v; })?,
+                                               label-> "Turn time", group-> GROUP, range-> times),
+            copy Property!{&CameraRig3D, [c8]}("look-left", "look-left", |dmut r| => r.lookLeft, set-> (|dmut r, v| => { r.lookLeft = v; })?,
+                                               label-> "Left action", group-> LOOK_GROUP),
+            copy Property!{&CameraRig3D, [c8]}("look-right", "look-right", |dmut r| => r.lookRight, set-> (|dmut r, v| => { r.lookRight = v; })?,
+                                               label-> "Right action", group-> LOOK_GROUP),
+            copy Property!{&CameraRig3D, [c8]}("look-down", "look-down", |dmut r| => r.lookDown, set-> (|dmut r, v| => { r.lookDown = v; })?,
+                                               label-> "Down action", group-> LOOK_GROUP),
+            copy Property!{&CameraRig3D, [c8]}("look-up", "look-up", |dmut r| => r.lookUp, set-> (|dmut r, v| => { r.lookUp = v; })?,
+                                               label-> "Up action", group-> LOOK_GROUP),
+            copy Property!{&CameraRig3D, f32}("look-speed", 150.0f, |dmut r| => r.lookSpeed, set-> (|dmut r, v| => { r.lookSpeed = v; })?,
+                                               label-> "Stick speed", group-> LOOK_GROUP, range-> NumberRange(min-> 0.0f, max-> 2000.0f, step-> 5.0f, decimals-> 0u32)),
+            copy Property!{&CameraRig3D, f32}("mouse-turn", 0.12f, |dmut r| => r.mouseTurn, set-> (|dmut r, v| => { r.mouseTurn = v; })?,
+                                               label-> "Mouse turn", group-> LOOK_GROUP, range-> NumberRange(min-> 0.0f, max-> 10.0f, step-> 0.01f, decimals-> 3u32)),
+            copy Property!{&CameraRig3D, f32}("lowest", -70.0f, |dmut r| => r.lowest, set-> (|dmut r, v| => { r.lowest = v; })?,
+                                               label-> "Lowest", group-> LOOK_GROUP, range-> angles),
+            copy Property!{&CameraRig3D, f32}("highest", 40.0f, |dmut r| => r.highest, set-> (|dmut r, v| => { r.highest = v; })?,
+                                               label-> "Highest", group-> LOOK_GROUP, range-> angles),
+            copy Property!{&CameraRig3D, bool}("captures-mouse", true, |dmut r| => r.capturesMouse, set-> (|dmut r, v| => { r.capturesMouse = v; })?,
+                                               label-> "Takes mouse", group-> LOOK_GROUP),
+            copy Property!{&CameraRig3D, f32}("lock-time", 0.15f, |dmut r| => r.lockTime, set-> (|dmut r, v| => { r.lockTime = v; })?,
+                                               label-> "Lock time", group-> LOOK_GROUP, range-> times),
+            copy Property!{&CameraRig3D, f32}("lock-tilt", 8.0f, |dmut r| => r.lockTilt, set-> (|dmut r, v| => { r.lockTilt = v; })?,
+                                               label-> "Lock tilt", group-> LOOK_GROUP, range-> angles),
+            copy Property!{&CameraRig3D, bool}("collides", true, |dmut r| => r.collides, set-> (|dmut r, v| => { r.collides = v; })?,
+                                               label-> "Collides", group-> COLLISION_GROUP),
+            copy Property!{&CameraRig3D, f32}("radius", 0.2f, |dmut r| => r.radius, set-> (|dmut r, v| => { r.radius = v; })?,
+                                               label-> "Radius", group-> COLLISION_GROUP, range-> NumberRange(min-> 0.05f, max-> 100.0f, step-> 0.05f, decimals-> 2u32)),
+            copy Property!{&CameraRig3D, f32}("return-time", 0.25f, |dmut r| => r.returnTime, set-> (|dmut r, v| => { r.returnTime = v; })?,
+                                               label-> "Return time", group-> COLLISION_GROUP, range-> times),
+            copy Property!{&CameraRig3D, u32}("mask", ALL_LAYERS, |dmut r| => r.mask, set-> (|dmut r, v| => { r.mask = v; })?,
+                                               kind-> PropertyKind::LAYERS, label-> "Layers in its way", group-> COLLISION_GROUP)
+        ])
+    }
+
+}
