@@ -168,7 +168,7 @@ the scene named in its tab and plays it, `quitGame` stops it. Nothing is played 
 ### Live tuning
 
 A node played, selected in the outline, shows its values in the inspector as the game changes them, read ten times a
-second (`InspectorPanel::update`), the field being typed left alone. A field changed is given to the node played at
+second (`PropertyRows::update`), the field being typed left alone. A field changed is given to the node played at
 once, between two ticks, the shape of a body and the capsule of a character included; the projection of a camera and
 the active camera, which replace or choose a node, wait for the game to stop, and a property without a setter is told.
 These changes stay out of the history, and Stop drops them with the nodes played.
