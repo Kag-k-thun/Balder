@@ -21,7 +21,7 @@ use balder::scene::node::node3D::{body, body_shape, camera, character, mesh_inst
 use balder::scene::node::node3D::visual::primitive;
 use balder::scene::property::{kind, node_property, node_schema, value};
 
-use std::{char, stream};
+use std::{char, stream, time};
 
 use ::sdl3::mouse;
 
@@ -66,6 +66,9 @@ def CHANGE_CHOICE = 3u32;
 def CHANGE_TEXT = 4u32;
 def CHANGE_BIT = 5u32;
 
+// The time between two readings of the node played, in milliseconds
+def LIVE_PERIOD = 100u64;
+
 // What a row writes of the nodes selected (see writeRow): it is shown; it is hidden, nothing being selected or its
 // property not applying to the node inspected; it is hidden as the node inspected has its property but another node
 // selected does not
@@ -100,6 +103,19 @@ record InspectorRow {
         , editable = editable
     {}
 
+}
+
+/**
+ * The value a row shows, compared with the one of the node played (see InspectorPanel::update)
+ * */
+@data
+record WrittenRow {
+
+    // The index of the row
+    pub let row: usize = 0us;
+
+    // The value its fields hold
+    pub let value: PropertyValue = PropertyValue();
 }
 
 /**
@@ -144,6 +160,10 @@ record RowChange {
  *
  * A field changed gives each node selected the value through a PropertyCommand, a component of a vector or a layer
  * changing that component or that layer of each node, its others kept; the steps of one field merge into one command.
+ *
+ * While the scene is played, the rows follow the values the game gives the node played (see update), but the field having
+ * the focus, whose text is being typed; a field changed is given to the nodes played, the box emitting the slots between
+ * two ticks of the scene (see SceneEditor::execute).
  * */
 #[behavior]
 pub class InspectorPanel over Behavior {
@@ -181,6 +201,17 @@ pub class InspectorPanel over Behavior {
 
     // What the rows of the parts of each list and structure are built for, by the key of the property (see shapeOf)
     let dmut _shapes: [[c8] => [c8]] = copy [];
+
+    // The values the rows shown were given last, a row with a field left as it is typed keeping the value before
+    let mut _written: [mut WrittenRow] = [];
+
+    // True while the rows are written as the game changes the node played, the field having the focus being left alone,
+    // and true once one was
+    let mut _live: bool = false;
+    let mut _skipped: bool = false;
+
+    // The time since the node played was read
+    let mut _sinceRead: u64 = 0u64;
 
     // Whether each section was expanded, by path, when a filter was typed, restored once it is cleared
     let dmut _folds: [[c8] => bool] = copy [];
@@ -258,6 +289,7 @@ pub class InspectorPanel over Behavior {
         self._gui:.holdLayout();
         if let Ok(dmut l: &LinearLayout) = self._gui:.find(PROPERTIES) { l:.removeChilds(); }
         self._rows = [];
+        self._written = [];
         self._sections = [];
         self._shapes = copy [];
         self._folds = copy [];
@@ -508,15 +540,67 @@ pub class InspectorPanel over Behavior {
      * */
     fn inspect(mut self, dmut node: (&Node3D)?) {
         if let Ok(dmut old) = alias self._node {
-            old:.transformationChanged():.disconnect(&self:.refresh);
+            old:.transformationChanged():.disconnect(&self:.onMoved);
         }
 
         if let Ok(dmut n) = alias node {
-            n:.transformationChanged():.connect(alias self._box, &self:.refresh);
+            n:.transformationChanged():.connect(alias self._box, &self:.onMoved);
         }
 
         self._node = alias node;
         self:.refresh();
+    }
+
+    /**
+     * The node inspected moved: its fields are refreshed, or wait for the next reading of the node played (see update)
+     * */
+    fn onMoved(mut self) {
+        if !self.played { self:.refresh(); }
+    }
+
+    /**
+     * @returns: true iif the nodes inspected are played
+     * */
+    @field
+    fn played(self)-> bool {
+        if let Ok(e) = self._editor { e.played } else { false }
+    }
+
+    /**
+     * Write what the game changed of the node played in the rows showing it, ten times a second, the field having the
+     * focus left as it is typed; called at each update of the editor, after the ticks of the scene
+     * */
+    pub fn update(mut self, delta: Duration) {
+        if !self.played || self._selection.len == 0us { return; }
+
+        self._sinceRead += delta.allMillis;
+        if self._sinceRead < LIVE_PERIOD { return; }
+        self._sinceRead = 0u64;
+
+        let schema = self._schemas[$ - 1us];
+        let dmut node = alias self._selection[$ - 1us];
+        let mut changed: [usize] = [];
+        let mut chosen = false;
+        for w in self._written {
+            if let Ok(p) = schema.propertyOfKey(self._rows[w.row].key) {
+                if p.get(alias node) == w.value { continue; }
+                changed ~= [w.row];
+
+                // the rows shown may depend on a choice
+                if p.kind == PropertyKind::CHOICE { chosen = true; }
+            }
+        }
+
+        if changed.len == 0us { return; }
+
+        self._gui:.holdLayout();
+        self._live = true;
+        if chosen { self:.writeRows(); } else {
+            for i in changed { self:.writeRow(i); }
+        }
+
+        self._live = false;
+        self._gui:.releaseLayout();
     }
 
     /**
@@ -535,11 +619,29 @@ pub class InspectorPanel over Behavior {
      * */
     fn writeFields(mut self) {
         self:.writeHead();
+        self:.writeRows();
 
+        let mut fromFile = false;
+        if let Ok(m: &MeshInstance3D) = self._node {
+            fromFile = m.mesh.primitive == Primitive::NONE;
+        }
+
+        self:.setPresent(HULLS, fromFile);
+        for panel in PANELS {
+            self:.setClass(panel._0, FILTERED, !self.holdsFilter(panel._1));
+        }
+    }
+
+    /**
+     * Write the properties of the node inspected in the rows, those the nodes selected use present with their sections,
+     * the others absent, and the note on the selection
+     * */
+    fn writeRows(mut self) {
         let mut shownSections: [[c8]] = [];
         let mut unshared = 0u32;
-        for row in self._rows {
-            let written = self:.writeRow(row);
+        for i, row in self._rows {
+            let written = self:.writeRow(i);
+            if written != ROW_SHOWN { self:.forgetWritten(i); }
             let matching = self.matches(row);
             let shown = written == ROW_SHOWN && matching;
             self:.setPresent(row.path, shown);
@@ -551,16 +653,6 @@ pub class InspectorPanel over Behavior {
             let mut shown = false;
             for p in shownSections if p == s._1 { shown = true; }
             self:.setPresent(s._1, shown);
-        }
-
-        let mut fromFile = false;
-        if let Ok(m: &MeshInstance3D) = self._node {
-            fromFile = m.mesh.primitive == Primitive::NONE;
-        }
-
-        self:.setPresent(HULLS, fromFile);
-        for panel in PANELS {
-            self:.setClass(panel._0, FILTERED, !self.holdsFilter(panel._1));
         }
 
         self:.writeSelection(unshared);
@@ -635,8 +727,11 @@ pub class InspectorPanel over Behavior {
      * Write the value of the property of a row of the node inspected in its fields
      * @returns: ROW_SHOWN when every node selected has the property and it applies to the node inspected, ROW_UNSHARED
      * when the node inspected has it but another node selected does not, ROW_HIDDEN otherwise
+     * @params:
+     *    - index: the index of the row
      * */
-    fn writeRow(mut self, row: InspectorRow)-> u32 {
+    fn writeRow(mut self, index: usize)-> u32 {
+        let row = self._rows[index];
         if self._selection.len == 0us { return ROW_HIDDEN; }
 
         let schema = self._schemas[$ - 1us];
@@ -649,7 +744,9 @@ pub class InspectorPanel over Behavior {
         if p.kind != row.property.kind || !schema.applies(p, alias node) { return ROW_HIDDEN; }
 
         let v = p.get(alias node);
+        self._skipped = false;
         if !row.editable {
+            self:.keepWritten(index, v);
             if let Ok(dmut l: &Label) = self._gui:.find(row.path ~ "/VALUE") {
                 l:.setText(f"${row.property.label}: ${display(p, v)}");
             }
@@ -663,6 +760,7 @@ pub class InspectorPanel over Behavior {
                 self:.syncParts(row.path, p, row.key, v, "");
                 self:.setPresent(row.path ~ "/OTHERS", true);
                 self:.setPresent(row.path ~ "/ADD", false);
+                self:.keepWritten(index, v);
                 return ROW_SHOWN;
             }
 
@@ -672,7 +770,46 @@ pub class InspectorPanel over Behavior {
         }
 
         self:.writeField(row.path, p, v);
+
+        // a row holding the text being typed is written again once the focus leaves it
+        if !self._skipped { self:.keepWritten(index, v); }
         ROW_SHOWN
+    }
+
+    /**
+     * Keep the value the fields of a row hold
+     * */
+    fn keepWritten(mut self, index: usize, v: PropertyValue) {
+        for i in 0us .. self._written.len {
+            if self._written[i].row == index {
+                self._written[i] = WrittenRow(row-> index, value-> v);
+                return;
+            }
+        }
+
+        self._written ~= [WrittenRow(row-> index, value-> v)];
+    }
+
+    /**
+     * Forget the value of a row hidden
+     * */
+    fn forgetWritten(mut self, index: usize) {
+        let mut kept: [mut WrittenRow] = [];
+        let mut found = false;
+        for w in self._written {
+            if w.row == index { found = true; } else { kept ~= [w]; }
+        }
+
+        if found { self._written = alias kept; }
+    }
+
+    /**
+     * @returns: true iif a field is left as it is, having the focus while the rows follow the node played
+     * */
+    fn isTyped(mut self, w: &Widget)-> bool {
+        if !self._live || !w.hasState("focus") { return false; }
+        self._skipped = true;
+        true
     }
 
     /**
@@ -709,6 +846,7 @@ pub class InspectorPanel over Behavior {
             }
             PropertyKind::STRING | PropertyKind::TEXTS => {
                 if let Ok(dmut input: &InputText) = self._gui:.find(path ~ "/VALUE") {
+                    if self:.isTyped(input) { return; }
                     input:.setText(if p.kind == PropertyKind::TEXTS { joined(v.texts) } else { v.text });
                 }
             }
@@ -743,6 +881,7 @@ pub class InspectorPanel over Behavior {
     fn setAxes(mut self, row: [c8], value: vec3) {
         for j, axis in AXES {
             if let Ok(dmut s: &SpinBox) = self._gui:.find(row ~ "/" ~ axis) {
+                if self:.isTyped(s) { continue; }
                 s:.setValue(component(value, j));
             }
         }
@@ -753,6 +892,7 @@ pub class InspectorPanel over Behavior {
      * */
     fn setNumber(mut self, row: [c8], value: f32) {
         if let Ok(dmut s: &SpinBox) = self._gui:.find(row ~ "/VALUE") {
+            if self:.isTyped(s) { return; }
             s:.setValue(value);
         }
     }
@@ -807,7 +947,7 @@ pub class InspectorPanel over Behavior {
      * */
     #[slot (name-> "renamed")]
     fn onRenamed(mut self, name: [c8]) {
-        if let Ok(dmut n) = alias self._node {
+        if let Ok(dmut n) = alias self._node && n.name.file() != name {
             self:.run(copy RenameCommand(alias n, name));
         }
 
@@ -926,7 +1066,23 @@ pub class InspectorPanel over Behavior {
      * */
     #[slot (name-> "text")]
     fn onText(mut self, key: [c8], text: [c8]) {
+        // a text only left, not typed, never takes back what the game gave meanwhile
+        if self.played && self.isWritten(key, text) { return; }
         self:.edit(key, key, RowChange(how-> CHANGE_TEXT, text-> text));
+    }
+
+    /**
+     * @returns: true iif a text is the one the row of a key was given last
+     * */
+    fn isWritten(self, key: [c8], text: [c8])-> bool {
+        let (property, address) = splitKey(key);
+        for w in self._written if self._rows[w.row].key == property {
+            if let Ok(v) = w.value.at(address) {
+                return text == (if v.kind == PropertyKind::TEXTS { joined(v.texts) } else { v.text });
+            }
+        }
+
+        false
     }
 
     /**
