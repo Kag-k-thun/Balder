@@ -100,6 +100,37 @@ its materials into the cache, so that a material embedded in it is the same whet
 of detail or without. A mesh whose geometry released its vertices once placed in a scene (`MeshAsset.isReleased`) is
 read again when asked, a node drawing it elsewhere needing them.
 
+## Prefabs
+
+A prefab is a scene file of one node under its root, with the nodes under it, placed in the scenes by reference
+(`PrefabAsset`, `Assets::prefab`). The file of a scene names it as an asset of the kind `prefab`, and an instance of it by
+its key, in the place of the kind of a node:
+
+```
+asset foe prefab "res:/prefabs/foe.scene";
+
+node #55e48188-721f-41ff-97a8-8fedd19b7317 @foe "foe" {
+    position: 3 0 2;
+    speed: 2;
+}
+```
+
+An instance has a name, a position and a rotation of its own, and shares everything else with the prefab: its entries are
+the values that differ, `none` for a reference or a signal the prefab gives and it does not have. Naming a signal gives the
+instance all its connections of that signal. The nodes under an instance are never in the file: they are those of the
+prefab, read each time the scene is, so a change of the prefab changes every instance. Their ids come from the one of the
+instance and their own in the prefab (`combinedId`), the same each time, so the scene can name them. A prefab holds
+instances of others; one holding an instance of itself, directly or not, is an error telling the files on the way.
+
+A game adds an instance to its scene while it is played:
+
+```
+let dmut foe = alias Assets::prefab("res:/prefabs/foe.scene").instantiate("foe", alias parent);
+```
+
+The materials local to the file of a prefab are those of its instances. The export of a game follows the prefabs its scenes
+name, with the files they name in turn.
+
 ## Mesh nodes
 
 A `MeshInstance3D` draws its mesh through meshes under it, one per part (`IndexedMesh3D::sharing`, named `__draw_<i>__`,

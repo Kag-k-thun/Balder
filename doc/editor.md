@@ -620,6 +620,27 @@ clips at once: the game played signals them before they are saved.
 The nodes named `__…__` belong to the editor (its camera, the gizmo, the icons): they are neither shown, nor removed with the
 scene, nor saved.
 
+## Prefabs
+
+*Edit → Save as a prefab…* writes the node selected and the nodes under it in a scene file of their own and puts an
+instance of it in their place, in one change undone as one (the file stays). The nodes keep their ids, so what refers to
+them still does. What the node refers to outside of it stays with the instance; a node under it referring outside is
+refused, the status bar naming it. A prefab dropped from the Files panel is an instance too, while a scene of several nodes
+is still copied under an empty.
+
+An instance has the icon of the prefabs in the outline, folded, the nodes under it muted. They are changed in the prefab
+only: every command refuses them (`EditCommand::refusal`), as it refuses a node put under an instance. A click in the
+viewport selects the outermost instance. The inspector of an actor instance shows its transform and the properties its class
+marks `instance` (see `doc/actors.md`), the one of another node all of them; a value that is not the one of the prefab has a
+bold label and a button reverting it.
+
+*Edit the prefab…* in the inspector, or *Edit → Open the prefab*, opens the file in a tab like a scene. Saving it updates
+the instances of the other tabs (`InstanceUpdate`): their scenes are read again with the new prefab, keeping the values
+their instances have of their own and whether they are unsaved, but not their history. *Edit → Unpack the prefab* makes the
+nodes of an instance nodes of the scene, the instances under it staying instances.
+
+A value given by hand to a node under an instance while the scene is played cannot be kept: it is one of the prefab.
+
 ## Commands
 
 Every change of the scene is a command (`EditCommand`) run by `SceneEditor::execute`, which applies it, keeps it in
@@ -661,6 +682,7 @@ executed after commands undone drops them; an open starts the history again (`st
 | `ReparentCommand` | nodes and the nodes under them moved under another parent or among their siblings, dropped in the outline | moving them back to their parents, places, names and transforms |
 | `WrapCommand` | nodes put under new bodies at their places, of shapes fitted to them, a volume turned into a trigger, the bodies selected | the nodes moved back to their parents, places and transforms, the bodies detached |
 | `DuplicateCommand` | copies of nodes beside them, sharing the geometry of their meshes, selected | detaching the copies |
+| `ReplaceCommand` | a node replaced by another built from a description, at its place: saved as a prefab, or unpacked | the node put back |
 | `TuningCommand` | the values changed by hand while the scene was played, those checked, given to the nodes edited, the shapes of the bodies first | the values and the shapes before |
 | `ConnectionsCommand` | the connections of the signals of a node, one made or removed in the panel of the signals | the connections before |
 | `OpenCommand` | the nodes of the scene replaced by those of a scene file | attaching the nodes replaced again |
