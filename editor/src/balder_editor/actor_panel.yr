@@ -1,0 +1,331 @@
+in actor_panel;
+
+use balder_editor::{actor_document, actor_preview, animation_panel, clip_preview, command, editor, node_picking, property_rows};
+use balder::core::application::signal;
+use balder::core::error;
+use balder::interface;
+use balder::interface::loader::registry::behaviors;
+use balder::interface::widget;
+use balder::interface::widget::text::label;
+use balder::scene::node::node3D;
+use balder::scene::node::node3D::mesh_instance;
+use balder::utils::log;
+
+use std::time;
+
+use ::sdl3::mouse;
+
+// The path of the actor editor in the interface of the editor, of its preview and of the head of its properties, and of
+// the sections of the properties
+def ACTOR = "BODY/ACTOR";
+def VIEW = "BODY/ACTOR/VIEW";
+def HEAD = "BODY/ACTOR/PROPERTIES";
+def SECTIONS = "BODY/ACTOR/PROPERTIES/SECTIONS";
+
+// The class of a widget taking no room (see inspector.style)
+def ABSENT = "absent";
+
+/**
+ * The actor editor, shown in place of the panels of the scene while an actor is the document shown, mounted under the
+ * behavior 'actor' (see actor.gui): a preview of the actor with the nodes under it, playing the clips its properties name,
+ * and its properties, the lists and the structures among them (see PropertyRows, mounted under 'actorfields')
+ * @info:
+ * The scene of the actor is the one of the editor while the actor is shown: its fields are changed as those of the
+ * inspector are, through commands of the history of the scene, or on the node played while the scene is played.
+ * */
+#[behavior]
+pub class ActorPanel over Behavior {
+
+    // The interface holding the fields
+    let dmut _gui: &WidgetManager;
+
+    // The mailbox the slots of the editor are emitted in
+    let dmut _box: &SlotEmitter;
+
+    // Shows a message in the status bar
+    let _status: dg ([c8])-> void;
+
+    // The editor of the scenes, once bound
+    let dmut _editor: (&SceneEditor)? = none;
+
+    // The document shown, none while another one is, and its actor, none when its scene no longer has it
+    let dmut _document: (&ActorDocument)? = none;
+    let dmut _node: (&Node3D)? = none;
+
+    // The preview, once bound, and the clips of the first skinned mesh in it
+    let dmut _preview: (&ActorPreview)? = none;
+    let dmut _clips: &ClipPreview;
+
+    // The rows of the properties, built when an actor is shown
+    let dmut _properties: &PropertyRows;
+
+    /**
+     * @params:
+     *    - gui: the interface holding the fields
+     *    - box: the mailbox the slots are emitted in
+     *    - status: shows a message in the status bar
+     *    - picking: the picking of a node, answered by the viewport and the outline
+     * */
+    pub self (dmut gui: &WidgetManager, dmut box: &SlotEmitter, status: dg ([c8])-> void, dmut picking: &NodePicking)
+        with _gui = alias gui
+        , _box = alias box
+        , _status = status
+        , _clips = copy ClipPreview(alias gui, status, VIEW ~ "/CLIPS")
+        , _properties = copy PropertyRows(alias gui, alias box, status, alias picking, "actorfields", SECTIONS, full-> true)
+    {}
+
+    /**
+     * @returns: the rows of the properties of the actor, a behavior of their own
+     * */
+    @field
+    pub fn properties(mut self)-> dmut &PropertyRows {
+        alias self._properties
+    }
+
+    /**
+     * Follow the changes of the scene of an editor, once the interface is loaded
+     * */
+    pub fn bind(mut self, dmut editor: &SceneEditor) {
+        self._editor = (alias editor)?;
+        self._properties:.bind(alias editor);
+        self._properties:.clipAsked():.connect(alias self._box, &self:.onClipAsked);
+        editor:.edited():.connect(alias self._box, &self:.onEdited);
+        editor:.switched():.connect(alias self._box, &self:.onSwitched);
+        if let Ok(dmut p: &ActorPreview) = self._gui:.find(VIEW ~ "/STAGE/ORBIT") {
+            self._preview = (alias p)?;
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          SHOWING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Show an actor in place of the panels of the scene, its scene being the one of the editor, or the panels of the
+     * scene again, the document left keeping the eye of its preview
+     * @params:
+     *    - document: the document shown, none to show the scene
+     * */
+    pub fn show(mut self, dmut document: (&ActorDocument)?) {
+        if let Ok(dmut d) = alias self._document && self._node.hasValue {
+            if let Ok(p) = self._preview { d.orbit = (p.orbit)?; }
+        }
+
+        self._document = alias document;
+        self:.setPresent(ACTOR, document.hasValue);
+        self:.setPresent("BODY/MAIN", !document.hasValue);
+
+        // a node being picked in the scene for a property, the rows wait for it
+        if document.hasValue || !self._properties.isPicking { self:.refresh(); }
+    }
+
+    /**
+     * Show the actor as it is now in its scene: another node, once the scene is played or built again, or none
+     * */
+    pub fn refresh(mut self) {
+        let dmut node: (&Node3D)? = none;
+        if let Ok(dmut d) = alias self._document {
+            if let Ok(dmut e) = alias self._editor { node = alias d:.find(alias e); }
+        }
+
+        self._node = alias node;
+        self:.showPreview();
+        if self._node.hasValue && !self._properties.isBuilt { self._properties:.build(); }
+
+        let dmut nodes: [&Node3D] = [];
+        if let Ok(dmut n) = alias self._node { nodes ~= [alias n]; }
+        self._properties:.show(alias nodes);
+        self:.writeHead();
+    }
+
+    /**
+     * Forget the nodes shown and the rows built for the classes of the library of the game, as it is closed
+     * */
+    pub fn forget(mut self) {
+        self._node = none;
+        self._clips:.replace(none);
+        if let Ok(dmut p) = alias self._preview { p:.clear(); }
+        self._properties:.clear();
+    }
+
+    /**
+     * Build a copy of the actor in the preview, seen from where the document left it, or whole the first time, the clip
+     * played going on
+     * */
+    fn showPreview(mut self) {
+        let dmut preview = if let Ok(dmut p) = alias self._preview { alias p } else { return; };
+        let mut failure = "";
+        if let Ok(dmut n) = alias self._node {
+            {
+                preview:.show(alias n);
+            } catch {
+                err: &BalderError => {
+                    log::error #("Editor", "Failed to show the preview of the actor", err);
+                    failure = f"No preview: ${err.msg}";
+                }
+            }
+        } else {
+            preview:.clear();
+        }
+
+        let dmut mesh = alias self:.previewedMesh();
+        self._clips:.replace(alias mesh);
+        self:.setPresent(VIEW ~ "/CLIPS", mesh.hasValue);
+        self:.setPresent(VIEW ~ "/FAILURE", failure.len != 0us);
+        self:.setText(VIEW ~ "/FAILURE", failure);
+        if let Ok(d) = self._document {
+            if let Ok(o) = d.orbit { preview.orbit = o; } else { preview:.frame(); }
+        }
+    }
+
+    /**
+     * @returns: the first skinned mesh of the preview, none without one
+     * */
+    fn previewedMesh(mut self)-> dmut (&MeshInstance3D)? {
+        if let Ok(dmut p) = alias self._preview {
+            if let Ok(dmut n) = alias p.shown { return alias skinnedUnder(alias n); }
+        }
+
+        none
+    }
+
+    /**
+     * Write the name of the actor and its class over its properties, or that its scene no longer has it
+     * */
+    fn writeHead(mut self) {
+        let d = if let Ok(d) = self._document { d } else { return; };
+        self:.setText(HEAD ~ "/NAME", d.title);
+        self:.setText(HEAD ~ "/KIND", if let Ok(n) = self._node { f"${outline::kindOf(n)}, in ${d.scene.name}" } else { f"No longer in ${d.scene.name}" });
+        self:.setPresent(HEAD ~ "/GONE", !self._node.hasValue);
+    }
+
+    /**
+     * A change of the scene, made, undone or redone: the rows are written again, and the preview follows
+     * */
+    fn onEdited(mut self, command: &EditCommand) {
+        if !self._document.hasValue {
+            if command.startsHistory() { self._properties:.show([]); }
+            return;
+        }
+
+        let mut followed = false;
+        if let Ok(dmut n) = alias self._node {
+            if let Ok(dmut p) = alias self._preview { followed = p:.follow(command, alias n); }
+        }
+
+        if !followed {
+            self:.keepEye();
+            self:.refresh();
+            return;
+        }
+
+        // the mesh may play other clips
+        let dmut mesh = alias self:.previewedMesh();
+        self._clips:.replace(alias mesh);
+        self._properties:.refresh();
+    }
+
+    /**
+     * Another scene is shown, or the nodes of the scene are those played, or those edited again
+     * */
+    fn onSwitched(mut self) {
+        self:.keepEye();
+        self:.refresh();
+    }
+
+    /**
+     * Keep the eye of the preview in the document shown, the preview built again being seen from there
+     * */
+    fn keepEye(mut self) {
+        if !self._node.hasValue { return; }
+        if let Ok(dmut d) = alias self._document {
+            if let Ok(p) = self._preview { d.orbit = (p.orbit)?; }
+        }
+    }
+
+    /**
+     * Move the clip played along, and write what the game changed of the actor played in its rows, called at each update of
+     * the editor
+     * */
+    pub fn update(mut self, delta: Duration) {
+        if !self._document.hasValue { return; }
+        self._clips:.update(delta);
+        self._properties:.update(delta);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          PREVIEW          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * A clip named by a property was chosen, or its button clicked: the preview plays it
+     * */
+    fn onClipAsked(mut self, name: [c8]) {
+        if self:.previewedMesh().hasValue { self._clips:.playNamed(name); } else { self._status("The actor has no skinned mesh to play the clip"); }
+    }
+
+    #[slot (name-> "clip")]
+    fn onClip(mut self, index: usize) {
+        self._clips:.pick(index);
+    }
+
+    #[slot (name-> "play")]
+    fn onPlay(mut self, b: u8) {
+        if b == SDL_BUTTON_LEFT { self._clips:.toggle(); }
+    }
+
+    #[slot (name-> "reset")]
+    fn onReset(mut self, b: u8) {
+        if b == SDL_BUTTON_LEFT { self._clips:.reset(); }
+    }
+
+    #[slot (name-> "time")]
+    fn onTime(mut self, time: f32) {
+        self._clips:.seek(time);
+    }
+
+    /**
+     * Look at the whole actor
+     * */
+    #[slot (name-> "frame")]
+    fn onFrame(mut self, b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+        if let Ok(dmut p) = alias self._preview { p:.frame(); }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          WIDGETS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Write a text in a label
+     * */
+    fn setText(mut self, path: [c8], text: [c8]) {
+        if let Ok(dmut l: &Label) = self._gui:.find(path) { l:.setText(text); }
+    }
+
+    /**
+     * Make a widget present, or absent, taking no room
+     * */
+    fn setPresent(mut self, path: [c8], present: bool) {
+        if let Ok(dmut w) = alias self._gui:.find(path) {
+            let mut classes: [[c8]] = [];
+            for c in w.getClasses() if c != ABSENT { classes ~= [c]; }
+            if !present { classes ~= [ABSENT]; }
+            w:.setClasses(classes);
+        }
+    }
+
+}
