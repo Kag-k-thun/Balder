@@ -2,14 +2,16 @@ in mesh_instance;
 
 use balder::core::error;
 use balder::math::{bounds, matrix, vector};
-use balder::scene::animation::{clip, joint_pose, skeleton};
+use balder::scene::animation::{clip, joint_pose, player, skeleton};
 use balder::scene::asset::{assets, material_asset, mesh_asset};
 use balder::scene::node::node3D::visual::{indexed_mesh, primitive};
 use balder::scene::node::node3D::visual::material::maps;
 use balder::scene::physics;
 use balder::scene::physics::convex_decomposition;
-use balder::scene::property::{group, kind, node_schema, typed_property};
+use balder::scene::property::{group, kind, name_source, node_schema, range, typed_property};
 use balder::utils::log;
+
+use std::time;
 
 /**
  * A node drawing a mesh asset, each of its parts with a material: the one a slot of the node gives, or the part's own
@@ -25,6 +27,16 @@ use balder::utils::log;
  * let dmut floor = copy MeshInstance3D("floor", alias root, Assets::mesh(MeshAsset::PLANE),
  *                                      materials-> copy [(Assets::material("res:/materials/tiles.material"))?]);
  * ```
+ * A skinned mesh plays the clips of its model file, and of other files moving the same joints (see clipFiles): the node
+ * owns the player of its skeleton (see animation), advances it at each tick of the scene and moves its parts to its
+ * pose, from the clip it starts with (see startClip) to those the game plays:
+ * ```
+ * let dmut knight = copy MeshInstance3D::fromFile("knight", alias root, "res:/models/knight.glb");
+ * knight.startClip = "Idle";
+ * knight:.play("Attack", looping-> false, fade-> 0.1f);
+ * ```
+ * A mesh whose player was never asked for, without a clip to start with, is not ticked: an actor may pose it by itself
+ * (see pose). A class over it overriding onTick calls the one of the mesh for its clips to go on.
  * */
 pub class MeshInstance3D over Node3D {
 
@@ -50,6 +62,15 @@ pub class MeshInstance3D over Node3D {
 
     // The transformation of each joint of the skeleton in the mesh at the last pose, written again in place at each pose
     let dmut _globals: [mat4] = [];
+
+    // The files of the clips the mesh plays besides those of its model file, the name of the clip it starts with, empty
+    // for its rest pose, and how fast it plays its clips
+    let mut _clipFiles: [[c8]] = [];
+    let mut _startClip: [c8] = "";
+    let mut _clipSpeed: f32 = 1.0f;
+
+    // The player of the skeleton of a skinned mesh, none until a clip is played or it is asked for
+    let dmut _animation: (&AnimationPlayer)? = none;
 
     /*!
      * ====================================================================================================
@@ -90,7 +111,8 @@ pub class MeshInstance3D over Node3D {
     {}
 
     /**
-     * A node drawing the mesh of another with its materials, its shadows and its level of detail, its geometry shared
+     * A node drawing the mesh of another with its materials, its shadows, its level of detail and the clip it starts
+     * with, its geometry shared
      * @info: the parts of a mesh uploaded before the copy released their vertices, the copy drawing the geometry they
      * placed while they are in the scene; a mesh copied before entering the scene keeps them for its copies
      * */
@@ -99,6 +121,9 @@ pub class MeshInstance3D over Node3D {
         throws BalderError
     {
         self.forcedLod = other._forcedLod;
+        self._clipFiles = other._clipFiles;
+        self._clipSpeed = other._clipSpeed;
+        self.startClip = other._startClip;
     }
 
     /*!
@@ -129,14 +154,27 @@ pub class MeshInstance3D over Node3D {
     }
 
     /**
-     * Draw another mesh, the slots of the materials kept by the index of the parts
+     * Draw another mesh, the slots of the materials kept by the index of the parts; a mesh of another skeleton starts the
+     * clip of the node again, with a new player
      * @throws: BalderError when the configuration of the shader of a material cannot be loaded
      * */
     pub fn setMesh(mut self, dmut mesh: &MeshAsset)
         throws BalderError
     {
+        let mut kept = false;
+        if let Ok(old) = self._mesh.skeleton {
+            if let Ok(fresh) = mesh.skeleton { kept = old is fresh; }
+        }
+
+        // the poses of the player are those of the joints of the former mesh
+        if !kept {
+            self._animation = none;
+            self._globals = [];
+        }
+
         self._mesh = alias mesh;
         self:.buildDraws();
+        if !kept { self:.start(); }
     }
 
     /**
@@ -271,6 +309,176 @@ pub class MeshInstance3D over Node3D {
     /*!
      * ====================================================================================================
      * ====================================================================================================
+     * ===================================          ANIMATION          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the player of the skeleton of the mesh, advanced by the node at each tick from the first time it is asked
+     * for, its events and its layers the game's to use (see AnimationPlayer); none for a rigid mesh
+     * @info: a mesh of another skeleton given to the node (see setMesh) has a player of its own
+     * */
+    pub fn animation(mut self)-> dmut (&AnimationPlayer)? {
+        if !self._animation.hasValue {
+            if let Ok(skeleton) = self._mesh.skeleton {
+                self._animation = (copy AnimationPlayer(skeleton))?;
+                self.ticked = true;
+            }
+        }
+
+        alias self._animation
+    }
+
+    /**
+     * @returns: the clips the mesh plays, those of its model file, then those of its other files (see clipFiles), empty
+     * for a rigid mesh; a file that cannot be read is logged and left out
+     * */
+    pub fn clips(self)-> [&AnimationClip] {
+        if !self._mesh.skeleton.hasValue { return []; }
+
+        let mut res: [&AnimationClip] = [];
+        for f in [self._mesh.path] ~ self._clipFiles {
+            {
+                res ~= Assets::clips(f);
+            } catch {
+                err => { log::error #("MeshInstance3D", f"${self.name.file()} has not the clips of ${f}:", err); }
+            }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the clip of a name the mesh plays, the first one of that name among its files, none when it has none
+     * */
+    pub fn clip(self, name: [c8])-> (&AnimationClip)? {
+        for c in self.clips() if c.name == name { return c?; }
+        none
+    }
+
+    /**
+     * Play a clip of the mesh from its start (see AnimationPlayer.play)
+     * @params:
+     *    - name: the name of the clip among those of the mesh (see clips)
+     *    - looping: true for the clip to start again at its end, false to hold its last pose
+     *    - speed: the speed of the clip, on top of the one of the node (see clipSpeed), negative to play it backwards
+     *    - fade: the time of the cross-fade from what the mesh played, in seconds
+     *    - layer: the layer of the player playing it
+     * @returns: the time the clip takes at the speed of the node, in seconds, 0 when the speed is null
+     * @throws: BalderError when the mesh is rigid, or has no clip of that name
+     * */
+    pub fn play(mut self, name: [c8], looping: bool = true, speed: f32 = 1.0f, fade: f32 = 0.0f, layer: usize = 0us)-> f32
+        throws BalderError
+    {
+        let clip = if let Ok(c) = self.clip(name) { c } else {
+            throw copy BalderError(f"The mesh ${self.name.file()} has no clip ${name}");
+        };
+
+        if let Ok(dmut a) = alias self:.animation() {
+            a:.play(clip, looping-> looping, speed-> speed, fade-> fade, layer-> layer);
+            self:.pose(a.poses);
+        }
+
+        let pace = (if speed < 0.0f { -speed } else { speed }) * self._clipSpeed;
+        if pace > 0.0f { clip.duration / pace } else { 0.0f }
+    }
+
+    /**
+     * Move the parts to the pose of the player of the node, to the rest pose while it has none: what a mesh posed by hand
+     * (see pose) goes back to
+     * */
+    pub fn poseAnimation(mut self) {
+        if let Ok(a) = self._animation {
+            self:.pose(a.poses);
+        } else if let Ok(skeleton) = self._mesh.skeleton && self._globals.len != 0us {
+            self:.pose(skeleton.rest);
+        }
+    }
+
+    /**
+     * Advance the player of the node by the time elapsed, at the speed of the node, and move the parts to its pose
+     * */
+    pub over onTick(mut self, delta: Duration) {
+        if let Ok(dmut a) = alias self._animation {
+            a:.advance(micros(cast!u64(cast!f32(delta.allMicros) * self._clipSpeed)));
+            self:.pose(a.poses);
+        }
+    }
+
+    /**
+     * @returns: the files of the clips the mesh plays besides those of its model file
+     * */
+    @field
+    pub fn clipFiles(self)-> [[c8]] {
+        self._clipFiles
+    }
+
+    /**
+     * Change the files of the clips the mesh plays besides those of its model file, their clips moving the joints of the
+     * mesh of the same names; the clip it starts with is started again
+     * */
+    @field
+    pub fn clipFiles(mut self, paths: [[c8]]) {
+        self._clipFiles = paths;
+        self:.start();
+    }
+
+    /**
+     * @returns: the name of the clip the mesh starts with, empty when it stands in its rest pose
+     * */
+    @field
+    pub fn startClip(self)-> [c8] {
+        self._startClip
+    }
+
+    /**
+     * Start the mesh with a clip played in a loop, or stand it in its rest pose for an empty name; a name the mesh does
+     * not have is kept and logged, a file given later being able to have it (see clipFiles)
+     * */
+    @field
+    pub fn startClip(mut self, name: [c8]) {
+        self._startClip = name;
+        self:.start();
+    }
+
+    /**
+     * @returns: how fast the mesh plays its clips, 1 for their own speed
+     * */
+    @field
+    pub fn clipSpeed(self)-> f32 {
+        self._clipSpeed
+    }
+
+    /**
+     * Change how fast the mesh plays its clips, whatever plays them, 0 to hold them
+     * */
+    @field
+    pub fn clipSpeed(mut self, speed: f32) {
+        self._clipSpeed = if speed < 0.0f { 0.0f } else { speed };
+    }
+
+    /**
+     * Play the clip the mesh starts with, or stop its first layer when it has none
+     * */
+    fn start(mut self) {
+        if !self._mesh.skeleton.hasValue { return; }
+        if self._startClip.len == 0us {
+            if let Ok(dmut a) = alias self._animation { a:.stop(); }
+            self:.poseAnimation();
+            return;
+        }
+
+        {
+            self:.play(self._startClip);
+        } catch {
+            err => { log::error #("MeshInstance3D", f"${self.name.file()} does not start its clip:", err); }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
      * ====================================          PHYSICS          =====================================
      * ====================================================================================================
      * ====================================================================================================
@@ -343,6 +551,7 @@ pub class MeshInstance3D over Node3D {
 
         self._revisions = copy revisions;
         self._builtMaps = copy maps;
+        self:.poseAnimation();
     }
 
     /**
@@ -391,6 +600,7 @@ pub class MeshInstance3D over Node3D {
                 draw:.moveUnder(alias self, at-> order);
                 self._draws[i] = alias draw;
                 self._builtMaps[i] = maps;
+                self:.poseAnimation();
             }
 
             self._revisions[i] = material.revision;
@@ -411,6 +621,11 @@ pub mod MeshInstance3D {
      * The group of the properties of a mesh, its section of the inspector
      * */
     pub def GROUP = "Mesh";
+
+    /**
+     * The group of the clips of a skinned mesh, its section of the inspector
+     * */
+    pub def ANIMATION = "Animation";
 
     /**
      * @returns: the name of the mesh under the node drawing a part
@@ -478,10 +693,11 @@ pub mod MeshInstance3D {
 
     /**
      * @returns: the schema of the meshes: the mesh drawn (required), the materials of its parts, whether the levels of
-     * detail of a model file are built, and whether the parts cast shadows, all changed on a node created
+     * detail of a model file are built, whether the parts cast shadows, then for a skinned mesh the files of its other
+     * clips, the clip it starts with and the speed it plays them at, all changed on a node created
      * */
     pub fn schema()-> &NodeSchema {
-        copy NodeSchema("mesh", groups-> copy [PropertyGroup(name-> GROUP)], properties-> copy [
+        copy NodeSchema("mesh", groups-> copy [PropertyGroup(name-> GROUP), PropertyGroup(name-> ANIMATION)], properties-> copy [
             copy Property!{&MeshInstance3D, [c8]}("mesh", "", |dmut m| => m.mesh.path,
                                                   set-> (|dmut m, p| => MeshInstance3D::changeMesh(alias m, p, MeshInstance3D::lodsOf(m)))?,
                                                   check-> (|_, p| => MeshInstance3D::meshError(p))?,
@@ -497,7 +713,23 @@ pub mod MeshInstance3D {
                                                   label-> "Levels of detail", group-> GROUP),
             copy Property!{&MeshInstance3D, bool}("shadows", true, |dmut m| => m.castShadow,
                                                   set-> (|dmut m, s| => MeshInstance3D::changeShadows(alias m, s))?,
-                                                  label-> "Casts shadows", group-> GROUP)
+                                                  label-> "Casts shadows", group-> GROUP),
+            copy Property!{&MeshInstance3D, [[c8]]}("animations", [], |dmut m| => m.clipFiles,
+                                                    set-> (|dmut m, p| => MeshInstance3D::changeClipFiles(alias m, p))?,
+                                                    check-> (|_, p| => MeshInstance3D::clipFilesError(p))?,
+                                                    kind-> PropertyKind::ASSETS, asset-> "animation",
+                                                    label-> "Other clip files", group-> ANIMATION,
+                                                    suits-> (|m| => m.skeleton().hasValue)?),
+            copy Property!{&MeshInstance3D, [c8]}("clip", "", |dmut m| => m.startClip,
+                                                  set-> (|dmut m, c| => MeshInstance3D::changeStartClip(alias m, c))?,
+                                                  label-> "Starts with", group-> ANIMATION,
+                                                  names-> (NameSource())?,
+                                                  suits-> (|m| => m.skeleton().hasValue)?),
+            copy Property!{&MeshInstance3D, f32}("clip-speed", 1.0f, |dmut m| => m.clipSpeed,
+                                                 set-> (|dmut m, s| => { m.clipSpeed = s; })?,
+                                                 label-> "Speed", group-> ANIMATION,
+                                                 range-> NumberRange(min-> 0.0f, max-> 10.0f, step-> 0.05f, decimals-> 2u32),
+                                                 suits-> (|m| => m.skeleton().hasValue)?)
         ])
     }
 
@@ -542,6 +774,36 @@ pub mod MeshInstance3D {
         } catch {
             err => { log::error #("MeshInstance3D", f"${m.name.file()} keeps its shadows:", err); }
         }
+    }
+
+    /**
+     * Give a mesh the files of its other clips, nothing being done when it has them already: the clip it plays goes on
+     * */
+    pub fn changeClipFiles(dmut m: &MeshInstance3D, paths: [[c8]]) {
+        if paths != m.clipFiles { m.clipFiles = paths; }
+    }
+
+    /**
+     * Start a mesh with a clip, nothing being done when it starts with it already: the clip it plays goes on
+     * */
+    pub fn changeStartClip(dmut m: &MeshInstance3D, name: [c8]) {
+        if name != m.startClip { m.startClip = name; }
+    }
+
+    /**
+     * @returns: why the clips of files cannot be played, empty when they can
+     * */
+    pub fn clipFilesError(paths: [[c8]])-> [c8] {
+        {
+            for p in paths {
+                if p.len == 0us { return "a clip file without a path"; }
+                if Assets::clips(p).len == 0us { return f"${p} has no animation clip"; }
+            }
+        } catch {
+            err: &BalderError => { return err.msg; }
+        }
+
+        ""
     }
 
     /**
