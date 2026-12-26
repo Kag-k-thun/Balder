@@ -377,16 +377,34 @@ pub over onTick(mut self, delta: Duration) {
         if a:.pressed("jump") { self:.jump(); }     // went down since the tick before, once
         if a:.released("aim") { self:.stopAiming(); }
         let trigger = a:.strength("shoot");          // 0 to 1
+        let walk = a:.vector("left", "right", "back", "forward"); // a stick or four keys, no longer than 1
+        if a:.released("throw") { self:.throw(a:.heldTime("throw")); } // the time it was held, in seconds
     }
 }
 ```
 
+`vector` reads four actions as one direction, the dead zone being a disc around the rest of the stick and a diagonal of
+keys no faster than a straight line. The mouse moves by amounts, which no strength tells: `motion` is how far it went the
+way of an action during this tick (in the units of the screen, the notches of the wheel), `motionAxis` and `motionVector`
+its two and four action forms. A speed is multiplied by the time of the tick, an amount is not:
+
+```
+let turn = a:.vector("look-left", "look-right", "look-down", "look-up") * (self.lookSpeed * seconds)
+         + a:.motionVector("look-left", "look-right", "look-down", "look-up") * self.turnByUnit;
+```
+
 A binding is `key:<name>` (the place of the key, named as SDL names it: `key:W` is Z on an AZERTY keyboard, `key:Left
-Shift`, `key:Space`), `mouse:left` (`middle`, `right`, `x1`, `x2`), `pad:<button>` (`pad:a` the south button,
+Shift`, `key:Space`), `mouse:left` (`middle`, `right`, `x1`, `x2`), a motion of the mouse (`mouse:x-` to the left, `mouse:x+` to the right,
+`mouse:y-` up, `mouse:y+` down, `mouse:wheely+` the wheel away from the user, `mouse:wheelx+` to the right; a whole notch
+of the wheel reads as pressed, for a next weapon), `pad:<button>` (`pad:a` the south button,
 `pad:start`, `pad:dpup`, any gamepad) or `pad:<axis>+` / `pad:<axis>-` (`pad:lefty-` the left stick up,
 `pad:righttrigger+`). The devices are counted (`InputDevices`) and each scene copies them once a tick (`ActionState`),
 so a tap between two ticks still reads as pressed and released, and two scenes read the same press. A scene whose
 Scene3D has not the focus reads nothing. An unknown action reads as never acted, logged once.
+
+An action takes a table to be tuned, `{bindings = ["mouse:y-", "pad:righty-"], dead-zone = 0.3, sensitivity = 1.5,
+inverted = true}`: the sensitivity multiplies the strength of its gamepad axes and its motions, not its keys; inverted, it
+reads the other way of its sticks and of its motions, both actions of an axis being inverted together (up and down).
 
 ### The mouse
 

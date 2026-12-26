@@ -1,7 +1,10 @@
 in action_state;
 
 use balder::core::application::input::{action, binding, device_state, input_devices};
+use balder::math::vector;
 use balder::utils::log;
+
+use std::{math, time};
 
 /**
  * The input actions as a scene reads them at a tick, from two copies of the input devices (see InputDevices): the one
@@ -9,7 +12,7 @@ use balder::utils::log;
  * read every press on their own, none consuming it
  * @example:
  * if let Ok(a) = self:.actions() {
- *     let front = a.axis("back", "forward");
+ *     let walk = a.vector("left", "right", "back", "forward");
  *     if a.pressed("jump") { ... }
  * }
  * */
@@ -20,6 +23,12 @@ pub class ActionState {
 
     // The copy of the input devices at this tick
     let mut _now: DeviceState = DeviceState();
+
+    // False until the first tick, which reads nothing of what the devices did before it
+    let mut _sampled: bool = false;
+
+    // The time each input action has been held, in seconds, in the order of the actions of the program
+    let dmut _heldTimes: [f32] = [];
 
     // The unknown actions read, warned about once each
     let dmut _warned: [[c8] => ()] = copy [];
@@ -38,11 +47,17 @@ pub class ActionState {
      */
 
     /**
-     * Start a tick: the copy of the last tick becomes the one before, the devices are copied again
+     * Start a tick: the copy of the last tick becomes the one before, the devices are copied again; at the first one nothing
+     * moved nor went down, whatever the devices did since the program started
+     * @params:
+     *    - delta: the time since the last tick
      * */
-    pub fn sample(mut self) {
-        self._before = self._now;
-        self._now = inputDevices():.snapshot();
+    pub fn sample(mut self, delta: Duration) {
+        let now = inputDevices():.snapshot();
+        self._before = if self._sampled { self._now } else { now };
+        self._now = now;
+        self._sampled = true;
+        self:.countHeld(cast!f32(delta.allMicros) / 1_000_000.0f);
     }
 
     /**
@@ -54,6 +69,25 @@ pub class ActionState {
         let idle = inputDevices():.snapshot().released();
         self._before = idle;
         self._now = idle;
+        self._sampled = true;
+        self._heldTimes = [];
+    }
+
+    /**
+     * Count the time each input action has been held: 0 at the tick it is pressed, kept for the one it is released at
+     * */
+    fn countHeld(mut self, seconds: f32) {
+        let actions = inputActions();
+        if self._heldTimes.len != actions.len { self._heldTimes = copy [0.0f for _ in actions]; }
+
+        for i, a in actions {
+            let was = ActionState::heldIn(self._before, a);
+            if !was {
+                self._heldTimes[i] = 0.0f;
+            } else if ActionState::heldIn(self._now, a) {
+                self._heldTimes[i] += seconds;
+            }
+        }
     }
 
     /*!
@@ -69,27 +103,33 @@ pub class ActionState {
      * dead zone
      * */
     pub fn held(mut self, action: [c8])-> bool {
-        if let Ok(a) = self:.actionOf(action) {
-            for b in a.bindings {
-                if b.device == InputDevice::PAD_AXIS {
-                    if self._now.strength(b) > a.deadZone { return true; }
-                } else if self._now.isHeld(b) {
-                    return true;
-                }
-            }
-        }
-
+        if let Ok(a) = self:.actionOf(action) { return ActionState::heldIn(self._now, a); }
         false
     }
 
     /**
+     * @returns: the time the action has been held, in seconds: 0 at the tick it is pressed, the time it was held at the
+     * tick it is released (a blow charged), 0 afterwards
+     * */
+    pub fn heldTime(mut self, action: [c8])-> f32 {
+        if !self:.actionOf(action).hasValue { return 0.0f; }
+        for i, a in inputActions() if a.name == action && i < self._heldTimes.len {
+            return self._heldTimes[i];
+        }
+
+        0.0f
+    }
+
+    /**
      * @returns: true iif a key or a button bound to the action went down since the tick before, or a gamepad axis bound
-     * to it was pushed past its dead zone
-     * @info: a key pressed and released between two ticks reads as pressed
+     * to it was pushed past its dead zone, or the wheel turned a whole notch the way bound to it
+     * @info: a key pressed and released between two ticks reads as pressed, a notch of the wheel as pressed and released
+     * at once; the mouse moved presses nothing (see motion)
      * */
     pub fn pressed(mut self, action: [c8])-> bool {
         if let Ok(a) = self:.actionOf(action) {
-            for b in a.bindings {
+            for x in a.bindings {
+                let b = ActionState::bindingRead(a, x);
                 if b.device == InputDevice::PAD_AXIS {
                     if self._before.strength(b) <= a.deadZone && self._now.strength(b) > a.deadZone { return true; }
                 } else if self._now.downs(b) != self._before.downs(b) {
@@ -108,7 +148,8 @@ pub class ActionState {
     pub fn released(mut self, action: [c8])-> bool {
         if let Ok(a) = self:.actionOf(action) {
             let mut up = false;
-            for b in a.bindings {
+            for x in a.bindings {
+                let b = ActionState::bindingRead(a, x);
                 if b.device == InputDevice::PAD_AXIS {
                     if self._now.strength(b) > a.deadZone { return false; }
                     if self._before.strength(b) > a.deadZone { up = true; }
@@ -126,7 +167,8 @@ pub class ActionState {
 
     /**
      * @returns: how far the action is pushed, from 0 to 1, the strongest of its bindings: 1 for a key or a button held,
-     * for a gamepad axis 0 under the dead zone and rescaled from it to 1 past it
+     * for a gamepad axis 0 under the dead zone and rescaled from it to 1 past it, then multiplied by the sensitivity of
+     * the action; 0 for a motion of the mouse (see motion)
      * */
     pub fn strength(mut self, action: [c8])-> f32 {
         if let Ok(a) = self:.actionOf(action) {
@@ -137,13 +179,93 @@ pub class ActionState {
     }
 
     /**
-     * @returns: the strength of an action going one way minus the one of an action going the other, from -1 to 1
+     * @returns: the strength of an action going one way minus the one of an action going the other, from -1 to 1 for a
+     * sensitivity of 1
      * @params:
      *    - negative: the action of the negative way ("back", "turn-left")
      *    - positive: the action of the positive way ("forward", "turn-right")
      * */
     pub fn axis(mut self, negative: [c8], positive: [c8])-> f32 {
         self:.strength(positive) - self:.strength(negative)
+    }
+
+    /**
+     * @returns: four actions read as one direction (a move, a look), from a stick, four keys or both: x along the ways left
+     * and right, y along the ways down and up, no longer than 1 for sensitivities of 1, a diagonal being no faster than a
+     * straight line
+     * @info: the dead zone is a disc around the rest of the stick, the largest of those of the actions, rather than one for
+     * each axis: a stick pushed almost along an axis keeps its direction
+     * @params:
+     *    - left, right: the actions of the ways of x, the negative one first
+     *    - down, up: the actions of the ways of y, the negative one first
+     * */
+    pub fn vector(mut self, left: [c8], right: [c8], down: [c8], up: [c8])-> vec2 {
+        let dmut pushed = [0.0f ; 4us];
+        let dmut scales = [1.0f ; 4us];
+        let mut deadZone = 0.0f;
+        for i, name in [left, right, down, up] {
+            if let Ok(a) = self:.actionOf(name) {
+                let (strength, scale) = ActionState::pushIn(self._now, a);
+                pushed[i] = strength;
+                scales[i] = scale;
+                if a.deadZone > deadZone { deadZone = a.deadZone; }
+            }
+        }
+
+        let x = pushed[1] - pushed[0], y = pushed[3] - pushed[2];
+        let length = sqrt(x * x + y * y);
+        if length <= deadZone { return makeVec2(0.0f, 0.0f); }
+
+        let reach = if length >= 1.0f { 1.0f } else { (length - deadZone) / (1.0f - deadZone) };
+        makeVec2(x / length * reach * scales[if x > 0.0f { 1us } else { 0us }],
+                 y / length * reach * scales[if y > 0.0f { 3us } else { 2us }])
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          MOTIONS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: how far the mouse moved the way bound to the action since the tick before, in the units of the screen, or
+     * how many notches its wheel turned, multiplied by the sensitivity of the action; 0 for the keys, the buttons and the
+     * gamepad axes
+     * @info: an amount for this tick, not a speed: it is not multiplied by the time of the tick, as a strength is. The mouse
+     * moves without a limit while the scene captures it only (see Scene::capturesMouse)
+     * */
+    pub fn motion(mut self, action: [c8])-> f32 {
+        let mut moved = 0.0;
+        if let Ok(a) = self:.actionOf(action) {
+            for x in a.bindings {
+                let b = ActionState::bindingRead(a, x);
+                moved += self._now.motion(b) - self._before.motion(b);
+            }
+
+            return cast!f32(moved) * a.sensitivity;
+        }
+
+        0.0f
+    }
+
+    /**
+     * @returns: the motion of an action going one way minus the one of an action going the other (see motion)
+     * */
+    pub fn motionAxis(mut self, negative: [c8], positive: [c8])-> f32 {
+        self:.motion(positive) - self:.motion(negative)
+    }
+
+    /**
+     * @returns: the motions of four actions read as one: x along the ways left and right, y along the ways down and up (see
+     * motion and vector)
+     * @example:
+     * let turn = a:.vector("look-left", "look-right", "look-down", "look-up") * (speed * seconds)
+     *          + a:.motionVector("look-left", "look-right", "look-down", "look-up") * turnByUnit;
+     * */
+    pub fn motionVector(mut self, left: [c8], right: [c8], down: [c8], up: [c8])-> vec2 {
+        makeVec2(self:.motionAxis(left, right), self:.motionAxis(down, up))
     }
 
     /*!
@@ -174,20 +296,63 @@ pub class ActionState {
 mod ActionState {
 
     /**
+     * @returns: true iif an action is held in a copy of the input devices (see ActionState::held)
+     * */
+    pub fn heldIn(s: DeviceState, a: InputAction)-> bool {
+        for x in a.bindings {
+            let b = bindingRead(a, x);
+            if b.device == InputDevice::PAD_AXIS {
+                if s.strength(b) > a.deadZone { return true; }
+            } else if s.isHeld(b) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /**
      * @returns: the strength of an action in a copy of the input devices (see ActionState::strength)
      * */
     pub fn strengthIn(s: DeviceState, a: InputAction)-> f32 {
         let mut strongest = 0.0f;
-        for b in a.bindings {
+        for x in a.bindings {
+            let b = bindingRead(a, x);
             let mut v = s.strength(b);
             if b.device == InputDevice::PAD_AXIS {
-                v = if v <= a.deadZone { 0.0f } else { (v - a.deadZone) / (1.0f - a.deadZone) };
+                v = if v <= a.deadZone { 0.0f } else { (v - a.deadZone) / (1.0f - a.deadZone) * a.sensitivity };
             }
 
             if v > strongest { strongest = v; }
         }
 
         strongest
+    }
+
+    /**
+     * @returns: how far the strongest binding of an action is pushed in a copy of the input devices, its dead zone and its
+     * sensitivity left out, and the sensitivity it is multiplied by, 1 for a key or a button
+     * */
+    pub fn pushIn(s: DeviceState, a: InputAction)-> (f32, f32) {
+        let mut strongest = 0.0f;
+        let mut scale = 1.0f;
+        for x in a.bindings {
+            let b = bindingRead(a, x);
+            let v = s.strength(b);
+            if v > strongest {
+                strongest = v;
+                scale = if b.device == InputDevice::PAD_AXIS { a.sensitivity } else { 1.0f };
+            }
+        }
+
+        (strongest, scale)
+    }
+
+    /**
+     * @returns: the binding an action reads for one of its own, its other half for an action inverted
+     * */
+    pub fn bindingRead(a: InputAction, b: InputBinding)-> InputBinding {
+        if a.inverted { b.opposite() } else { b }
     }
 
 }
