@@ -388,6 +388,20 @@ Shift`, `key:Space`), `mouse:left` (`middle`, `right`, `x1`, `x2`), `pad:<button
 so a tap between two ticks still reads as pressed and released, and two scenes read the same press. A scene whose
 Scene3D has not the focus reads nothing. An unknown action reads as never acted, logged once.
 
+### The mouse
+
+A scene asks for the mouse with `capturesMouse`: its cursor is hidden and held in place, its motions going on past the
+edges of the window, until the scene gives it back (a menu shown):
+
+```
+if let Ok(dmut s) = alias self:.getScene() { s.capturesMouse = true; }
+```
+
+The Scene3D drawing the scene captures the mouse while the scene has the focus, once the cursor is over it
+(`Scene3DLayout::grantsMouse` keeps it from the scene). In the editor, the mouse is given to a game played through a
+camera of its scene, not to one watched through the editor camera; Escape gives it back, a click in the viewport gives it
+to the game again, and it is free while the game is paused.
+
 ## Asking the runtime
 
 The game asks the program running it (the runtime, or the play mode of the editor) to play another scene of the project
