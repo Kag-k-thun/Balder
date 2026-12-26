@@ -194,7 +194,8 @@ the first pose of that clip.
 **Clip preview** (`AnimationPanel`), shown for a skinned mesh, or for a node with one under it (a player and its model),
 poses the mesh at a time of any of its clips without playing the scene: *Play* plays the clip in a loop, the slider holds
 it at a time, *Reset* gives the mesh its pose back, as selecting another node or playing the scene does. Nothing of it is
-saved. *Add a clip file…* gives the mesh selected the clips of another file moving joints of the same names.
+saved. *Add a clip file…* gives the mesh selected the clips of another file moving joints of the same names. *Edit the
+events…* opens the clip picked on its timeline, in a tab of its own (see *Documents*).
 
 A **socket** (a marker of the purpose `socket`) right under a skinned mesh follows one of its joints: *Follows the joint*
 lists them, and *Add ▸ Socket* puts one under the skinned mesh selected. The nodes under the socket go with it: a sword in a hand, a hat on a head. Its transform is then the one from
@@ -352,6 +353,20 @@ played, its changes tuning it as those of the inspector do.
   has of the engine, the elements of the lists and the fields of the structures a row each: *Add* puts an element at the
   end of a list, `↑`, `↓` and `×` move it and remove it. A property referring to a node shows the scene to pick it, the tab
   coming back once it is picked or Escape is pressed.
+
+The animation clips of a file are a document too (`ClipDocument`), for their events: what the game is told of as a clip is
+played (see *Clips* in `doc/actors.md`). They are opened by *Edit the events…* in the clip preview of the inspector,
+*Events…* in the one of the actor editor, or *Open* on a model in the Files panel. The clip editor (`ClipPanel`,
+`editor/ui/clips.gui`) takes the place of the panels of the scene; its changes are in a history of its own, a dot on the
+tab while they are unsaved, and Ctrl+S writes them in the `.events` file beside the one of the clips. They are given to the
+clips at once: the game played signals them before they are saved.
+
+- **Preview.** The mesh the clips are opened from (`MeshPreview`, a `StudioPreview`), posed at the time of the cursor; *Play*
+  plays the clip in a loop, the cursor going along.
+- **Timeline** (`Timeline`, see `doc/gui.md`). A row per name of event, a bar for an event that lasts, a mark for one of a
+  single time. A click moves the cursor; a double click, or *Add an event*, adds one, *Add a window* one that lasts. An
+  event is dragged, or an end of it, the mesh posed at what is dragged, and Delete removes it. The event selected has its
+  name, its time and how long it lasts in the fields beside the preview.
 
 ## Using it
 

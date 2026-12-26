@@ -32,6 +32,11 @@ otherwise (`Assets::mesh(path, lods-> false)`), the two being cached apart. The 
 physics: the hulls of its parts (`hulls`), their triangles (`triangles`) and the convex decomposition saved next to its
 file (`decomposition`, see `doc/physics.md`).
 
+The events of the clips of a file are saved next to it (`ClipEvents`, `walk.glb` giving `walk.events`), a toml of an
+`[[event]]` each: its `clip`, its `name`, its `time` and its `duration` in seconds, 0 when it is left out. They are read
+with the clips (`Assets::clips`), and shipped with them by the export; a file that cannot be read is logged, the clips having
+no events.
+
 ## Materials
 
 A `MaterialAsset` is the factors and the maps of a surface (a `MaterialConfig` and a `MaterialMaps`), named by its path:

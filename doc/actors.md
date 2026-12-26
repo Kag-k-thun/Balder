@@ -307,6 +307,12 @@ let lasts = mesh:.play(self.attack, looping-> false, speed-> 1.0f, fade-> 0.1f, 
 `clip` names the property of the actor giving the mesh, its path or its id. It holds for a list of texts and for the
 fields of a structure too, the property being one of the actor.
 
+A clip has events, each a name at a time (a footstep), or lasting from it for a while. They are set on the timeline of the
+clip in the editor (see *Documents* in `doc/editor.md`), or added by the code (`AnimationClip.addEvent`), and signalled by
+the player of the mesh as the clip goes through them: once for an event of a single time (`AnimationEventPhase::INSTANT`),
+as it begins (`BEGIN`) and as it ends (`END`) for one that lasts, which ends too when the clip is stopped or replaced before.
+What an event does is up to the game.
+
 ## Ticks
 
 An actor runs code at each tick of its scene by asking for its ticks (`self.ticked = true`, in its constructor) and
