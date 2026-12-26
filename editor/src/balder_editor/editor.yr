@@ -1,12 +1,13 @@
 in editor;
 
 use balder_editor::{command, history, naming, scene_document};
+use balder_editor::command::{property, tuning};
 use balder::core::application::signal;
 use balder::core::error;
 use balder::math::vector;
 use balder::scene::{description, editable};
 use balder::scene::node;
-use balder::scene::node::node3D::{body, body_shape, mesh_instance};
+use balder::scene::node::node3D::{body, body_shape, mesh_instance, volume};
 
 /**
  * The editor of a scene, the one entry point of its changes: each change is a command (see EditCommand) given to
@@ -23,9 +24,11 @@ use balder::scene::node::node3D::{body, body_shape, mesh_instance};
  * @info:
  * The scene shown is played on a copy of its nodes (see play): its own nodes leave the scene, parked by its document as
  * when another document is shown, and the copy built from their description takes their place, its actors ticked and
- * its physics simulated, until stop drops it and puts them back as they were, whatever the game did to the copy. The
- * scene does not change while it is played: execute refuses the commands, undo and redo do nothing, and showing
- * another document stops the game first.
+ * its physics simulated, until stop drops it and puts them back as they were, whatever the game did to the copy. While
+ * it is played, execute takes the commands changing properties alone (see EditCommand::isLive), made on the nodes
+ * played and kept out of the history, and refuses the others; undo and redo do nothing, and showing another document
+ * stops the game first. The values given so are listed by the document (see Tuning), and keepTuned gives those chosen
+ * to the nodes edited as one command, while the scene is played or once it is stopped.
  * */
 pub class SceneEditor {
 
@@ -125,7 +128,8 @@ pub class SceneEditor {
 
     /**
      * Make a change of the scene, kept in the history, or merged into the last command executed (the steps of one field
-     * of the inspector), edited being emitted when it changed the scene
+     * of the inspector), edited being emitted when it changed the scene; while the scene is played, a change of
+     * properties alone is made on the nodes played, its values kept by the document (see SceneDocument.tuning)
      * @returns: true iif the scene changed
      * @throws:
      *    - &BalderError: if the change cannot be made, the message telling why
@@ -133,10 +137,11 @@ pub class SceneEditor {
     pub fn execute(mut self, dmut command: &EditCommand)-> bool
         throws BalderError
     {
-        if self._played { throw copy BalderError(SceneEditor::PLAYED); }
+        if self._played { return self:.executeLive(alias command); }
         if command.startsHistory() {
             // the nodes the commands before name are replaced, even when the command fails half way
             self._history:.clear();
+            self._document.tuning:.clear();
         }
 
         if !command:.apply(alias self._scene) { return false; }
@@ -148,7 +153,29 @@ pub class SceneEditor {
         }
 
         self._history:.setChange(command.describe());
-        self:.refitCompounds();
+        refitCompounds(alias self._scene:.getRootNode());
+        self._edited:.emit(command);
+        true
+    }
+
+    /**
+     * Change the properties of nodes played, between two ticks, the history untouched
+     * @returns: true iif the nodes changed
+     * @throws:
+     *    - &BalderError: if the command changes more than properties, or the change cannot be made
+     * */
+    fn executeLive(mut self, dmut command: &EditCommand)-> bool
+        throws BalderError
+    {
+        if !command.isLive() { throw copy BalderError(SceneEditor::PLAYED); }
+        if !command:.apply(alias self._scene) { return false; }
+
+        let known = command.tune(alias self._document.tuning);
+        let note = if known { " while playing" } else { " while playing: spawned by the game, it cannot be kept" };
+        self._history:.setChange(command.describe() ~ note);
+
+        // the other bodies are left to the physics
+        if changesVolume(command) { refitCompounds(alias self._scene:.getRootNode()); }
         self._edited:.emit(command);
         true
     }
@@ -163,7 +190,7 @@ pub class SceneEditor {
         command:.revert(alias self._scene);
 
         self._history:.setChange("Undone: " ~ command.describe());
-        self:.refitCompounds();
+        refitCompounds(alias self._scene:.getRootNode());
         self._edited:.emit(command);
         true
     }
@@ -184,7 +211,7 @@ pub class SceneEditor {
 
         self._history:.forward();
         self._history:.setChange("Redone: " ~ command.describe());
-        self:.refitCompounds();
+        refitCompounds(alias self._scene:.getRootNode());
         self._edited:.emit(command);
         true
     }
@@ -279,7 +306,7 @@ pub class SceneEditor {
     /**
      * Play the scene shown: its nodes leave the scene, parked by its document with the nodes it has selected, and a
      * copy of them built from their description takes their place, its actors ticked and its physics simulated from the
-     * next tick; switched is emitted
+     * next tick; the values tuned the last time it was played are dropped, and switched is emitted
      * @returns: the nodes played, under the root of the scene, in order
      * @throws:
      *    - &BalderError: if the nodes cannot be described or built, the scene staying as it is
@@ -305,6 +332,7 @@ pub class SceneEditor {
             }
         }
 
+        self._document.tuning:.restart(alias self._document:.parkedRoot());
         self._played = true;
         self._scene.playing = true;
         self._switched:.emit();
@@ -337,6 +365,36 @@ pub class SceneEditor {
         self:.dropPlayed();
         self._document:.unpark(alias self._scene);
         self._switched:.emit();
+    }
+
+    /**
+     * Give the values tuned while the scene was played, those chosen, to the nodes edited, through one command of the
+     * history, undone at once, edited being emitted; the values given are no longer listed
+     * @returns: true iif the nodes edited changed
+     * @throws:
+     *    - &BalderError: if a node refuses its value, every node keeping its own and the values staying listed
+     * */
+    pub fn keepTuned(mut self)-> bool
+        throws BalderError
+    {
+        let dmut tuning = alias self._document.tuning;
+        let dmut command = copy TuningCommand(tuning, alias self:.editedRoot());
+        if !command:.apply(alias self._scene) { return false; }
+
+        tuning:.dropChosen();
+        self._history:.push(alias command);
+        self._history:.endMerge();
+        self._history:.setChange(command.describe());
+        refitCompounds(alias self:.editedRoot());
+        self._edited:.emit(command);
+        true
+    }
+
+    /**
+     * Forget the values tuned while the scene was played, the nodes played keeping them until it is stopped
+     * */
+    pub fn dropTuned(mut self) {
+        self._document.tuning:.restart(alias self:.editedRoot());
     }
 
     /**
@@ -424,30 +482,45 @@ pub class SceneEditor {
         none
     }
 
-    /**
-     * Give each body of a compound shape the volumes under it as they are now, those moved, reshaped, added or removed
-     * by a change; a compound left without a volume keeps the parts it had
-     * */
-    fn refitCompounds(mut self) {
-        let dmut nodes: [&Node] = [];
-        self._scene:.getRootNode():.getAllNodes(ref nodes);
-        for dmut n in alias nodes if let dmut b: &PhysicsBody3D = alias n {
-            if let Ok(d) = b.described && d.kind == BodyShapeKind::COMPOUND {
-                {
-                    b:.reshape(d);
-                } catch {
-                    _ => {}
-                }
-            }
-        }
-    }
-
 }
 
 @companion
 pub mod SceneEditor {
 
-    // What the status bar tells of a change asked while the scene is played
-    pub def PLAYED = "The scene is played: stop the game to change it";
+    // What the status bar tells of a change asked while the scene is played, other than of properties
+    pub def PLAYED = "The scene is played: only the properties of its nodes change, stop the game for the rest";
 
+}
+
+/**
+ * Give each body of a compound shape the volumes under it as they are now, those moved, reshaped, added or removed by a
+ * change; a compound left without a volume keeps the parts it had
+ * @params:
+ *    - root: the root of the nodes changed
+ * */
+fn refitCompounds(dmut root: &Node) {
+    let dmut nodes: [&Node] = [];
+    root:.getAllNodes(ref nodes);
+    for dmut n in alias nodes if let dmut b: &PhysicsBody3D = alias n {
+        if let Ok(d) = b.described && d.kind == BodyShapeKind::COMPOUND {
+            {
+                b:.reshape(d);
+            } catch {
+                _ => {}
+            }
+        }
+    }
+}
+
+/**
+ * @returns: true iif a command changes a property of a volume, which the compound shape of a body may hold
+ * */
+fn changesVolume(command: &EditCommand)-> bool {
+    if let p: &PropertyCommand = command {
+        for e in p.edits {
+            if let _: &Volume3D = e.node { return true; }
+        }
+    }
+
+    false
 }

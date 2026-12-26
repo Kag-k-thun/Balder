@@ -1,0 +1,164 @@
+in tuning;
+
+use balder_editor::body_reshape;
+use balder::core::error;
+use balder::scene::description::kind;
+use balder::scene::edit::{body_edit, property_edit, tuned_value, tuning};
+use balder::scene::editable;
+use balder::scene::node;
+use balder::scene::node::node3D;
+use balder::scene::node::node3D::{body, body_shape};
+use balder::scene::property::value;
+
+use std::uuid;
+
+/**
+ * The values tuned by hand while the scene was played given to the nodes edited, those chosen (see Tuning), undone as
+ * one change: the properties, and the shapes of the bodies, whose colliders are built
+ * @info: the shapes are given before the properties are checked, a value refused putting the shapes back
+ * */
+pub class TuningCommand over EditCommand {
+
+    // The edits of the shapes of the bodies, one by body
+    let mut _bodies: [mut BodyEdit] = [];
+
+    // The edits of the properties, one by property of a node, holding every part of it tuned
+    let mut _edits: [mut PropertyEdit] = [];
+
+    /**
+     * @info: a value whose node or whose part is no longer there is left out
+     * @params:
+     *    - tuning: the values tuned, those chosen being given
+     *    - root: the root of the nodes edited
+     * @throws:
+     *    - &BalderError: if a body cannot take its shape (see body_reshape::editTo)
+     * */
+    pub self (tuning: &Tuning, dmut root: &Node)
+        throws BalderError
+    {
+        let dmut byId = alias nodesById(alias root);
+        for i, v in tuning.values if tuning.isChosen(i) {
+            if let Ok(dmut n) = alias byId[v.node] {
+                if let dmut b: &PhysicsBody3D = alias n && isShapeKey(v.key) {
+                    self:.giveShape(alias b, v);
+                } else {
+                    self:.giveValue(alias n, v);
+                }
+            }
+        }
+    }
+
+    /**
+     * Give a value tuned to a property, after those given to its other parts
+     * */
+    fn giveValue(mut self, dmut n: &Node3D, v: TunedValue) {
+        let p = if let Ok(p) = schemaOfNode(n).propertyOfKey(v.key) { p } else { return; };
+        if !p.settable() { return; }
+        for i, e in self._edits if e.node.uid == n.uid && e.property.key() == v.key {
+            if let Ok(after) = v.givenTo(e.after) { self._edits[i] = self._edits[i]:.extendedTo(after); }
+            return;
+        }
+
+        let before = p.get(alias n);
+        if let Ok(after) = v.givenTo(before) {
+            if !(after == before) { self._edits ~= [PropertyEdit(alias n, p, before, after)]; }
+        }
+    }
+
+    /**
+     * Give a value tuned to the shape of a body, after those given to its other sizes
+     * */
+    fn giveShape(mut self, dmut b: &PhysicsBody3D, v: TunedValue)
+        throws BalderError
+    {
+        let mut from = b.described ?? BodyShape();
+        let mut place = self._bodies.len;
+        for i, e in self._bodies if e.node.uid == b.uid {
+            from = e.shapeAfter ?? from;
+            place = i;
+        }
+
+        let to = shapeWith(alias b, from, v);
+        if place == self._bodies.len {
+            self._bodies ~= [editTo(alias b, to)];
+        } else {
+            self._bodies[place] = editTo(alias b, to);
+        }
+    }
+
+    /**
+     * @throws:
+     *    - &BalderError: if a node refuses its value (see NodeProperty::check), every node keeping its own
+     * */
+    pub over apply(mut self, dmut _: &EditableScene)-> bool
+        throws BalderError
+    {
+        if self._bodies.len == 0us && self._edits.len == 0us { return false; }
+
+        for i in 0us .. self._bodies.len { self._bodies[i]:.apply(); }
+        for e in self._edits {
+            let refused = e.check();
+            if refused.len != 0us {
+                self:.revertBodies();
+                throw copy BalderError(refused);
+            }
+        }
+
+        for i in 0us .. self._edits.len { self._edits[i]:.apply(); }
+        true
+    }
+
+    pub over revert(mut self, dmut _: &EditableScene) {
+        for j in 0us .. self._edits.len { self._edits[self._edits.len - 1us - j]:.revert(); }
+        self:.revertBodies();
+    }
+
+    fn revertBodies(mut self) {
+        for j in 0us .. self._bodies.len { self._bodies[self._bodies.len - 1us - j]:.revert(); }
+    }
+
+    pub over describe(self)-> [c8] {
+        let n = self._edits.len + self._bodies.len;
+        if n != 1us { return f"Kept ${n} changes made while playing"; }
+
+        let node: &Node3D = if self._edits.len != 0us { self._edits[0].node } else { self._bodies[0].node };
+        f"Kept the change of ${node.name.file()} made while playing"
+    }
+
+}
+
+/**
+ * @returns: true iif a key names a property of the shape of a body, given by building its collider
+ * */
+fn isShapeKey(key: [c8])-> bool {
+    key == BODY_SHAPE || key == BODY_SIZE || key == BODY_RADIUS || key == BODY_HEIGHT
+}
+
+/**
+ * @returns: a shape of a body, a value tuned given to it
+ * @throws:
+ *    - &BalderError: if the shape becomes a hull or a mesh and there is no model under the body
+ * */
+fn shapeWith(dmut b: &PhysicsBody3D, from: BodyShape, v: TunedValue)-> BodyShape
+    throws BalderError
+{
+    if v.key == BODY_SHAPE { return reshaped(alias b, from, SHAPE_KIND, 0u32, 0.0f, shapeNamed(v.value.text)); }
+    if v.key == BODY_RADIUS { return reshaped(alias b, from, SHAPE_RADIUS, 0u32, v.value.number, from.kind); }
+    if v.key == BODY_HEIGHT { return reshaped(alias b, from, SHAPE_HEIGHT, 0u32, v.value.number, from.kind); }
+
+    let size = v.givenTo(PropertyValue::vector(from.size)) ?? PropertyValue::vector(from.size);
+    BodyShape(from.kind, size.vector, from.radius, from.height, model-> from.model)
+}
+
+/**
+ * @returns: the 3D nodes under a root, by their ids
+ * */
+pub fn nodesById(dmut root: &Node)-> dmut [Uuid => &Node3D] {
+    let dmut byId: [Uuid => &Node3D] = copy [];
+    let dmut nodes: [&Node] = [];
+    for dmut n in alias root:.getAllNodes(ref nodes) {
+        if let dmut d: &Node3D = alias n { byId[d.guid] = alias d; }
+    }
+
+    alias byId
+}
