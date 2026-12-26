@@ -287,6 +287,7 @@ Collapsible #ADVANCED "Advanced" { expanded: false; on-toggle: folded;  // fn fo
 }
 TabBar #DOCUMENTS { tabs: "main", "level_2"; on-select: shown; on-close: closing;  // fn closing (mut self, tab: usize)
                     on-move: moved; on-add: added; }                     // fn moved (mut self, m: TabMove)
+Timeline #EVENTS { on-seek: at; on-move: moved; on-add: added; }           // fn moved (mut self, m: TimelineMove)
 Separator;
 Image "res:/images/logo.png";
 ```
@@ -479,6 +480,7 @@ LinearLayout #FORM {
   | `TableView` | the keys of a list view, over the rows in the order they are shown |
   | `Slider` | the arrows move the value by a step, up for Up and Right; Page Up and Page Down by ten steps; Home and End to `min` and `max` |
   | `SpinBox` | Up and Down move the value by a step, Page Up and Page Down by ten steps, from the number typed; Left and Right move the caret |
+  | `Timeline` | Left and Right move the cursor by a hundredth of a second, Home and End to the start and the end, emitting `on-seek`; Delete and Backspace emit `on-remove` with the item selected; Escape takes the item dragged back where it was |
   | `TabLayout` | Left and Right select the tab before or after the selected one, wrapping around; Home and End the first and the last one |
   | `InputText` | the keys of the text; Enter and Escape validate it, the focus leaving the input |
 
@@ -1044,7 +1046,7 @@ The attributes of a type are set in the block of a node, `max-length: 64;`, its 
 - **Attributes of the children:** none
 - **Signals:** `on-click` (u8), `on-focus`, `on-blur`, `on-change` (usize)
 - **States:** `hover`, `focus`, `pressed`
-- **Parts:** `label`, `popup`, `item` (states `hover`, `selected`), `scrollbar` (states `hover`, `pressed`)
+- **Parts:** `label`, `arrow`, `popup`, `item` (states `hover`, `selected`), `scrollbar` (states `hover`, `pressed`)
 - **Properties:** none
 
 ### `FloatingLayout`
@@ -1320,6 +1322,17 @@ The attributes of a type are set in the block of a node, `max-length: 64;`, its 
 - **Signals:** `on-click` (u8), `on-focus`, `on-blur`, `on-select` ([usize]), `on-activate` (usize)
 - **States:** `hover`, `focus`, `pressed`
 - **Parts:** `header` (states `hover`, `ascending`, `descending`), `row` (states `hover`, `selected`, `current`), `cell` (states `hover`, `selected`, `current`), `scrollbar` (states `hover`, `pressed`)
+- **Properties:** none
+
+### `Timeline`
+
+- **Attributes:** `tab-index`: an integer; `tooltip`: a string; `tooltip-shortcut`: a string; `duration`: a number; `time`: a number
+- **Default attribute:** none
+- **Children:** none
+- **Attributes of the children:** none
+- **Signals:** `on-click` (u8), `on-focus`, `on-blur`, `on-seek` (f32), `on-select` (usize), `on-move` (balder::interface::widget::timeline::item_move::TimelineMove), `on-add` (f32), `on-remove` (usize)
+- **States:** `hover`, `focus`
+- **Parts:** `tick`, `line`, `name`, `item` (states `hover`, `selected`, `dragged`, `instant`), `cursor`
 - **Properties:** none
 
 ### `ToolBar`
