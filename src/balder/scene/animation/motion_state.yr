@@ -1,6 +1,9 @@
 in motion_state;
 
-use balder::scene::animation::{clip, event, motion, parameters};
+use balder::scene::animation::{clip, event, event_phase, motion, parameters};
+
+// How far in an event that lasts a time is to be in it, in seconds, the rounding of the times
+def WINDOW_TOLERANCE = 0.0001f;
 
 /**
  * A motion being played, where it is in the motion and how it moves along it (see AnimationLayer)
@@ -37,6 +40,9 @@ pub record MotionState {
     // How much of the motion was played since it started, 1 for the whole motion once: it grows with each loop, and stops
     // at 1 for a motion played once (see AnimationTransition.exitTime)
     pub let mut played: f32 = 0.0f;
+
+    // The events lasting a while the time is in, those signalled as entered and not yet as left (see advance)
+    pub let mut entered: [AnimationEvent] = [];
 
     /**
      * @params:
@@ -145,6 +151,9 @@ pub record MotionState {
      *    - played once, the time stops at the end of the motion (its start backward), the event at that end crossed by
      *      the advance reaching it, and by none after
      *    - a motion of no duration stays at 0, crossing nothing
+     *    - an event that lasts is entered at one of its ends and left at the other, whichever way the motion goes; one the
+     *      time was moved in or out of otherwise (see place), or that the leading clip no longer has, is entered or left
+     *      at the start of the advance, and the end of the motion leaves them all
      * @params:
      *    - seconds: the time elapsed, in seconds
      *    - crossed: called with each event crossed
@@ -154,8 +163,11 @@ pub record MotionState {
         let duration = self.duration;
         if duration <= 0.0f {
             self.time = 0.0f;
+            self:.leaveAll(crossed);
             return false;
         }
+
+        self:.settle(crossed);
 
         let distance = seconds * self.speed;
         let moved = if distance < 0.0f { -distance } else { distance };
@@ -188,12 +200,13 @@ pub record MotionState {
 
             let to = from + distance;
             if to < duration {
-                self.crossForward(from, to, false, crossed);
+                self:.crossForward(from, to, false, crossed);
                 self.time = to;
                 return false;
             }
 
-            self.crossForward(from, duration, true, crossed);
+            self:.crossForward(from, duration, true, crossed);
+            self:.leaveAll(crossed);
             self.time = duration;
             return true;
         }
@@ -201,12 +214,13 @@ pub record MotionState {
         let left = if distance > duration { distance % duration } else { distance };
         let to = from + left;
         if to < duration {
-            self.crossForward(from, to, false, crossed);
+            self:.crossForward(from, to, false, crossed);
             self.time = to;
         } else {
             // the end of the motion is crossed, the time wrapping to its start
-            self.crossForward(from, duration, false, crossed);
-            self.crossForward(0.0f, to - duration, false, crossed);
+            self:.crossForward(from, duration, false, crossed);
+            self:.leaveAll(crossed);
+            self:.crossForward(0.0f, to - duration, false, crossed);
             self.time = to - duration;
         }
 
@@ -228,12 +242,13 @@ pub record MotionState {
 
             let to = from - distance;
             if to > 0.0f {
-                self.crossBackward(from, to, false, crossed);
+                self:.crossBackward(from, to, false, crossed);
                 self.time = to;
                 return false;
             }
 
-            self.crossBackward(from, 0.0f, true, crossed);
+            self:.crossBackward(from, 0.0f, true, crossed);
+            self:.leaveAll(crossed);
             self.time = 0.0f;
             return true;
         }
@@ -241,12 +256,13 @@ pub record MotionState {
         let left = if distance > duration { distance % duration } else { distance };
         let to = from - left;
         if to > 0.0f {
-            self.crossBackward(from, to, false, crossed);
+            self:.crossBackward(from, to, false, crossed);
             self.time = to;
         } else {
             // the start of the motion is crossed, the time wrapping to its end
-            self.crossBackward(from, 0.0f, true, crossed);
-            self.crossBackward(duration, to + duration, false, crossed);
+            self:.crossBackward(from, 0.0f, true, crossed);
+            self:.leaveAll(crossed);
+            self:.crossBackward(duration, to + duration, false, crossed);
             self.time = to + duration;
         }
 
@@ -265,14 +281,14 @@ pub record MotionState {
      * Signal the events of the leading clip in [from, to) of the motion, or in [from, to] when closed, in the order of
      * their times
      * */
-    fn crossForward(self, from: f32, to: f32, closed: bool, crossed: dg (AnimationEvent)-> void) {
+    fn crossForward(mut self, from: f32, to: f32, closed: bool, crossed: dg (AnimationEvent)-> void) {
         let scale = self.eventScale();
         if scale == 0.0f { return; }
 
-        for e in self.leading.events {
-            let t = e.time * scale;
+        for m in self.leading.marks {
+            let t = m.time * scale;
             if t >= from && (t < to || (closed && t == to)) {
-                crossed(e);
+                self:.cross(m.event, true, crossed);
             }
         }
     }
@@ -281,18 +297,98 @@ pub record MotionState {
      * Signal the events of the leading clip in (to, from] of the motion, or in [to, from] when closed, from the latest to
      * the earliest
      * */
-    fn crossBackward(self, from: f32, to: f32, closed: bool, crossed: dg (AnimationEvent)-> void) {
+    fn crossBackward(mut self, from: f32, to: f32, closed: bool, crossed: dg (AnimationEvent)-> void) {
         let scale = self.eventScale();
         if scale == 0.0f { return; }
 
-        let events = self.leading.events;
-        for i in 0us .. events.len {
-            let e = events[events.len - 1us - i];
-            let t = e.time * scale;
+        let marks = self.leading.marks;
+        for i in 0us .. marks.len {
+            let m = marks[marks.len - 1us - i];
+            let t = m.time * scale;
             if t <= from && (t > to || (closed && t == to)) {
-                crossed(e);
+                self:.cross(m.event, false, crossed);
             }
         }
     }
 
+    /**
+     * Signal an event at a time crossed: one of a single time, or one that lasts, entered at its start and left at its end
+     * forward, the other way round backward
+     * @params:
+     *    - event: the event as it is signalled forward (see AnimationEventMark)
+     *    - forward: true when the motion goes forward
+     * */
+    fn cross(mut self, event: AnimationEvent, forward: bool, crossed: dg (AnimationEvent)-> void) {
+        if event.phase == AnimationEventPhase::INSTANT {
+            crossed(event);
+        } else if (event.phase == AnimationEventPhase::BEGIN) == forward {
+            self:.enter(event, crossed);
+        } else {
+            self:.leave(event, crossed);
+        }
+    }
+
+    /**
+     * Enter the events that last the time was moved in, and leave those it was moved out of, or that the leading clip no
+     * longer has
+     * */
+    fn settle(mut self, crossed: dg (AnimationEvent)-> void) {
+        let events = self.leading.events, scale = self.eventScale();
+        for e in self.entered {
+            let begin = e.time * scale, end = (e.time + e.duration) * scale;
+            let inside = self.time >= begin - WINDOW_TOLERANCE && self.time <= end + WINDOW_TOLERANCE;
+            if !inside || !hasWindow(events, e) { self:.leave(e, crossed); }
+        }
+
+        for e in events if e.duration > 0.0f {
+            let begin = e.time * scale, end = (e.time + e.duration) * scale;
+            if self.time > begin + WINDOW_TOLERANCE && self.time < end - WINDOW_TOLERANCE { self:.enter(e, crossed); }
+        }
+    }
+
+    /**
+     * Signal an event that lasts as entered, unless the time is in it already
+     * */
+    fn enter(mut self, event: AnimationEvent, crossed: dg (AnimationEvent)-> void) {
+        if hasWindow(self.entered, event) { return; }
+
+        let begun = AnimationEvent(event.time, event.name, duration-> event.duration, phase-> AnimationEventPhase::BEGIN);
+        self.entered = self.entered ~ [begun];
+        crossed(begun);
+    }
+
+    /**
+     * Signal an event that lasts as left, unless the time is not in it
+     * */
+    fn leave(mut self, event: AnimationEvent, crossed: dg (AnimationEvent)-> void) {
+        if !hasWindow(self.entered, event) { return; }
+
+        let mut kept: [AnimationEvent] = [];
+        for e in self.entered if !sameWindow(e, event) { kept ~= [e]; }
+        self.entered = kept;
+        crossed(AnimationEvent(event.time, event.name, duration-> event.duration, phase-> AnimationEventPhase::END));
+    }
+
+    /**
+     * Signal every event that lasts the time is in as left
+     * */
+    fn leaveAll(mut self, crossed: dg (AnimationEvent)-> void) {
+        for e in self.entered { self:.leave(e, crossed); }
+    }
+
+}
+
+/**
+ * @returns: true iif two events that last are the same one, whatever is signalled of them
+ * */
+fn sameWindow(a: AnimationEvent, b: AnimationEvent)-> bool {
+    a.time == b.time && a.duration == b.duration && a.name == b.name
+}
+
+/**
+ * @returns: true iif an event that lasts is among others
+ * */
+fn hasWindow(events: [AnimationEvent], event: AnimationEvent)-> bool {
+    for e in events if sameWindow(e, event) { return true; }
+    false
 }
