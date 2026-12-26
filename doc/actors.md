@@ -242,10 +242,10 @@ output (`.target/game-build.log`).
   left unsaved; an actor whose class is gone is kept as an unknown one.
 - **Add** lists the classes by category, after the built-in kinds: *Add → Gameplay → Door* adds a door where a cube
   goes, its properties holding their defaults.
-- **The inspector** shows the properties of an actor in the section of its class (or of their groups), edited and
-  undone as any other. The elements of a list are numbered rows, with buttons moving one up or down and removing it, and
-  *Add* under them; actors selected together have their list edited while they all hold the same one.
-- **Connections**: selected, an actor has a panel of the connections of its signals. Choose a signal of the actor, an
+- **The tab of the actor**, opened by *Edit the actor…* in the inspector, shows its properties in the section of its class
+  (or of their groups), edited and undone as any other. The elements of a list are numbered rows, with buttons moving one up or down and removing it, and
+  *Add* under them. The inspector shows the properties too while the scene is played, or with several actors selected.
+- **Connections**: the *Signals* panel, a tool of the right rail, has the connections of the actor selected. Choose a signal of the actor, an
   actor of the scene having a slot taking it, then the slot, and click *Connect*; pick a connection in the table and
   click *Remove the connection* to remove it. Select the lever, choose `pressed`, the door, `open`: once the game
   builds the scene, pressing the lever opens the door. Each change is undone as the others (Ctrl+Z).

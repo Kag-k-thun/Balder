@@ -191,7 +191,7 @@ A skinned mesh node owns the player of its skeleton (`MeshInstance3D.animation`)
 Its *Animation* section gives the clip it starts with, among those of its files, and its speed; edited, the mesh holds
 the first pose of that clip.
 
-**Clip preview** (`AnimationPanel`), shown for a skinned mesh, or for a node with one under it (a player and its model),
+**Clip preview** (`AnimationPanel`), shown for a skinned mesh selected (the one under an actor is previewed in the tab of the actor),
 poses the mesh at a time of any of its clips without playing the scene: *Play* plays the clip in a loop, the slider holds
 it at a time, *Reset* gives the mesh its pose back, as selecting another node or playing the scene does. Nothing of it is
 saved. *Add a clip file…* gives the mesh selected the clips of another file moving joints of the same names. *Edit the
@@ -549,13 +549,15 @@ clips at once: the game played signals them before they are saved.
     or in the outline (`NodePicking`), the selection staying as it is, and Escape, or the field clicked again, cancels
     it. `→` goes to it, the file shown in the Files panel or the node selected, and `×` clears it. Each is a change
     undone as the others.
-  - *Lists and structures*: a property of an actor holding others is one row telling what it holds, the number of
-    elements of a list and the first field of each (`3: slice, stab, chop`), clicked to edit it in the tab of the actor
-    (see `ActorDocument`), which the button beside the loupe opens too.
+  - *Actors*: the inspector keeps for an actor what every node has, its name and its transform, and *Edit the actor…*
+    opens its tab, which has the properties of its class and the preview of its clips (see `ActorDocument`). All the
+    properties are shown for several actors selected, which the tab does not edit together, and while the scene is played,
+    to tune them with the game in view; a list or a structure is then one row telling what it holds, the number of
+    elements of a list and the first field of each (`3: slice, stab, chop`), clicked to open the tab.
   - *Filter*: the loupe of the head, or Ctrl+F, opens a filter under the head while a node is selected, its text
     focused; each key typed keeps the rows whose label, or the name of whose section, holds the text, whatever the case
-    of its letters, a section named by it keeping all of its rows, and the panels below (*Materials*, *Convex hulls*,
-    *Connections*) whose title holds it. The first letter typed expands every section, their folds restored once the
+    of its letters, a section named by it keeping all of its rows, and the panels below (*Materials*, *Convex hulls*)
+    whose title holds it. The first letter typed expands every section, their folds restored once the
     text is cleared; the loupe, or Ctrl+F, closes the filter again, the text cleared.
   - *Footer*: with several nodes selected, a note at the bottom tells how many, and that a change applies to all of
     them: `3 nodes selected: a change applies to all of them`, followed by `, 2 properties they don't all share are
@@ -576,10 +578,10 @@ clips at once: the game played signals them before they are saved.
   layer of the debug lines of the scene (*Show the hulls* hides them). The editor does not decompose the models: the
   export of a project decomposes the models of the dynamic bodies (see *Export*), the `decompose` tool any model; a model without hulls saved gives a body the hull
   of each of its parts (`MeshAsset.hulls`) (`HullsPanel`).
-- **Connections**: an actor has a panel of the connections of its signals to the slots of the actors of the scene
-  (`ConnectionsPanel`, `Node3D.connections`), which the game makes as it builds the scene (`connectActors`), the editor
+- **Signals**: the *Signals* tool of the right rail shows the connections of the signals of the actor selected to the
+  slots of the actors of the scene (`ConnectionsPanel`, `Node3D.connections`), which the game makes as it builds the scene (`connectActors`), the editor
   only keeping them: a table of the connections (the signal, the actor receiving it, by its path, and its slot, an actor
-  no longer in the scene told missing), *Remove the connection* removing the one picked in the table, and *Connect*
+  no longer in the scene told missing), *Remove the connection*, shown once one is picked in the table, removing it, and *Connect*
   making the one chosen below it: a signal of the actor (its payload told), an actor of the scene having a slot taking
   that payload (the actor itself among them), and one of those slots. A connection made twice is refused.
 - **Menus**: *Scene* opens a new scene (Ctrl+N) or a scene file (Ctrl+O), each in a tab of its own, closes the tab
@@ -652,7 +654,7 @@ executed after commands undone drops them; an open starts the history again (`st
 | `WrapCommand` | nodes put under new bodies at their places, of shapes fitted to them, a volume turned into a trigger, the bodies selected | the nodes moved back to their parents, places and transforms, the bodies detached |
 | `DuplicateCommand` | copies of nodes beside them, sharing the geometry of their meshes, selected | detaching the copies |
 | `TuningCommand` | the values changed by hand while the scene was played, those checked, given to the nodes edited, the shapes of the bodies first | the values and the shapes before |
-| `ConnectionsCommand` | the connections of the signals of an actor, one made or removed in the inspector | the connections before |
+| `ConnectionsCommand` | the connections of the signals of an actor, one made or removed in the panel of the signals | the connections before |
 | `OpenCommand` | the nodes of the scene replaced by those of a scene file | attaching the nodes replaced again |
 
 ## Property schemas
