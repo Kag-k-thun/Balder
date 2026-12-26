@@ -1,0 +1,254 @@
+in tuning_panel;
+
+use balder_editor::{command, editor, value_text};
+use balder_editor::command::tuning;
+use balder::core::application::signal;
+use balder::core::error;
+use balder::interface;
+use balder::interface::loader::registry::behaviors;
+use balder::interface::widget::layout::linear;
+use balder::math::utils;
+use balder::scene::description::kind;
+use balder::scene::edit::tuned_value;
+use balder::scene::property::{kind, node_property, value};
+
+use ::sdl3::mouse;
+
+// The path of the panel, and of the rows of its values
+def TUNING = "BODY/MAIN/INSPECTOR/TUNING";
+def ITEMS = TUNING ~ "/ITEMS";
+
+// The class of the panel while no value was changed, displayed none
+def ABSENT = "absent";
+
+// The components of a vector, in order
+def COMPONENTS = ["X", "Y", "Z"];
+
+/**
+ * A row of the panel: a value to give to a node edited, or one it cannot take
+ * */
+@data
+record TunedRow {
+
+    // The index of the value among those tuned (see Tuning.values)
+    pub let index: usize = 0us;
+
+    // The node, the property, and its value before and after
+    pub let text: [c8] = "";
+
+    // True when the node edited can take it
+    pub let keepable: bool = true;
+}
+
+/**
+ * The values changed by hand while the scene is played, at the bottom of the inspector, mounted under the behavior
+ * 'tuning': a box each, telling the node, the property, the value of the node edited and the one given to the node
+ * played; Keep gives those checked to the nodes edited, as one change to undo, during the game or once it is stopped,
+ * and Forget drops the list (see SceneEditor::keepTuned)
+ * @info: the list is the one of the document shown, until its scene is played again; a value the node edited has already
+ * is not listed
+ * */
+#[behavior]
+pub class TuningPanel over Behavior {
+
+    // The interface holding the panel
+    let dmut _gui: &WidgetManager;
+
+    // The mailbox the slots of the editor are emitted in
+    let dmut _box: &SlotEmitter;
+
+    // Shows a message in the status bar
+    let _status: dg ([c8])-> void;
+
+    // The editor of the scene, once bound
+    let dmut _editor: (&SceneEditor)? = none;
+
+    // The rows shown
+    let mut _rows: [TunedRow] = [];
+
+    /**
+     * @params:
+     *    - gui: the interface holding the panel
+     *    - box: the mailbox the slots of the editor are emitted in
+     *    - status: shows a message in the status bar
+     * */
+    pub self (dmut gui: &WidgetManager, dmut box: &SlotEmitter, status: dg ([c8])-> void)
+        with _gui = alias gui
+        , _box = alias box
+        , _status = status
+    {}
+
+    /**
+     * Follow the changes of the scene of an editor and the documents shown, once the interface is loaded
+     * */
+    pub fn bind(mut self, dmut editor: &SceneEditor) {
+        editor:.edited():.connect(alias self._box, &self:.onEdited);
+        editor:.switched():.connect(alias self._box, &self:.refresh);
+        self._editor = (alias editor)?;
+        self:.refresh();
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          SLOTS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    fn onEdited(mut self, _: &EditCommand) {
+        self:.refresh();
+    }
+
+    /**
+     * The box of a value was toggled: it is given by Keep, or left out
+     * */
+    #[slot (name-> "chosen")]
+    fn onChosen(mut self, index: usize, on: bool) {
+        if let Ok(dmut e) = alias self._editor { e.document.tuning:.choose(index, on); }
+    }
+
+    /**
+     * Give the values checked to the nodes edited
+     * */
+    #[slot (name-> "keep")]
+    fn onKeep(mut self, b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+        let dmut e = if let Ok(dmut e) = alias self._editor { alias e } else { return; };
+        {
+            if !e:.keepTuned() { self._status("Check the values to keep first"); }
+        } catch {
+            err: &BalderError => { self._status(f"The values are not kept: ${err.msg}"); }
+        }
+    }
+
+    /**
+     * Forget the values
+     * */
+    #[slot (name-> "drop")]
+    fn onDrop(mut self, b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+        if let Ok(dmut e) = alias self._editor {
+            e:.dropTuned();
+            self:.refresh();
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          SHOWING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * List the values of the document shown, the rows built again when they changed, the panel absent without any
+     * */
+    fn refresh(mut self) {
+        let dmut e = if let Ok(dmut e) = alias self._editor { alias e } else { return; };
+        let rows = rowsOf(alias e);
+        let mut same = rows.len == self._rows.len;
+        if same {
+            for i, r in rows if r.text != self._rows[i].text || r.index != self._rows[i].index { same = false; }
+        }
+
+        if same { return; }
+
+        self._rows = rows;
+        self._gui:.holdLayout();
+        if let Ok(dmut l: &LinearLayout) = self._gui:.find(ITEMS) { l:.removeChilds(); }
+        {
+            for r in rows {
+                let id = f"V${r.index}";
+                if r.keepable {
+                    let checked = if e.document.tuning.isChosen(r.index) { "true" } else { "false" };
+                    self._gui:.instantiate("TunedRow", r.text, parent-> ITEMS, id-> id,
+                                           attributes-> f"checked: ${checked}; on-toggle: tuning::chosen(${r.index});");
+                } else {
+                    self._gui:.instantiate("TunedNote", r.text, parent-> ITEMS, id-> id);
+                }
+            }
+        } catch {
+            err: &BalderError => { self._status(err.msg); }
+        }
+
+        self:.setShown(rows.len != 0us);
+        self._gui:.releaseLayout();
+    }
+
+    /**
+     * Make the panel present, or absent, taking no room
+     * */
+    fn setShown(mut self, shown: bool) {
+        if let Ok(dmut w) = alias self._gui:.find(TUNING) {
+            let mut classes: [[c8]] = [];
+            for c in w.getClasses() if c != ABSENT { classes ~= [c]; }
+            if !shown { classes ~= [ABSENT]; }
+            w:.setClasses(classes);
+        }
+    }
+
+}
+
+/**
+ * @returns: a row for each value tuned the node edited does not have already
+ * */
+fn rowsOf(dmut e: &SceneEditor)-> [TunedRow] {
+    let values = e.document.tuning.values;
+    if values.len == 0us { return []; }
+
+    let dmut byId = alias nodesById(alias e:.editedRoot());
+    let mut rows: [TunedRow] = [];
+    for i, v in values {
+        let dmut n = if let Ok(dmut n) = alias byId[v.node] { alias n } else { continue; };
+        let p = if let Ok(p) = schemaOfNode(n).propertyOfKey(v.key) { p } else { continue; };
+        let part = if let Ok(d) = p.partAt(v.address) { d } else { continue; };
+        let name = f"${n.name.file()}: ${partLabel(p, v)}";
+
+        let held = p.get(alias n);
+        if let Ok(after) = v.givenTo(held) {
+            if after == held { continue; }
+            let before = held.at(v.address) ?? v.value;
+            rows ~= [TunedRow(index-> i, text-> f"${name} ${told(part, before, v.component)} → ${told(part, v.value, v.component)}")];
+        } else {
+            rows ~= [TunedRow(index-> i, text-> f"${name}: not in the scene edited, it cannot be kept", keepable-> false)];
+        }
+    }
+
+    rows
+}
+
+/**
+ * @returns: the label of the part of a property tuned: `Combo 2 Speed`, the second element of a list, `Position Y`
+ * */
+fn partLabel(p: &NodeProperty, v: TunedValue)-> [c8] {
+    let mut text = labelOf(p);
+    let mut at = p;
+    for i, index in v.address {
+        let part = if let Ok(d) = p.partAt(v.address[0us .. i + 1us]) { d } else { break; };
+        text = text ~ " " ~ (if at.kind == PropertyKind::LIST { f"${index + 1us}" } else { labelOf(part) });
+        at = part;
+    }
+
+    if let Ok(c) = v.component {
+        if at.kind == PropertyKind::LAYERS { return f"${text} ${c}"; }
+        return f"${text} ${COMPONENTS[c]}";
+    }
+
+    text
+}
+
+/**
+ * @returns: the value of a part of a property in words, or of its component
+ * */
+fn told(p: &NodeProperty, v: PropertyValue, component: (u32)?)-> [c8] {
+    if let Ok(c) = component {
+        if p.kind == PropertyKind::LAYERS { return if (v.bits & (1u32 << c)) != 0u32 { "on" } else { "off" }; }
+        let x = if c == 0u32 { v.vector.x } else if c == 1u32 { v.vector.y } else { v.vector.z };
+        return decimal(if p.degrees { degree(x) } else { x });
+    }
+
+    if p.kind == PropertyKind::LIST { return if v.items.len == 1us { "1 element" } else { f"${v.items.len} elements" }; }
+    display(p, v)
+}
