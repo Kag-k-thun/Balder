@@ -196,6 +196,10 @@ poses the mesh at a time of any of its clips without playing the scene: *Play* p
 it at a time, *Reset* gives the mesh its pose back, as selecting another node or playing the scene does. Nothing of it is
 saved. *Add a clip file…* gives the mesh selected the clips of another file moving joints of the same names.
 
+A **socket** (a marker of the purpose `socket`) right under a skinned mesh follows one of its joints: *Follows the joint*
+lists them, and *Add ▸ Socket* puts one under the skinned mesh selected. The nodes under the socket go with it: a sword in a hand, a hat on a head. Its transform is then the one from
+the joint, whose position and rotation it takes but not the scale: what is under it keeps the scale of the mesh.
+
 ## Project settings
 
 *Project → Settings…* (Ctrl+,) edits the settings of the project in a dialog (`ProjectSettingsDialog`,
@@ -719,6 +723,7 @@ is the order of the nodes (`Node::getChildrenInOrder`), which the outline shows 
 | `animations`, `clip`, `clip-speed` | mesh, skinned | the files of its clips besides its model file, assets of the kind `animation` (`animations: @moves;`); the name of the clip it starts with, played in a loop (none: its rest pose); how fast it plays its clips (1) |
 | `light`, `color`, `intensity`, `direction`, `range`, `inner-angle`, `outer-angle`, `shadows` | light | `direction`, `point` or `spot`, then as `Light` has them |
 | `purpose`, `tags` | marker | `generic`, `spawn`, `waypoint` or `socket`; strings (`tags: "enemy" "boss";`) |
+| `joint` | marker, `socket` | the name of the joint it follows, of the skinned mesh it is right under (`joint: "handslot.r";`) |
 | `curve`, `closed` | path | `catmull-rom` or `bezier`; whether the curve goes back to its first point (`false`) |
 | `shape`, `size`, `radius`, `height` | volume | `box`, `sphere` or `capsule`; the sides of a box, the radius of a sphere or a capsule, the height of a capsule, its caps included (only the entries of its shape are written) |
 | `shape`, `size`, `radius`, `height`, `model` | body | `box`, `sphere`, `capsule`, `cylinder`, `plane`, `hull`, `mesh` or `compound`; the sizes of its shape as a volume has them, the height of a cylinder too; the asset of the model of a hull or a mesh (`@<key>`, required by them, refused by the others) |
