@@ -185,6 +185,17 @@ its other steps; a list whose elements were added or removed is kept whole. The 
 edited by their ids: a node the game spawned has no counterpart, its changes are made but not listed, the status bar
 telling so.
 
+## Animated characters
+
+A skinned mesh node owns the player of its skeleton (`MeshInstance3D.animation`), advanced while the scene is played.
+Its *Animation* section gives the clip it starts with, among those of its files, and its speed; edited, the mesh holds
+the first pose of that clip.
+
+**Clip preview** (`AnimationPanel`), shown for a skinned mesh, or for a node with one under it (a player and its model),
+poses the mesh at a time of any of its clips without playing the scene: *Play* plays the clip in a loop, the slider holds
+it at a time, *Reset* gives the mesh its pose back, as selecting another node or playing the scene does. Nothing of it is
+saved. *Add a clip file…* gives the mesh selected the clips of another file moving joints of the same names.
+
 ## Project settings
 
 *Project → Settings…* (Ctrl+,) edits the settings of the project in a dialog (`ProjectSettingsDialog`,
@@ -699,6 +710,7 @@ is the order of the nodes (`Node::getChildrenInOrder`), which the outline shows 
 | `parent` | every node | the id of the node it is under, `#<uuid>`, none under the root |
 | `position`, `rotation`, `scale` | every node | three numbers, in the space of the parent, the rotation in degrees |
 | `mesh`, `materials`, `lods`, `shadows` | mesh | the mesh asset drawn (`@<key>`, required); the material of each part, an asset of the file (`@<key>`), a material local to it (`#<uuid>`) or `none` for the part's own (`materials: none @brick;`); whether the levels of detail of a model file are built (`true`); whether it casts shadows (`true`) |
+| `animations`, `clip`, `clip-speed` | mesh, skinned | the files of its clips besides its model file, assets of the kind `animation` (`animations: @moves;`); the name of the clip it starts with, played in a loop (none: its rest pose); how fast it plays its clips (1) |
 | `light`, `color`, `intensity`, `direction`, `range`, `inner-angle`, `outer-angle`, `shadows` | light | `direction`, `point` or `spot`, then as `Light` has them |
 | `purpose`, `tags` | marker | `generic`, `spawn`, `waypoint` or `socket`; strings (`tags: "enemy" "boss";`) |
 | `curve`, `closed` | path | `catmull-rom` or `bezier`; whether the curve goes back to its first point (`false`) |
@@ -709,7 +721,8 @@ is the order of the nodes (`Node::getChildrenInOrder`), which the outline shows 
 | `projection`, `fov`, `size`, `near`, `far`, `active` | camera | `perspective` or `orthographic`; the vertical field of view of a perspective camera in degrees, the height of the view of an orthographic one; its planes; whether it is the active camera of the scene (`true`, one camera of the file at most) |
 | `radius`, `height`, `up`, `slope-limit`, `step-offset`, `snap-distance`, `skin`, `coyote-time`, `push-mass`, `max-slides`, `depenetrations` | character | its capsule (0.4 and 1.8 by default), then as `CharacterSettings` has them, the slope limit in degrees |
 
-An asset is `asset <key> mesh "<path>";` or `asset <key> material "<path>";`, the path a `res:/…`, an absolute one, a
+An asset is `asset <key> mesh "<path>";`, `asset <key> material "<path>";` or `asset <key> animation "<path>";` (a file
+of clips, possibly a model file declared as a mesh too), the path a `res:/…`, an absolute one, a
 built-in mesh (`engine:/meshes/cube`) or a material embedded in a model file (`res:/models/table.glb#0`), named by the
 `mesh` and the `materials` of a mesh node and the `model` of a body, each reading assets of its kind. A material block,
 `material #<uuid> "<name>" { … }`, is a material local to the file, of the entries of a `.material` file (see

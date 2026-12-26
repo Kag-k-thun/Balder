@@ -168,6 +168,7 @@ The field is mutable, private ones included, of one of the types of the properti
 | `asset` | `false` | a `[c8]` holding the path of a file of the project (`res:/…`) |
 | `layers` | `false` | a `u32` holding the bits of the collision layers |
 | `degrees` | `false` | an angle in radians, given in degrees by the scene files and the inspector |
+| `clip` | none | a `[c8]` naming a clip of a mesh, the property of the actor giving that mesh (see *Clips*): a dropdown of its clips |
 | `set` | none | a method `(mut self, T)` giving the value instead of the field being written |
 
 The default of a property is the value of the field in a node just built. The members of an enum are named in kebab
@@ -286,6 +287,25 @@ has no such slot, or its slot does not take the payload of the signal; the actor
 connections without them being made. The actors built in code connect their signals themselves:
 `lever.pressed:.connect(alias box, &door:.open)`, or give a node its connections (`node.connections = …`) before
 building, as the scene files do.
+
+## Clips
+
+A skinned mesh of the scene plays its clips by itself (see *Animated characters* in `doc/editor.md`): an actor finds the
+mesh and asks for a clip by its name, the time it takes given back. `mesh:.animation()` gives its player, for the layers,
+the state machines, the events and the end of the clips.
+
+```
+#[export]
+pub let mut model: [c8] = "pivot/knight";      // the path of the mesh under the actor
+
+#[export (clip-> "model")]
+pub let mut attack: [c8] = "Attack";            // one of the clips of that mesh, chosen in a dropdown
+
+let lasts = mesh:.play(self.attack, looping-> false, speed-> 1.0f, fade-> 0.1f, layer-> 0us);
+```
+
+`clip` names the property of the actor giving the mesh, its path or its id. It holds for a list of texts and for the
+fields of a structure too, the property being one of the actor.
 
 ## Ticks
 

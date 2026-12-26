@@ -1,0 +1,398 @@
+in animation_panel;
+
+use balder_editor::{command, editor};
+use balder_editor::command::property;
+use balder::core::application::signal;
+use balder::core::error;
+use balder::interface;
+use balder::interface::loader::registry::behaviors;
+use balder::interface::widget;
+use balder::interface::widget::button::{dropdown, push};
+use balder::interface::widget::range::_;
+use balder::interface::widget::text::_;
+use balder::scene::animation::clip;
+use balder::scene::edit::property_edit;
+use balder::scene::node;
+use balder::scene::node::node3D;
+use balder::scene::node::node3D::mesh_instance;
+use balder::scene::property::value;
+
+use std::{math, time};
+
+use ::sdl3::mouse;
+
+// The path of the panel of the clips in the interface of the editor
+def CLIPS = "BODY/MAIN/INSPECTOR/CLIPS";
+
+// The class of the panel while no skinned mesh is inspected, displayed none (see inspector.style)
+def ABSENT = "absent";
+
+/**
+ * The panel previewing the clips of a skinned mesh in the viewport, the scene not being played, mounted under the behavior
+ * 'clips': the node selected last, or the first skinned mesh under it (the model of a player), posed at a time of a clip
+ * picked among its own, played in a loop at the speed of the node, or scrubbed
+ * @info: the preview moves the parts of the mesh only: neither the node nor the scene file change, and the mesh goes back
+ * to its own pose (see MeshInstance3D::poseAnimation) as another node is selected or the scene is played. The files of the
+ * clips of the mesh selected are changed by commands, a file to add being asked of the activity (see fileAsked)
+ * */
+#[behavior]
+pub class AnimationPanel over Behavior {
+
+    // The interface holding the fields
+    let dmut _gui: &WidgetManager;
+
+    // The mailbox the slots of the selection and of the editor are emitted in
+    let dmut _box: &SlotEmitter;
+
+    // Shows a message in the status bar
+    let _status: dg ([c8])-> void;
+
+    // The editor of the scene, once bound
+    let dmut _editor: (&SceneEditor)? = none;
+
+    // The mesh previewed, and whether it is the node selected itself
+    let dmut _mesh: (&MeshInstance3D)? = none;
+    let mut _isSelected: bool = false;
+
+    // The clips of the mesh, and the one picked
+    let mut _clips: [&AnimationClip] = [];
+    let mut _picked: usize = 0us;
+
+    // The time in the clip picked, in seconds
+    let mut _time: f32 = 0.0f;
+
+    // True while the mesh is posed by the panel, and while the time goes on
+    let mut _posing: bool = false;
+    let mut _playing: bool = false;
+
+    // Emitted when a file of clips is to be chosen for the mesh selected
+    let dmut _fileAsked: &Signal!{()} = copy Signal!{()} ();
+
+    /**
+     * @params:
+     *    - gui: the interface holding the fields
+     *    - box: the mailbox the slots of the selection and of the editor are emitted in
+     *    - status: shows a message in the status bar
+     * */
+    pub self (dmut gui: &WidgetManager, dmut box: &SlotEmitter, status: dg ([c8])-> void)
+        with _gui = alias gui
+        , _box = alias box
+        , _status = status
+    {}
+
+    /**
+     * Follow the node selected last in the scene of an editor, and the changes of the scene, once the interface is loaded
+     * */
+    pub fn bind(mut self, dmut editor: &SceneEditor) {
+        let dmut scene = alias editor.scene;
+        let dmut selection = alias scene.selection;
+        selection:.changed():.connect(alias self._box, &self:.onSelectionChanged);
+        editor:.edited():.connect(alias self._box, &self:.onEdited);
+        editor:.switched():.connect(alias self._box, &self:.onSelectionChanged);
+        self._editor = (alias editor)?;
+
+        self:.onSelectionChanged();
+    }
+
+    /**
+     * @returns: the signal emitted when a file of clips is to be chosen for the mesh selected (see addFile)
+     * */
+    pub fn fileAsked(mut self)-> dmut &Signal!{()} {
+        alias self._fileAsked
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          INSPECTING          ===================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Preview the skinned mesh of the node selected last, the one previewed before going back to its own pose, the panel
+     * taking no room without one or while the scene is played
+     * */
+    fn onSelectionChanged(mut self) {
+        let dmut found: (&MeshInstance3D)? = none;
+        let mut selected = false;
+        if let Ok(dmut e) = alias self._editor && !e.played {
+            let dmut scene = alias e.scene;
+            let dmut selection = alias scene.selection;
+            let dmut nodes = alias selection.nodes;
+            if nodes.len != 0us {
+                let dmut last = alias nodes[$ - 1us];
+                found = alias skinnedUnder(alias last);
+                if let Ok(m) = found { selected = m.uid == last.uid; }
+            }
+        }
+
+        let mut same = false;
+        if let Ok(m) = self._mesh {
+            if let Ok(f) = found { same = m is f; }
+        }
+
+        if !same {
+            self:.release();
+            self._time = 0.0f;
+        }
+
+        self._mesh = alias found;
+        self._isSelected = selected;
+        self:.setAbsent(CLIPS, !found.hasValue);
+        self:.setAbsent(CLIPS ~ "/ADD", !selected);
+        self:.setAbsent(CLIPS ~ "/CLEAR", !selected);
+        self:.listClips(!same);
+    }
+
+    /**
+     * A change of the scene, the mesh, its clips or the clip it starts with among them (undone or redone)
+     * */
+    fn onEdited(mut self, _: &EditCommand) {
+        self:.listClips(false);
+    }
+
+    /**
+     * List the clips of the mesh in the dropdown, the one picked kept while the mesh has it, the clip the mesh starts with
+     * picked otherwise
+     * @params:
+     *    - fresh: true for another mesh, no clip being kept
+     * */
+    fn listClips(mut self, fresh: bool) {
+        let mut wanted = if !fresh && self._picked < self._clips.len { self._clips[self._picked].name } else { "" };
+        self._clips = [];
+        if let Ok(m) = self._mesh {
+            self._clips = m.clips();
+            if wanted.len == 0us { wanted = m.startClip; }
+        }
+
+        self._picked = 0us;
+        for i, c in self._clips if c.name == wanted { self._picked = i; }
+
+        if let Ok(dmut d: &Dropdown) = self._gui:.find(CLIPS ~ "/CLIP") {
+            d:.setItems(copy [c.name for c in self._clips]);
+            d:.setSelected(self._picked);
+        }
+
+        self:.writeRange();
+        if self._posing { self:.pose(); }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          PREVIEW          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Move the clip played along, called at each update of the editor
+     * */
+    pub fn update(mut self, delta: Duration) {
+        if !self._playing || self._picked >= self._clips.len { return; }
+
+        let duration = self._clips[self._picked].duration;
+        let speed = if let Ok(m) = self._mesh { m.clipSpeed } else { return; };
+        self._time += cast!f32(delta.allMicros) / 1_000_000.0f * speed;
+        if duration <= 0.0f { self._time = 0.0f; } else if self._time >= duration {
+            self._time -= floor(self._time / duration) * duration;
+        }
+
+        self:.pose();
+    }
+
+    /**
+     * A clip was picked: the mesh is posed at its start, played on when the clip before was
+     * */
+    #[slot (name-> "clip")]
+    fn onClip(mut self, index: usize) {
+        self._picked = index;
+        self._time = 0.0f;
+        self:.writeRange();
+        self:.pose();
+    }
+
+    /**
+     * The clip picked is played in the viewport, or held
+     * */
+    #[slot (name-> "play")]
+    fn onPlay(mut self, b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+        if self._clips.len == 0us {
+            self._status("The files of the mesh have no animation clip");
+            return;
+        }
+
+        self:.setPlaying(!self._playing);
+        self:.pose();
+    }
+
+    /**
+     * The mesh goes back to the pose it has in the scene
+     * */
+    #[slot (name-> "reset")]
+    fn onReset(mut self, b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+        self:.release();
+        self._time = 0.0f;
+        self:.writeTime();
+    }
+
+    /**
+     * The time was dragged: the clip is held at it
+     * */
+    #[slot (name-> "time")]
+    fn onTime(mut self, time: f32) {
+        self:.setPlaying(false);
+        self._time = time;
+        self:.pose();
+    }
+
+    /**
+     * Pose the mesh at the time of the clip picked
+     * */
+    fn pose(mut self) {
+        if self._picked >= self._clips.len { return; }
+        if let Ok(dmut m) = alias self._mesh {
+            if let Ok(skeleton) = m.skeleton() {
+                m:.pose((self._clips[self._picked]).sample(skeleton, self._time));
+                self._posing = true;
+            }
+        }
+
+        self:.writeTime();
+    }
+
+    /**
+     * Give the mesh its own pose back, the clip no longer played
+     * */
+    fn release(mut self) {
+        self:.setPlaying(false);
+        if !self._posing { return; }
+
+        self._posing = false;
+        if let Ok(dmut m) = alias self._mesh { m:.poseAnimation(); }
+    }
+
+    /**
+     * Move the time along or hold it, the button telling what it does next
+     * */
+    fn setPlaying(mut self, playing: bool) {
+        self._playing = playing;
+        if let Ok(dmut b: &PushButton) = self._gui:.find(CLIPS ~ "/BUTTONS/PLAY") { b:.setText(if playing { "Pause" } else { "Play" }); }
+    }
+
+    /**
+     * Fit the slider to the length of the clip picked
+     * */
+    fn writeRange(mut self) {
+        let duration = if self._picked < self._clips.len { self._clips[self._picked].duration } else { 0.0f };
+        if self._time > duration { self._time = duration; }
+        if let Ok(dmut s: &Slider) = self._gui:.find(CLIPS ~ "/TIME") {
+            s:.setRange(ValueRange(lower-> 0.0f, upper-> if duration > 0.0f { duration } else { 1.0f }, step-> 0.001f));
+        }
+
+        self:.writeTime();
+    }
+
+    /**
+     * Show the time in the clip picked
+     * */
+    fn writeTime(mut self) {
+        if let Ok(dmut s: &Slider) = self._gui:.find(CLIPS ~ "/TIME") { s:.setValue(self._time); }
+        if let Ok(dmut l: &Label) = self._gui:.find(CLIPS ~ "/STATE") {
+            if self._picked < self._clips.len {
+                l:.setText(f"${hundredths(self._time)} s of ${hundredths(self._clips[self._picked].duration)} s");
+            } else {
+                l:.setText("No clip in the files of the mesh");
+            }
+        }
+    }
+
+    /**
+     * Make a widget absent, taking no room, or present
+     * */
+    fn setAbsent(mut self, path: [c8], absent: bool) {
+        if let Ok(dmut w) = alias self._gui:.find(path) {
+            let mut classes: [[c8]] = [];
+            for c in w.getClasses() if c != ABSENT { classes ~= [c]; }
+            if absent { classes ~= [ABSENT]; }
+            w:.setClasses(classes);
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          FILES          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    #[slot (name-> "add")]
+    fn onAdd(mut self, b: u8) {
+        if b == SDL_BUTTON_LEFT && self._isSelected { self._fileAsked:.emit(); }
+    }
+
+    #[slot (name-> "clear")]
+    fn onClear(mut self, b: u8) {
+        if b == SDL_BUTTON_LEFT { self:.setFiles([]); }
+    }
+
+    /**
+     * Give the mesh selected the clips of a file besides its own, through a command
+     * @params:
+     *    - path: the project path of the file
+     * */
+    pub fn addFile(mut self, path: [c8]) {
+        let files = if let Ok(m) = self._mesh { m.clipFiles } else { return; };
+        for f in files if f == path {
+            self._status(f"The mesh plays the clips of ${path} already");
+            return;
+        }
+
+        self:.setFiles(files ~ [path]);
+    }
+
+    /**
+     * Change the files of the clips of the mesh selected besides its own, through a command
+     * */
+    fn setFiles(mut self, files: [[c8]]) {
+        if !self._isSelected { return; }
+        let dmut mesh = if let Ok(dmut m) = alias self._mesh { alias m } else { return; };
+        let dmut e = if let Ok(dmut e) = alias self._editor { alias e } else { return; };
+        if files == mesh.clipFiles { return; }
+
+        let property = if let Ok(p) = MeshInstance3D::schema().property("animations") { p } else { return; };
+        {
+            e:.execute(copy PropertyCommand(copy [PropertyEdit(alias mesh, property, PropertyValue::assets(files))]));
+        } catch {
+            err: &BalderError => { self._status(err.msg); }
+        }
+    }
+
+}
+
+/**
+ * @returns: a node when it is a skinned mesh, or the first one under it, none when there is none
+ * */
+fn skinnedUnder(dmut node: &Node)-> dmut (&MeshInstance3D)? {
+    if let dmut m: &MeshInstance3D = alias node {
+        if m.skeleton().hasValue { return (alias m)?; }
+    }
+
+    for dmut c in alias node:.getChildrenInOrder() {
+        let dmut found = alias skinnedUnder(alias c);
+        if found.hasValue { return alias found; }
+    }
+
+    none
+}
+
+/**
+ * @returns: a time in seconds, to the hundredth
+ * */
+fn hundredths(time: f32)-> [c8] {
+    std::conv::to!{[c8]} (time, prec-> 2u32)
+}
