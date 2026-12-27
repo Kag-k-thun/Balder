@@ -1,0 +1,1480 @@
+in view;
+
+use balder::blueprint::{graph, kind, link, pin, pin_ref, state};
+use balder::core::dispose;
+use balder::core::application::signal;
+use balder::interface::loader::registry::schema;
+use balder::interface::widget::{box, layout};
+use balder::interface::widget::blueprint::{frame, geometry, input, palette, shapes, text};
+use balder::math::vector;
+use balder::utils::log;
+
+use std::time;
+
+use ::sdl3::{keyboard, keycode, mouse};
+
+use ::std::math;
+use ::std::algorithm::comparison;
+
+// The width of a link, and of one that is selected or under the cursor, on the canvas
+def LINK_WIDTH = 2.5f;
+def LINK_WIDTH_MARKED = 4.0f;
+
+// How far from a pin and from a link the cursor takes them, and how far it goes before it drags, in pixels
+def PIN_REACH = 11.0f;
+def LINK_REACH = 7.0f;
+def DRAG_DISTANCE = 4.0f;
+
+// The distance between two lines of the grid, on the canvas, and the smallest one on the screen, in pixels
+def GRID = 32.0f;
+def GRID_LEAST = 14.0f;
+
+// The bounds of the zoom, and how much a notch of the wheel changes it
+def ZOOM_LEAST = 0.25f;
+def ZOOM_MOST = 2.0f;
+def ZOOM_NOTCH = 1.12f;
+
+// The most states kept to undo
+def HISTORY = 200us;
+
+// What a drag of the mouse does
+enum BlueprintDrag: u8
+| NONE    = 0
+| PAN     = 1
+| NODES   = 2
+| LINK    = 3
+| MARQUEE = 4;
+
+// What the field is over
+enum BlueprintField: u8
+| NONE   = 0
+| VALUE  = 1
+| SEARCH = 2;
+
+/**
+ * A canvas editing a blueprint: its nodes as boxes, their inputs on the left and their outputs on the right, linked by
+ * curves
+ * @info:
+ * The code gives the blueprint (see setBlueprint), which the canvas changes as the user edits it, `on-edit` telling each
+ * change, and `on-select` the id of the node selected alone, 0 for none. With the mouse:
+ *
+ * - a node is dragged, with the others selected; Shift adds a node to the selection, and a drag from an empty place selects
+ *   the nodes in a rectangle
+ * - a link is dragged from a pin to another one, or to a node, linked by its first pin of the type; released on an empty
+ *   place, it opens the palette of the nodes taking it
+ * - a link pressed is selected, and dragged by its closest end to another pin or node, or to an empty place to remove it;
+ *   Ctrl drags the link of an input from its pin
+ * - the right and the middle buttons move the canvas, the wheel zooms, and a right click opens the palette of the nodes, or
+ *   a double click on an empty place
+ * - the value of an input that is not linked is typed in its field, or changed by a click when it is a choice
+ *
+ * Delete removes what is selected, Ctrl+Z and Ctrl+Y undo and redo, Ctrl+C, Ctrl+X, Ctrl+V and Ctrl+D copy, cut, paste and
+ * duplicate, Ctrl+A selects every node, Home shows them all and Escape gives a drag up.
+ *
+ * The parts are `::grid` (the colour of its lines), `::node`, in the states `:selected` and `:error` (an input that must be
+ * linked is not), its `::title`, `::pin` (the name of a pin) and `::field`, `::marquee`, `::hint` (why a link is refused),
+ * `::palette` and its `::entry`, in the state `:selected`. The fields are input texts of the classes `blueprint-edit` and
+ * `blueprint-search`.
+ * @example:
+ * ```
+ * BlueprintView #GRAPH { on-edit: changed; on-select: shown; }
+ * ```
+ * */
+pub class BlueprintView over Layout {
+
+    // The blueprint edited
+    let dmut _graph: (&Blueprint)? = none;
+
+    // The place of the origin of the canvas in the widget, in pixels, and the zoom
+    let mut _origin: vec2 = makeVec2(40.0f, 40.0f);
+    let mut _zoom: f32 = 1.0f;
+
+    // True until the blueprint given is moved for its nodes to be shown, once the size of the canvas is known
+    let mut _toShow: bool = false;
+
+    // The nodes and the link selected
+    let mut _selected: [u32] = [];
+    let mut _selectedLink: (BlueprintLink)? = none;
+
+    // The states before each change, to undo it, and after those undone
+    let mut _undo: [BlueprintState] = [];
+    let mut _redo: [BlueprintState] = [];
+
+    // The nodes copied
+    let mut _copied: BlueprintState = BlueprintState();
+
+    prot { // parts
+
+        // The nodes, from the bottom to the top
+        let dmut _frames: [&BlueprintFrame] = [];
+
+        // The grid and the links, created once the widget is attached, and the link dragged over the nodes
+        let dmut _back: (&BlueprintShapes)? = none;
+        let dmut _front: (&BlueprintShapes)? = none;
+
+        let dmut _marquee: &Box;
+        let dmut _hint: &BlueprintText;
+        let dmut _palette: &BlueprintPalette;
+        let dmut _input: (&BlueprintInput)? = none;
+
+        let mut _gridColor: vec4 = vec4();
+    }
+
+    prot { // mouse
+        let mut _drag: BlueprintDrag = BlueprintDrag::NONE;
+
+        // Where the button was pressed and where the cursor is, in pixels, and true once it went far enough to drag
+        let mut _pressed: vec2 = vec2();
+        let mut _cursor: vec2 = vec2();
+        let mut _moved: bool = false;
+
+        // The blueprint before the drag, the places of the nodes dragged, and the origin of the canvas moved
+        let mut _before: BlueprintState = BlueprintState();
+        let mut _places: [(u32, vec2)] = [];
+        let mut _originBefore: vec2 = vec2();
+
+        // The nodes selected before those of the rectangle
+        let mut _selectedBefore: [u32] = [];
+
+        // The pin the link dragged stays on, and the link it was
+        let mut _fixed: BlueprintPinRef = BlueprintPinRef(0u32, "", false);
+        let mut _grabbed: (BlueprintLink)? = none;
+
+        // The link under the cursor
+        let mut _hovered: (BlueprintLink)? = none;
+    }
+
+    prot { // field
+        let mut _use: BlueprintField = BlueprintField::NONE;
+
+        // The input whose value is typed
+        let mut _edited: BlueprintPinRef = BlueprintPinRef(0u32, "", false);
+
+        // Where the node chosen is added, and the pin it is linked to
+        let mut _addAt: vec2 = vec2();
+        let mut _addFrom: (BlueprintPinRef)? = none;
+
+        // The rectangles of the field and of the palette, in pixels
+        let mut _fieldPos: vec2 = vec2();
+        let mut _fieldSize: vec2 = vec2();
+        let mut _palettePos: vec2 = vec2();
+    }
+
+    prot { // signals
+        let dmut _editSignal: (&Signal!{()})? = none;
+        let dmut _selectSignal: (&Signal!{u32})? = none;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          CTOR          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    pub self (dmut manager: &WidgetManager, id: [c8])
+        with super(alias manager, id, "BlueprintView")
+        , _marquee = copy Box(alias manager, "")
+        , _hint = copy BlueprintText(alias manager, "hint")
+        , _palette = copy BlueprintPalette(alias manager)
+    {
+        self._marquee:.setOwnerPart("marquee");
+        self._marquee:.hide();
+        self._hint:.hide();
+
+        let dmut field = copy BlueprintInput(alias manager, alias self, &self:.onTyped, &self:.onStep);
+        field:.textEdited():.connect(alias manager:.getSlotEmitter(), &self:.onSearched);
+        self._input = (alias field)?;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          BLUEPRINT          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Edit a blueprint, all its nodes being shown, what was done to the previous one being forgotten
+     * */
+    pub fn setBlueprint(mut self, dmut graph: &Blueprint) {
+        self:.stopDrag();
+        self:.closeField();
+        self._graph = (alias graph)?;
+        self._undo = [];
+        self._redo = [];
+        self._selected = [];
+        self._selectedLink = none;
+        self._toShow = true;
+        for dmut f in alias self._frames { f:.dispose(); }
+        self._frames = [];
+        self:.refresh();
+    }
+
+    /**
+     * @returns: the blueprint edited, none when none was given
+     * */
+    pub fn getBlueprint(mut self)-> dmut (&Blueprint)? {
+        alias self._graph
+    }
+
+    /**
+     * Show the blueprint again, changed by the code
+     * */
+    pub fn refresh(mut self) {
+        if let Ok(dmut g) = alias self._graph {
+            let mut ids: [u32] = [];
+            let dmut kept: [&BlueprintFrame] = [];
+            for dmut f in alias self._frames {
+                let same = if let Ok(n) = g.nodeOf(f.node) { n.kind == f.kind.name } else { false };
+                if same {
+                    ids ~= [f.node];
+                    kept ~= [alias f];
+                } else {
+                    f:.dispose();
+                }
+            }
+
+            for n in g.nodes() if !Blueprint::isIn(n.id, ids) {
+                if let Ok(k) = g.kindOf(n.id) {
+                    let dmut f = copy BlueprintFrame(alias self._manager, n.id, k, g.library());
+                    kept ~= [alias f];
+                    if self._attached {
+                        f:.onAttach((self)?);
+                        if !self.isDrawn() { f:.hide(); }
+                    }
+                }
+            }
+
+            self._frames = alias kept;
+            for dmut f in alias self._frames { f:.read(g); }
+
+            let mut selected: [u32] = [];
+            for s in self._selected if g.nodeOf(s).hasValue { selected ~= [s]; }
+            self._selected = selected;
+
+            let mut linked = false;
+            if let Ok(s) = self._selectedLink { for l in g.links() if Blueprint::sameLink(l, s) { linked = true; } }
+            if !linked { self._selectedLink = none; }
+            self._hovered = none;
+        }
+
+        if self._attached {
+            self._manager:.holdLayout();
+            self:.styleParts();
+            self._manager:.updateWidgets();
+            self._manager:.releaseLayout();
+        }
+    }
+
+    /**
+     * @returns: the ids of the nodes selected
+     * */
+    pub fn getSelected(self)-> [u32] {
+        self._selected
+    }
+
+    /**
+     * Select nodes, emitting on-select
+     * */
+    pub fn select(mut self, ids: [u32]) {
+        self._selected = ids;
+        self._selectedLink = none;
+        self:.styleParts();
+        self:.drawBack();
+        if let Ok(dmut s) = alias self._selectSignal { s:.emit(if ids.len == 1us { ids[0] } else { 0u32 }); }
+    }
+
+    /**
+     * Take the last change back
+     * */
+    pub fn undo(mut self) {
+        if self._undo.len == 0us { return; }
+
+        if let Ok(dmut g) = alias self._graph {
+            self._redo ~= [g.state()];
+            g:.restore(self._undo[$ - 1us]);
+            self._undo = self._undo[0us .. $ - 1us];
+        }
+
+        self:.refresh();
+        self:.emitEdited();
+    }
+
+    /**
+     * Make the last change taken back again
+     * */
+    pub fn redo(mut self) {
+        if self._redo.len == 0us { return; }
+
+        if let Ok(dmut g) = alias self._graph {
+            self._undo ~= [g.state()];
+            g:.restore(self._redo[$ - 1us]);
+            self._redo = self._redo[0us .. $ - 1us];
+        }
+
+        self:.refresh();
+        self:.emitEdited();
+    }
+
+    /**
+     * Remove the link or the nodes selected
+     * */
+    pub fn removeSelected(mut self) {
+        let before = self.state();
+        if let Ok(dmut g) = alias self._graph {
+            if let Ok(l) = self._selectedLink {
+                g:.disconnect(l);
+            } else if self._selected.len != 0us {
+                for id in self._selected { g:.removeNode(id); }
+            } else {
+                return;
+            }
+        }
+
+        self:.changed(before);
+        self:.select([]);
+    }
+
+    /**
+     * Copy the nodes selected
+     * */
+    pub fn copySelected(mut self) {
+        if let Ok(g) = self._graph && self._selected.len != 0us { self._copied = g.extract(self._selected); }
+    }
+
+    /**
+     * Add the nodes copied, a little further each time, and select them
+     * */
+    pub fn paste(mut self) {
+        if self._copied.nodes.len == 0us { return; }
+
+        let before = self.state();
+        let by = makeVec2(BlueprintGeometry::STEP, BlueprintGeometry::STEP) * 4.0f;
+        let mut ids: [u32] = [];
+        if let Ok(dmut g) = alias self._graph {
+            {
+                ids = g:.insert(self._copied, by);
+            } catch {
+                err => { log::error #("Blueprint", "Failed to paste the nodes", err); }
+            }
+
+            self._copied = g.extract(ids);
+        }
+
+        self:.changed(before);
+        self:.select(ids);
+    }
+
+    /**
+     * Move and zoom the canvas for every node to be shown
+     * */
+    pub fn showAll(mut self) {
+        let mut low = makeVec2(f32::max, f32::max), mut high = makeVec2(-f32::max, -f32::max);
+        if let Ok(g) = self._graph {
+            for f in self._frames {
+                if let Ok(n) = g.nodeOf(f.node) {
+                    let end = n.pos + BlueprintGeometry::sizeOf(f.kind);
+                    low = makeVec2(min(low.x, n.pos.x), min(low.y, n.pos.y));
+                    high = makeVec2(max(high.x, end.x), max(high.y, end.y));
+                }
+            }
+        }
+
+        if low.x > high.x || self._absoluteSize.x <= 0.0f { return; }
+
+        let room = 40.0f, size = high - low;
+        let zoom = min((self._absoluteSize.x - 2.0f * room) / size.x, (self._absoluteSize.y - 2.0f * room) / size.y);
+        self:.setZoom(clamp(zoom, ZOOM_LEAST, 1.0f));
+        self._origin = (self._absoluteSize - size * self._zoom) * 0.5f - low * self._zoom;
+        self:.placeParts();
+    }
+
+    /**
+     * @returns: the blueprint as it is, to undo what is about to change
+     * */
+    fn state(self)-> BlueprintState {
+        if let Ok(g) = self._graph { return g.state(); }
+        BlueprintState()
+    }
+
+    /**
+     * The user changed the blueprint
+     * @params:
+     *    - before: the blueprint before the change
+     * */
+    fn changed(mut self, before: BlueprintState) {
+        self._undo ~= [before];
+        if self._undo.len > HISTORY { self._undo = self._undo[1us .. $]; }
+        self._redo = [];
+        self:.refresh();
+        self:.emitEdited();
+    }
+
+    fn emitEdited(mut self) {
+        if let Ok(dmut s) = alias self._editSignal { s:.emit(); }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          PARTS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    pub over getChildren(mut self)-> dmut [&Widget] {
+        let dmut res: [&Widget] = [];
+        for dmut f in alias self._frames { res ~= [alias f]; }
+        res ~= [alias self._marquee];
+        res ~= [alias self._hint];
+        res ~= [alias self._palette];
+        if let Ok(dmut i) = alias self._input { res ~= [alias i]; }
+        alias res
+    }
+
+    pub over onAttach(mut self, parent: (&Widget)?) {
+        if !self._back.hasValue {
+            let dmut back = copy BlueprintShapes(alias self._manager:.getShapeDrawer());
+            let dmut front = copy BlueprintShapes(alias self._manager:.getShapeDrawer());
+            self._back = (alias back)?;
+            self._front = (alias front)?;
+        }
+
+        self.__super__:.onAttach(parent);
+        self:.styleParts();
+    }
+
+    over onShow(mut self) {
+        for dmut f in alias self._frames { f:.show(); }
+        self:.drawBack();
+    }
+
+    over onHide(mut self) {
+        self:.stopDrag();
+        self:.closeField();
+        for dmut f in alias self._frames { f:.hide(); }
+        if let Ok(dmut b) = alias self._back { b:.hide(); }
+        if let Ok(dmut f) = alias self._front { f:.hide(); }
+    }
+
+    pub over onTick(mut self, delta: Duration) {
+        self.__super__:.onTick(delta);
+        if self._toShow && self._attached && self.isDrawn() && self._absoluteSize.x > 0.0f {
+            self._toShow = false;
+            self:.showAll();
+        }
+    }
+
+    prot over onApplyStyle(mut self) {
+        self:.styleParts();
+    }
+
+    prot over restyleChildren(mut self, deep: bool)-> bool {
+        let layout = self.__super__:.restyleChildren(deep);
+        self:.styleParts();
+        layout
+    }
+
+    /**
+     * Give the parts their styles, those of the nodes at the zoom of the canvas
+     * */
+    fn styleParts(mut self) {
+        if !self._attached { return; }
+
+        let path = self.getStylePath(), current = self._currentStyle, zoom = self._zoom;
+        let manager = self._manager:.getStyleManager();
+        let mut wrong: [u32] = [];
+        if let Ok(g) = self._graph { for p in g.problems() { wrong ~= [p.node]; } }
+
+        let title = manager.computePart(path, current, "title").scaled(zoom);
+        let pin = manager.computePart(path, current, "pin").scaled(zoom);
+        let field = manager.computePart(path, current, "field").scaled(zoom);
+        let plain = manager.computePart(path, current, "node").scaled(zoom);
+        for dmut f in alias self._frames {
+            let mut states: [[c8]] = [];
+            if Blueprint::isIn(f.node, wrong) { states ~= ["error"]; }
+            if Blueprint::isIn(f.node, self._selected) { states ~= ["selected"]; }
+            let node = if states.len == 0us { plain } else { manager.computePart(path, current, "node", states-> states).scaled(zoom) };
+            f:.setStyles(zoom, node, title, pin, field);
+        }
+
+        self._gridColor = manager.computePart(path, current, "grid").getColor(WidgetShapeKind::BACKGROUND);
+        self._marquee:.setStyle(manager.computePart(path, current, "marquee"));
+        self._hint:.setStyle(manager.computePart(path, current, "hint"));
+        self._palette:.setStyles(manager.computePart(path, current, "palette"), manager.computePart(path, current, "entry"),
+                                 manager.computePart(path, current, "entry", states-> copy ["selected"]));
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          DRAW SIZE          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    over onUpdateSize(mut self) {
+        self:.placeParts();
+    }
+
+    over onUpdateScissors(mut self) {
+        let dmut children = self:.getChildren();
+        for dmut c in alias children {
+            c:.setScissors(self._scissorPos, self._scissorSize);
+        }
+
+        for dmut f in alias self._frames { self:.cutFrame(alias f); }
+        self:.drawBack();
+        self:.drawFront();
+    }
+
+    pub over getMaxDepth(self)-> u32 {
+        self.topDepth() + 40u32
+    }
+
+    prot over measureContentWidths(mut self)-> (f32, f32) {
+        (200.0f, 640.0f)
+    }
+
+    prot over measureContentHeights(mut self, _: f32)-> (f32, f32) {
+        (150.0f, 400.0f)
+    }
+
+    /**
+     * @returns: the depth over the nodes
+     * */
+    fn topDepth(self)-> u32 {
+        self._depth + 10u32 + cast!u32(self._frames.len) * BlueprintFrame::LEVELS
+    }
+
+    /**
+     * Place the nodes, the links and the field where the canvas is
+     * */
+    fn placeParts(mut self) {
+        if !self._attached || self._absoluteSize.x <= 0.0f { return; }
+
+        if let Ok(g) = self._graph {
+            for i, dmut f in alias self._frames {
+                if let Ok(n) = g.nodeOf(f.node) {
+                    f:.setSize(self.toScreen(n.pos), BlueprintGeometry::sizeOf(f.kind) * self._zoom,
+                               self._depth + 10u32 + cast!u32(i) * BlueprintFrame::LEVELS, self._absoluteSize);
+                    self:.cutFrame(alias f);
+                }
+            }
+        }
+
+        self:.placeField();
+        self:.drawBack();
+        self:.drawFront();
+    }
+
+    /**
+     * Cut a node to the canvas
+     * */
+    fn cutFrame(mut self, dmut frame: &BlueprintFrame) {
+        let (pos, size) = self.getScissors(frame.getAbsolutePosition(), frame.getAbsoluteSize());
+        frame:.setScissors(pos, makeVec2(max(0.0f, size.x), max(0.0f, size.y)), self._scissorPos, self._scissorSize);
+    }
+
+    /**
+     * Place the field over the value typed, or in the palette, and the palette in the widget
+     * */
+    fn placeField(mut self) {
+        if self._use == BlueprintField::NONE { return; }
+
+        let depth = self.topDepth() + 14u32;
+        if self._use == BlueprintField::SEARCH {
+            let size = BlueprintPalette::size(), low = self._absolutePosition, high = low + self._absoluteSize - size;
+            self._palettePos = makeVec2(max(low.x, min(self._palettePos.x, high.x)), max(low.y, min(self._palettePos.y, high.y)));
+            self:.placeChild(alias self._palette, self._palettePos, size, depth);
+            self._fieldPos = self._palettePos + makeVec2(8.0f, 8.0f);
+            self._fieldSize = makeVec2(size.x - 16.0f, 28.0f);
+        } else {
+            for f in self._frames if f.node == self._edited.node {
+                let row = pinRow(f.kind.inputs, self._edited.pin);
+                let (pos, size) = BlueprintGeometry::fieldAt(f.kind, row);
+                self._fieldPos = f.corner() + pos * self._zoom - makeVec2(2.0f, 3.0f);
+                self._fieldSize = makeVec2(max(84.0f, size.x * self._zoom + 4.0f), max(24.0f, size.y * self._zoom + 6.0f));
+            }
+        }
+
+        if let Ok(dmut i) = alias self._input { self:.placeChild(alias i, self._fieldPos, self._fieldSize, depth + 10u32); }
+    }
+
+    /**
+     * Draw the grid and the links, under the nodes
+     * */
+    fn drawBack(mut self) {
+        if !self._attached || !self.isDrawn() || self._absoluteSize.x <= 0.0f { return; }
+
+        if let Ok(dmut shapes) = alias self._back {
+            shapes:.start(self._scissorPos, self._scissorSize);
+            let mut step = GRID * self._zoom;
+            while step < GRID_LEAST { step = step * 2.0f; }
+
+            let pos = self._absolutePosition, size = self._absoluteSize;
+            let mut x = self._origin.x - floor(self._origin.x / step) * step;
+            while x < size.x {
+                shapes:.box(makeVec2(pos.x + round(x), pos.y), makeVec2(1.0f, size.y), self._gridColor, self._depth);
+                x += step;
+            }
+
+            let mut y = self._origin.y - floor(self._origin.y / step) * step;
+            while y < size.y {
+                shapes:.box(makeVec2(pos.x, pos.y + round(y)), makeVec2(size.x, 1.0f), self._gridColor, self._depth);
+                y += step;
+            }
+
+            if let Ok(g) = self._graph {
+                for l in g.links() {
+                    let from = BlueprintPinRef(l.from, l.fromPin, true);
+                    let a = self.pinPlace(from), b = self.pinPlace(BlueprintPinRef(l.to, l.toPin, false));
+                    let marked = isLink(self._selectedLink, l) || isLink(self._hovered, l);
+                    let color = self.colorOf(from);
+                    shapes:.curve(a, b, BlueprintGeometry::tangentOf(a, b, self._zoom),
+                                  max(1.0f, (if marked { LINK_WIDTH_MARKED } else { LINK_WIDTH }) * self._zoom),
+                                  if isLink(self._selectedLink, l) { color * 0.4f + makeVec4(0.6f, 0.6f, 0.6f, 0.6f) } else { color },
+                                  self._depth + 2u32);
+                }
+            }
+
+            shapes:.finish();
+        }
+    }
+
+    /**
+     * Draw the link dragged, over the nodes
+     * */
+    fn drawFront(mut self) {
+        if let Ok(dmut shapes) = alias self._front {
+            shapes:.start(self._scissorPos, self._scissorSize);
+            if self._drag == BlueprintDrag::LINK && self._moved && self.isDrawn() {
+                let at = self.pinPlace(self._fixed);
+                let a = if self._fixed.output { at } else { self._cursor }, b = if self._fixed.output { self._cursor } else { at };
+                shapes:.curve(a, b, BlueprintGeometry::tangentOf(a, b, self._zoom), max(1.0f, LINK_WIDTH * self._zoom),
+                              self.colorOf(self._fixed), self.topDepth());
+            }
+
+            shapes:.finish();
+        }
+    }
+
+    /**
+     * Change the zoom, the nodes being styled at it
+     * */
+    fn setZoom(mut self, zoom: f32) {
+        if zoom == self._zoom { return; }
+
+        self._zoom = zoom;
+        self._manager:.holdLayout();
+        self:.styleParts();
+        self._manager:.releaseLayout();
+    }
+
+    /**
+     * @returns: the absolute position of a place of the canvas, and the place of an absolute position
+     * */
+    fn toScreen(self, at: vec2)-> vec2 {
+        self._absolutePosition + self._origin + at * self._zoom
+    }
+
+    fn toCanvas(self, at: vec2)-> vec2 {
+        (at - self._absolutePosition - self._origin) / self._zoom
+    }
+
+    /**
+     * @returns: the absolute position of the centre of a pin
+     * */
+    fn pinPlace(self, at: BlueprintPinRef)-> vec2 {
+        if let Ok(g) = self._graph {
+            if let Ok(n) = g.nodeOf(at.node) {
+                if let Ok(k) = g.kindOf(at.node) {
+                    let row = pinRow(if at.output { k.outputs } else { k.inputs }, at.pin);
+                    return self.toScreen(n.pos + BlueprintGeometry::pinAt(k, at.output, row));
+                }
+            }
+        }
+
+        self._cursor
+    }
+
+    /**
+     * @returns: the colour of the type of a pin
+     * */
+    fn colorOf(self, at: BlueprintPinRef)-> vec4 {
+        if let Ok(g) = self._graph {
+            if let Ok(p) = g.pinOf(at) {
+                if let Ok(t) = g.library().typeOf(p.type) { return t.color; }
+            }
+        }
+
+        makeVec4(0.6f, 0.6f, 0.6f, 1.0f)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ================================          UNDER THE CURSOR          ================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the index of the node under an absolute position, the top one, none over none
+     * */
+    fn frameUnder(self, at: vec2)-> (usize)? {
+        let mut found: (usize)? = none;
+        for i, f in self._frames {
+            if isInside(at, f.corner(), BlueprintGeometry::sizeOf(f.kind) * self._zoom) { found = (i)?; }
+        }
+
+        found
+    }
+
+    /**
+     * @returns: the pin of a node under an absolute position, none over none
+     * */
+    fn pinUnder(self, frame: usize, at: vec2)-> (BlueprintPinRef)? {
+        let f = self._frames[frame], reach = max(PIN_REACH * 0.7f, PIN_REACH * self._zoom);
+        for i, p in f.kind.inputs {
+            let place = f.corner() + BlueprintGeometry::pinAt(f.kind, false, i) * self._zoom;
+            if place.distance(at) <= reach { return (BlueprintPinRef(f.node, p.name, false))?; }
+        }
+
+        for i, p in f.kind.outputs {
+            let place = f.corner() + BlueprintGeometry::pinAt(f.kind, true, i) * self._zoom;
+            if place.distance(at) <= reach { return (BlueprintPinRef(f.node, p.name, true))?; }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the row of the input of a node whose field is under an absolute position, none over none
+     * */
+    fn fieldUnder(self, frame: usize, at: vec2)-> (usize)? {
+        let f = self._frames[frame];
+        for i in 0us .. f.kind.inputs.len if f.hasField(i) {
+            let (pos, size) = BlueprintGeometry::fieldAt(f.kind, i);
+            if isInside(at, f.corner() + pos * self._zoom, size * self._zoom) { return (i)?; }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the link under an absolute position, none over none
+     * */
+    fn linkUnder(self, at: vec2)-> (BlueprintLink)? {
+        let mut found: (BlueprintLink)? = none;
+        let mut closest = LINK_REACH;
+        if let Ok(g) = self._graph {
+            for l in g.links() {
+                let a = self.pinPlace(BlueprintPinRef(l.from, l.fromPin, true)), b = self.pinPlace(BlueprintPinRef(l.to, l.toPin, false));
+                let d = BlueprintGeometry::curveDistance(a, b, BlueprintGeometry::tangentOf(a, b, self._zoom), at);
+                if d <= closest {
+                    closest = d;
+                    found = (l)?;
+                }
+            }
+        }
+
+        found
+    }
+
+    /**
+     * @returns: the pin the link dragged would go to at an absolute position: the pin under it, or the first one of the node
+     * under it taking the link, none over no node, or over one that does not take it
+     * */
+    fn targetUnder(self, at: vec2)-> (BlueprintPinRef)? {
+        if let Ok(i) = self.frameUnder(at) {
+            if let Ok(p) = self.pinUnder(i, at) { return (p)?; }
+
+            if let Ok(g) = self._graph {
+                let f = self._frames[i];
+                for p in (if self._fixed.output { f.kind.inputs } else { f.kind.outputs }) {
+                    let to = BlueprintPinRef(f.node, p.name, !self._fixed.output);
+                    if g.refusal(self._fixed, to) == "" { return (to)?; }
+                }
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the absolute position of a position relative to the margin box of the canvas
+     * */
+    fn absoluteOf(self, pos: vec2)-> vec2 {
+        self._absoluteFullPosition + pos * self._absoluteFullSize
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ==================================          MOUSE EVENTS          ==================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    pub over isFocusableLeftClick(self)-> bool { true }
+
+    pub over isFocusableRightClick(self)-> bool { true }
+
+    pub over isFocusableMiddleClick(self)-> bool { true }
+
+    pub over isFocusableByKeyboard(self)-> bool { true }
+
+    pub over onHover(mut self, pos: vec2)-> dmut (&Widget)? {
+        self:.setHover(true);
+        let at = self.absoluteOf(pos);
+        self._cursor = at;
+        if self._use == BlueprintField::SEARCH && self._palette:.point(at) { return (alias self)?; }
+
+        let hovered = if self.frameUnder(at).hasValue { none } else { self.linkUnder(at) };
+        self:.hoverLink(hovered);
+        (alias self)?
+    }
+
+    pub over onLoseHoverFocus(mut self) {
+        self:.setHover(false);
+        self:.hoverLink(none);
+    }
+
+    /**
+     * Mark the link under the cursor
+     * */
+    fn hoverLink(mut self, link: (BlueprintLink)?) {
+        let same = if let Ok(l) = link { isLink(self._hovered, l) } else { !self._hovered.hasValue };
+        if same { return; }
+
+        self._hovered = link;
+        self:.drawBack();
+    }
+
+    pub over onClick(mut self, pos: vec2, button: u8)-> dmut (&Widget)? {
+        let at = self.absoluteOf(pos);
+        if self._use != BlueprintField::NONE {
+            if isInside(at, self._fieldPos, self._fieldSize) {
+                if let Ok(dmut i) = alias self._input { return i:.onClick((at - self._fieldPos) / self._fieldSize, button); }
+            }
+
+            if self._use == BlueprintField::SEARCH {
+                if self._palette:.point(at) {
+                    self:.addChosen();
+                    return (alias self)?;
+                }
+
+                if isInside(at, self._palettePos, BlueprintPalette::size()) { return alias self._input; }
+            }
+
+            self:.endField(true);
+        }
+
+        self:.stopDrag();
+        self._pressed = at;
+        self._cursor = at;
+        self._before = self.state();
+        self._originBefore = self._origin;
+        if button != SDL_BUTTON_LEFT {
+            self._drag = BlueprintDrag::PAN;
+            return (alias self)?;
+        }
+
+        let mods = SDL_GetModState();
+        if let Ok(i) = self.frameUnder(at) {
+            return alias self:.pressFrame(i, at, mods);
+        }
+
+        if let Ok(l) = self.linkUnder(at) {
+            self:.select([]);
+            self._selectedLink = (l)?;
+            self._grabbed = (l)?;
+
+            // the closest end is dragged, the other one stays
+            let from = BlueprintPinRef(l.from, l.fromPin, true), to = BlueprintPinRef(l.to, l.toPin, false);
+            self._fixed = if self.pinPlace(from).distance(at) < self.pinPlace(to).distance(at) { to } else { from };
+            self._drag = BlueprintDrag::LINK;
+            self:.drawBack();
+            return (alias self)?;
+        }
+
+        self._selectedBefore = if (mods & SDL_KMOD_SHIFT) != 0u16 { self._selected } else { [] };
+        self:.select(self._selectedBefore);
+        self._drag = BlueprintDrag::MARQUEE;
+        (alias self)?
+    }
+
+    /**
+     * The left button pressed a node: one of its pins, one of its values, or the node itself
+     * */
+    fn pressFrame(mut self, index: usize, at: vec2, mods: SDL_Keymod)-> dmut (&Widget)? {
+        let id = self._frames[index].node;
+        if let Ok(p) = self.pinUnder(index, at) {
+            self._fixed = p;
+            self._grabbed = none;
+            self._drag = BlueprintDrag::LINK;
+            if (mods & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0u16 && !p.output {
+                if let Ok(g) = self._graph {
+                    for l in g.linksOf(p) {
+                        self._grabbed = (l)?;
+                        self._fixed = BlueprintPinRef(l.from, l.fromPin, true);
+                    }
+                }
+            }
+
+            return (alias self)?;
+        }
+
+        if let Ok(row) = self.fieldUnder(index, at) {
+            self:.select(copy [id]);
+            return alias self:.pressField(index, row);
+        }
+
+        let shift = (mods & SDL_KMOD_SHIFT) != 0u16, within = Blueprint::isIn(id, self._selected);
+        self:.raise(index);
+        if shift && within {
+            let mut rest: [u32] = [];
+            for s in self._selected if s != id { rest ~= [s]; }
+            self:.select(rest);
+            return (alias self)?;
+        }
+
+        if shift { self:.select(self._selected ~ [id]); } else if !within { self:.select(copy [id]); }
+        self._places = [];
+        for n in self._before.nodes if Blueprint::isIn(n.id, self._selected) { self._places ~= [(n.id, n.pos)]; }
+        self._drag = BlueprintDrag::NODES;
+        (alias self)?
+    }
+
+    /**
+     * The left button pressed the value of an input: the next choice is taken, or the value is typed
+     * */
+    fn pressField(mut self, index: usize, row: usize)-> dmut (&Widget)? {
+        let id = self._frames[index].node, pin = self._frames[index].kind.inputs[row].name;
+        let type = self._frames[index].typeOf(false, row);
+        let value = if let Ok(g) = self._graph { g.valueOf(id, pin) } else { "" };
+        if type.choices.len != 0us {
+            let mut next = type.choices[0];
+            for i, c in type.choices if c == value { next = type.choices[(i + 1us) % type.choices.len]; }
+            self:.setValue(id, pin, next);
+            return (alias self)?;
+        }
+
+        self._edited = BlueprintPinRef(id, pin, false);
+        self:.openField(BlueprintField::VALUE, value);
+        alias self._input
+    }
+
+    /**
+     * Put a node over the others
+     * */
+    fn raise(mut self, index: usize) {
+        if index + 1us == self._frames.len { return; }
+
+        let dmut res: [&BlueprintFrame] = [];
+        for i, dmut f in alias self._frames if i != index { res ~= [alias f]; }
+        res ~= [alias self._frames[index]];
+        self._frames = alias res;
+        self:.placeParts();
+    }
+
+    pub over onDoubleClick(mut self, pos: vec2)-> dmut (&Widget)? {
+        let at = self.absoluteOf(pos);
+        self:.stopDrag();
+        if self._use == BlueprintField::NONE && !self.frameUnder(at).hasValue && !self.linkUnder(at).hasValue {
+            self:.openPalette(at, none);
+        }
+
+        (alias self)?
+    }
+
+    pub over onSliding(mut self, pos: vec2, _: vec2, _: u8) {
+        if self._drag == BlueprintDrag::NONE { return; }
+
+        self._cursor = self.absoluteOf(pos);
+        if !self._moved {
+            if self._cursor.distance(self._pressed) < DRAG_DISTANCE { return; }
+
+            self._moved = true;
+            if self._drag == BlueprintDrag::LINK { self:.detachGrabbed(); }
+        }
+
+        match self._drag {
+            BlueprintDrag::PAN => {
+                self._origin = self._originBefore + self._cursor - self._pressed;
+                self:.placeParts();
+            }
+            BlueprintDrag::NODES => {
+                let by = (self._cursor - self._pressed) / self._zoom;
+                if let Ok(dmut g) = alias self._graph {
+                    for p in self._places { g:.moveNode(p._0, BlueprintGeometry::snapped(p._1 + by)); }
+                }
+
+                self:.placeParts();
+            }
+            BlueprintDrag::LINK => {
+                self:.hintLink();
+                self:.drawFront();
+            }
+            BlueprintDrag::MARQUEE => { self:.dragMarquee(); }
+            _ => {}
+        }
+    }
+
+    pub over onClickEnd(mut self, button: u8)-> dmut (&Widget)? {
+        let drag = self._drag, moved = self._moved, before = self._before;
+        if drag == BlueprintDrag::NONE { return (alias self)?; }
+
+        if drag == BlueprintDrag::LINK && moved {
+            self:.dropLink(before);
+            return (alias self)?;
+        }
+
+        self:.endDrag();
+        if drag == BlueprintDrag::NODES && moved {
+            let mut same = true;
+            if let Ok(g) = self._graph {
+                for p in self._places { if let Ok(n) = g.nodeOf(p._0) && n.pos != p._1 { same = false; } }
+            }
+
+            if !same { self:.changed(before); }
+        } else if drag == BlueprintDrag::PAN && !moved && button == SDL_BUTTON_RIGHT {
+            self:.openPalette(self._cursor, none);
+        }
+
+        (alias self)?
+    }
+
+    pub over onScroll(mut self, pos: vec2, _: i32, amountY: i32)-> bool {
+        let at = self.absoluteOf(pos);
+        if self._use == BlueprintField::SEARCH && isInside(at, self._palettePos, BlueprintPalette::size()) {
+            self._palette:.step(if amountY > 0 { -1 } else { 1 });
+            return true;
+        }
+
+        if amountY == 0 { return false; }
+
+        // the place under the cursor stays under it
+        let place = self.toCanvas(at);
+        let zoom = clamp(self._zoom * pow(ZOOM_NOTCH, cast!f32(amountY)), ZOOM_LEAST, ZOOM_MOST);
+        self:.setZoom(zoom);
+        self._origin = at - self._absolutePosition - place * self._zoom;
+        self:.placeParts();
+        true
+    }
+
+    pub over onLoseFocus(mut self) {
+        self:.stopDrag();
+    }
+
+    /**
+     * Take the link dragged off the blueprint, until it is released
+     * */
+    fn detachGrabbed(mut self) {
+        if let Ok(l) = self._grabbed {
+            if let Ok(dmut g) = alias self._graph {
+                g:.disconnect(l);
+                for dmut f in alias self._frames { f:.read(g); }
+            }
+
+            self._selectedLink = none;
+            self:.drawBack();
+        }
+    }
+
+    /**
+     * Tell why the pin under the cursor does not take the link dragged
+     * */
+    fn hintLink(mut self) {
+        let mut refused: [c8] = "";
+        if let Ok(i) = self.frameUnder(self._cursor) {
+            if let Ok(p) = self.pinUnder(i, self._cursor) {
+                if let Ok(g) = self._graph { refused = g.refusal(self._fixed, p); }
+            }
+        }
+
+        if refused == "" {
+            self._hint:.hide();
+            return;
+        }
+
+        self._hint:.setText(refused);
+        self._hint:.show();
+        let width = 16.0f + self._hint.getTextSize().x;
+        self:.placeChild(alias self._hint, self._cursor + makeVec2(16.0f, 12.0f), makeVec2(width, 24.0f), self.topDepth() + 8u32);
+    }
+
+    /**
+     * Release the link dragged: on a pin or a node it is linked to it, on an empty place a new one opens the palette, and one
+     * that was linked is removed; the blueprint is left as it was where it is refused
+     * */
+    fn dropLink(mut self, before: BlueprintState) {
+        let at = self._cursor, fixed = self._fixed, grabbed = self._grabbed;
+        let target = self.targetUnder(at), empty = !self.frameUnder(at).hasValue;
+        self:.endDrag();
+
+        if let Ok(p) = target {
+            let mut linked = false;
+            if let Ok(dmut g) = alias self._graph { linked = g:.connect(fixed, p); }
+            if linked {
+                // a link put back where it was changes nothing
+                let same = if let Ok(l) = grabbed { self.isLinked(l) } else { false };
+                if same { self:.putBack(before); } else { self:.changed(before); }
+                return;
+            }
+        } else if empty {
+            if grabbed.hasValue { self:.changed(before); } else { self:.openPalette(at, (fixed)?); }
+            return;
+        }
+
+        self:.putBack(before);
+    }
+
+    /**
+     * @returns: true iif a link is in the blueprint
+     * */
+    fn isLinked(self, link: BlueprintLink)-> bool {
+        if let Ok(g) = self._graph { for l in g.links() if Blueprint::sameLink(l, link) { return true; } }
+        false
+    }
+
+    /**
+     * Take the blueprint back as it was before a drag, nothing being undone
+     * */
+    fn putBack(mut self, before: BlueprintState) {
+        if let Ok(dmut g) = alias self._graph { g:.restore(before); }
+        self:.refresh();
+    }
+
+    /**
+     * Select the nodes the rectangle dragged touches, with those selected before
+     * */
+    fn dragMarquee(mut self) {
+        let low = makeVec2(min(self._pressed.x, self._cursor.x), min(self._pressed.y, self._cursor.y));
+        let high = makeVec2(max(self._pressed.x, self._cursor.x), max(self._pressed.y, self._cursor.y));
+        self._marquee:.show();
+        self:.placeChild(alias self._marquee, low, high - low, self.topDepth() + 6u32);
+
+        let mut ids = self._selectedBefore;
+        for f in self._frames {
+            let pos = f.corner(), end = pos + BlueprintGeometry::sizeOf(f.kind) * self._zoom;
+            let touched = pos.x <= high.x && end.x >= low.x && pos.y <= high.y && end.y >= low.y;
+            if touched && !Blueprint::isIn(f.node, ids) { ids = ids ~ [f.node]; }
+        }
+
+        if ids != self._selected { self:.select(ids); }
+    }
+
+    /**
+     * The drag is over
+     * */
+    fn endDrag(mut self) {
+        self._drag = BlueprintDrag::NONE;
+        self._moved = false;
+        self._grabbed = none;
+        self._marquee:.hide();
+        self._hint:.hide();
+        self:.drawFront();
+    }
+
+    /**
+     * Give the drag up, the blueprint going back to what it was
+     * */
+    fn stopDrag(mut self) {
+        let drag = self._drag, moved = self._moved, before = self._before;
+        if drag == BlueprintDrag::NONE { return; }
+
+        self:.endDrag();
+        if moved && (drag == BlueprintDrag::NODES || drag == BlueprintDrag::LINK) { self:.putBack(before); }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          FIELD          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Open the palette of the nodes
+     * @params:
+     *    - at: the absolute position it is opened at, where the node chosen is added
+     *    - from: the pin the node chosen is linked to, the nodes that can be only being offered, none for every node
+     * */
+    fn openPalette(mut self, at: vec2, from: (BlueprintPinRef)?) {
+        if !self._graph.hasValue { return; }
+
+        self._addAt = at;
+        self._addFrom = from;
+        self._palettePos = at;
+        self._palette:.show();
+        self._palette:.setKinds(self.offered(""));
+        self:.openField(BlueprintField::SEARCH, "");
+        if let Ok(dmut i) = alias self._input { self._manager:.setFocus((alias i)?); }
+    }
+
+    /**
+     * @returns: the kinds the palette offers for a text searched
+     * */
+    fn offered(self, text: [c8])-> [BlueprintKind] {
+        let mut res: [BlueprintKind] = [];
+        if let Ok(g) = self._graph {
+            let library = g.library();
+            for k in library.matching(text) {
+                let taken = if let Ok(f) = self._addFrom {
+                    if let Ok(p) = g.pinOf(f) { library.pinTaking(k, p.type, f.output).hasValue } else { false }
+                } else { true };
+                if taken { res ~= [k]; }
+            }
+        }
+
+        res
+    }
+
+    /**
+     * Open the field over a value or in the palette, its text selected
+     * */
+    fn openField(mut self, use_: BlueprintField, text: [c8]) {
+        self._use = use_;
+        if let Ok(dmut i) = alias self._input {
+            i.cancelled = false;
+            i.validated = false;
+            i:.setClasses(copy [if use_ == BlueprintField::VALUE { "blueprint-edit" } else { "blueprint-search" }]);
+            i:.setText(text, moveCursor-> true);
+            i:.show();
+        }
+
+        self:.placeField();
+    }
+
+    /**
+     * The field is done with: the value typed is given to its input, or the node chosen in the palette is added
+     * @params:
+     *    - taken: false to drop what was typed
+     * */
+    fn endField(mut self, taken: bool) {
+        let text = if let Ok(i) = self._input { i.getText() } else { "" };
+        let use_ = self._use, edited = self._edited;
+        self:.closeField();
+        if use_ == BlueprintField::VALUE && taken { self:.setValue(edited.node, edited.pin, text); }
+    }
+
+    fn closeField(mut self) {
+        self._use = BlueprintField::NONE;
+        self._palette:.hide();
+        if let Ok(dmut i) = alias self._input { i:.hide(); }
+    }
+
+    /**
+     * The field lost the focus
+     * */
+    fn onTyped(mut self, _: [c8]) {
+        if self._use == BlueprintField::NONE { return; }
+
+        let mut cancelled = false, mut validated = false;
+        if let Ok(i) = self._input {
+            cancelled = i.cancelled;
+            validated = i.validated;
+        }
+
+        if self._use == BlueprintField::SEARCH && validated { self:.addChosen(); } else { self:.endField(!cancelled); }
+    }
+
+    /**
+     * Up or Down was pressed in the field
+     * */
+    fn onStep(mut self, by: i32) {
+        if self._use == BlueprintField::SEARCH { self._palette:.step(by); }
+    }
+
+    /**
+     * The text searched changed
+     * */
+    fn onSearched(mut self, text: [c8]) {
+        if self._use == BlueprintField::SEARCH { self._palette:.setKinds(self.offered(text)); }
+    }
+
+    /**
+     * Add a node of the current kind of the palette, linked to the pin the palette was opened from
+     * */
+    fn addChosen(mut self) {
+        let chosen = self._palette.current(), from = self._addFrom;
+        let before = self.state(), at = self.toCanvas(self._addAt);
+        self:.closeField();
+
+        let mut added = 0u32;
+        if let Ok(k) = chosen {
+            if let Ok(dmut g) = alias self._graph {
+                let mut pos = at, mut to: (BlueprintPinRef)? = none;
+                if let Ok(f) = from {
+                    if let Ok(p) = g.pinOf(f) {
+                        if let Ok(q) = g.library().pinTaking(k, p.type, f.output) {
+                            // the pin linked is where the link was released
+                            pos = at - BlueprintGeometry::pinAt(k, !f.output, pinRow(if f.output { k.inputs } else { k.outputs }, q.name));
+                            to = (BlueprintPinRef(0u32, q.name, !f.output))?;
+                        }
+                    }
+                }
+
+                {
+                    added = g:.addNode(k.name, BlueprintGeometry::snapped(pos));
+                } catch {
+                    err => { log::error #("Blueprint", "Failed to add a node", err); }
+                }
+
+                if let Ok(t) = to {
+                    if let Ok(f) = from { g:.connect(f, BlueprintPinRef(added, t.pin, t.output)); }
+                }
+            }
+        }
+
+        if added != 0u32 {
+            self:.changed(before);
+            self:.select(copy [added]);
+        }
+    }
+
+    /**
+     * Give a value to an input
+     * */
+    fn setValue(mut self, id: u32, pin: [c8], value: [c8]) {
+        let before = self.state();
+        if let Ok(dmut g) = alias self._graph {
+            if g.valueOf(id, pin) == value { return; }
+            g:.setValue(id, pin, value);
+        }
+
+        self:.changed(before);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          KEYS          =======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    pub over onKeyPressed(mut self, key: SDL_Keycode, mods: SDL_Keymod)-> bool {
+        if (mods & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0u16 {
+            let shift = (mods & SDL_KMOD_SHIFT) != 0u16;
+            self:.stopDrag();
+            if key == SDLK_Z { if shift { self:.redo(); } else { self:.undo(); } }
+            else if key == SDLK_Y { self:.redo(); }
+            else if key == SDLK_C { self:.copySelected(); }
+            else if key == SDLK_X { self:.copySelected(); self:.removeSelected(); }
+            else if key == SDLK_V { self:.paste(); }
+            else if key == SDLK_D { self:.copySelected(); self:.paste(); }
+            else if key == SDLK_A { self:.selectAll(); }
+            else { return false; }
+
+            return true;
+        }
+
+        if key == SDLK_ESCAPE && self._drag != BlueprintDrag::NONE { self:.stopDrag(); }
+        else if key == SDLK_DELETE || key == SDLK_BACKSPACE { self:.stopDrag(); self:.removeSelected(); }
+        else if key == SDLK_HOME { self:.showAll(); }
+        else { return false; }
+
+        true
+    }
+
+    fn selectAll(mut self) {
+        let mut ids: [u32] = [];
+        for f in self._frames { ids ~= [f.node]; }
+        self:.select(ids);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          SIGNALS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the signal emitted when the user changed the blueprint
+     * */
+    pub fn edited(mut self)-> dmut &Signal!{()} {
+        if let Ok(dmut s) = alias self._editSignal { return alias s; }
+
+        let dmut s = copy Signal!{()} ();
+        self._editSignal = (alias s)?;
+        alias s
+    }
+
+    /**
+     * @returns: the signal emitted when the selection changes, with the id of the node selected alone, 0 for none or several
+     * */
+    pub fn selected(mut self)-> dmut &Signal!{u32} {
+        if let Ok(dmut s) = alias self._selectSignal { return alias s; }
+
+        let dmut s = copy Signal!{u32} ();
+        self._selectSignal = (alias s)?;
+        alias s
+    }
+
+    impl Disposable {
+        pub over dispose(mut self) {
+            self._use = BlueprintField::NONE;
+            if let Ok(dmut b) = alias self._back { b:.dispose(); }
+            if let Ok(dmut f) = alias self._front { f:.dispose(); }
+            self._back = none;
+            self._front = none;
+            self.__super__:.dispose();
+            if let Ok(dmut s) = alias self._editSignal { s:.clear(); }
+            if let Ok(dmut s) = alias self._selectSignal { s:.clear(); }
+        }
+    }
+}
+
+/**
+ * The canvases of the blueprints in a .gui file
+ * */
+@companion
+pub mod BlueprintView {
+
+    /**
+     * @returns: the schema of the canvases
+     * */
+    #[widgetSchema]
+    pub fn schema()-> &WidgetSchema {
+        copy WidgetSchema("BlueprintView",
+                          |dmut m, id|-> dmut &Widget => copy BlueprintView(alias m, id),
+                          signals-> copy [copy Emitter!{&BlueprintView, ()}("on-edit", |dmut v|-> dmut &Signal!{()} => alias v:.edited()),
+                                          copy Emitter!{&BlueprintView, u32}("on-select", |dmut v|-> dmut &Signal!{u32} => alias v:.selected())],
+                          states-> copy ["hover", "focus"],
+                          parts-> copy ["grid", "node", "title", "pin", "field", "marquee", "hint", "palette", "entry"],
+                          partStates-> copy ["node" => copy ["selected", "error"], "entry" => copy ["selected"]])
+    }
+
+}
+
+/**
+ * @returns: the index of a pin among those of a side, 0 when it is not there
+ * */
+fn pinRow(pins: [BlueprintPin], name: [c8])-> usize {
+    for i, p in pins if p.name == name { return i; }
+    0us
+}
+
+/**
+ * @returns: true iif a link is the one of an option
+ * */
+fn isLink(some: (BlueprintLink)?, link: BlueprintLink)-> bool {
+    if let Ok(l) = some { return Blueprint::sameLink(l, link); }
+    false
+}
+
+/**
+ * @returns: true iif a point is in a rectangle
+ * */
+fn isInside(at: vec2, pos: vec2, size: vec2)-> bool {
+    at.x >= pos.x && at.x <= pos.x + size.x && at.y >= pos.y && at.y <= pos.y + size.y
+}
