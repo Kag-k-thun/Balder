@@ -1,0 +1,408 @@
+in scene_flow;
+
+use balder::core::error;
+use balder::core::application::window;
+use balder::game::{project, requests, scene_loading};
+use balder::game::scene_flow::{flow_step, scene_building};
+use balder::interface::widget::range::progress;
+use balder::scene;
+use balder::scene::description;
+use balder::scene::description::node_description;
+use balder::scene::node;
+use balder::scene::node::node3D;
+use balder::scene::node::node3D::{camera, hud_layer};
+
+use std::time;
+
+pub mod ::flow_step;
+pub mod ::scene_building;
+
+/**
+ * The scenes a game plays, one after the other: what the game asks for (changeScene, addScene, removeScene) made by the
+ * program running it, the runtime or the play mode of the editor, which updates it
+ * @info:
+ * The files of a scene are read in the background (SceneLoading), one scene at a time, then its nodes are built by the
+ * thread updating the flow (SceneBuilding).
+ *
+ * With a loading screen (Project.loadingScreen), a scene asked for is announced at once: the layer covers the image, the
+ * game played waits (see Scene::held), and the nodes are built a few at each update, the layer drawn meanwhile; its
+ * ProgressBar `progress` tells how far it is. Without one, the game played goes on until the files are read, and the
+ * nodes are built at once.
+ *
+ * The nodes under the root of the scene marked persistent stay (see SceneBuilding::keep).
+ * @example:
+ * ```
+ * let dmut flow = copy SceneFlow(alias window, alias scene, project);
+ * flow:.change("main");
+ * // at each update
+ * if flow:.update() == FlowStep::FAILED { log::error #("Game", flow.message); }
+ * // … before the library of the game is closed
+ * flow:.close();
+ * ```
+ * */
+pub class SceneFlow {
+
+    // The window drawing the scene, no frame drawn while its nodes change
+    let dmut _window: &Window;
+
+    // The scene the nodes of the scenes are built in
+    let dmut _scene: &Scene;
+
+    // The project naming the scenes
+    let _project: &Project;
+
+    // The reading of the next scene, those waiting for it, and those given up whose thread still runs
+    let dmut _loading: (&SceneLoading)? = none;
+    let dmut _waiting: [&SceneLoading] = [];
+    let dmut _abandoned: [&SceneLoading] = [];
+
+    // The building of the scene read
+    let dmut _building: (&SceneBuilding)? = none;
+
+    // The loading screen, while it is drawn
+    let dmut _screen: (&HudLayer)? = none;
+
+    // The scenes added, their names being those of the nodes holding them
+    let mut _parts: [[c8]] = [];
+
+    // What the last step has to tell: the scene played or added, or why one is not
+    let mut _message: [c8] = "";
+
+    /**
+     * @params:
+     *    - window: the window drawing the scene
+     *    - scene: the scene the nodes are built in
+     *    - project: the project naming the scenes, its loading screen covering them as they are loaded
+     * */
+    pub self (dmut window: &Window, dmut scene: &Scene, project: &Project)
+        with _window = alias window
+        , _scene = alias scene
+        , _project = project
+    {}
+
+    /**
+     * @returns: what the last step has to tell: the scene played or added, or why one is not
+     * */
+    @field
+    pub fn message(self)-> [c8] {
+        self._message
+    }
+
+    /**
+     * @returns: true iif a scene is read or built
+     * */
+    @field
+    pub fn isBusy(self)-> bool {
+        self._loading.hasValue || self._building.hasValue
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          SCENES          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Load a scene of the project to play it in place of the one played, the scenes being loaded given up (see changeScene)
+     * @returns: false when the project has no scene of that name, the one played staying
+     * */
+    pub fn change(mut self, name: [c8])-> bool {
+        let path = if let Ok(p) = self._project.scenePath(name) { p } else {
+            self._message = SceneFlow::unknownScene(self._project, name);
+            return false;
+        };
+
+        self:.giveUp();
+        self:.showScreen();
+        self:.load(name, path, false);
+        true
+    }
+
+    /**
+     * Load a scene of the project to add it to the one played (see addScene), nothing done when it is added already
+     * @returns: false when the project has no scene of that name
+     * */
+    pub fn add(mut self, name: [c8])-> bool {
+        let path = if let Ok(p) = self._project.scenePath(name) { p } else {
+            self._message = SceneFlow::unknownScene(self._project, name);
+            return false;
+        };
+
+        if name in self._parts { return true; }
+        self._parts ~= [name];
+        self:.load(name, path, true);
+        true
+    }
+
+    /**
+     * Remove a scene added, or stop loading it (see removeScene)
+     * */
+    pub fn remove(mut self, name: [c8]) {
+        if name !in self._parts { return; }
+
+        self._parts = copy [p for p in self._parts if p != name];
+        let dmut waiting: [&SceneLoading] = [];
+        for dmut w in alias self._waiting if !w.added || w.name != name { waiting ~= [alias w]; }
+        self._waiting = alias waiting;
+
+        if let Ok(dmut l) = alias self._loading && (l.added && l.name == name) { self:.abandon(); }
+        if let Ok(b) = self._building && (b.added && b.name == name) { self._building = none; }
+
+        let dmut root = alias self._scene:.getRootNode();
+        if let Ok(dmut n) = alias root:.getChilds()[name] {
+            self._window:.lockFrame();
+            n:.dispose();
+            self._window:.unlockFrame();
+        }
+    }
+
+    /**
+     * Run the requests of the game, and go on with the scene loaded
+     * @returns: what was done, told by message
+     * @info: called at each update of the program running the game, by the thread ticking the scene, never inside a tick
+     * */
+    pub fn update(mut self)-> FlowStep {
+        let dmut left: [&SceneLoading] = [];
+        for dmut a in alias self._abandoned {
+            if a:.isFinished() { a:.join(); } else { left ~= [alias a]; }
+        }
+
+        self._abandoned = alias left;
+
+        let mut known = true;
+        if let Ok(name) = takeSceneRequest() { known = self:.change(name); }
+        for r in takePartRequests() {
+            if r._1 { known = self:.add(r._0) && known; } else { self:.remove(r._0); }
+        }
+
+        if !known { return FlowStep::FAILED; }
+        if self._building.hasValue { return self:.build(); }
+        self:.read()
+    }
+
+    /**
+     * Give up the scenes being loaded, wait for their threads, and drop the nodes of the scene, those persistent included,
+     * so that none of a class of the library of the game outlives it (see GameLibrary)
+     * */
+    pub fn close(mut self) {
+        self:.cancel();
+        self._window:.lockFrame();
+        SceneBuilding::drop(alias self._scene, persistent-> true);
+        self._window:.unlockFrame();
+    }
+
+    /**
+     * Give up the scenes being loaded, and wait for their threads, the nodes of the scene staying as they are
+     * */
+    pub fn cancel(mut self) {
+        self:.giveUp();
+        self:.hideScreen();
+        for dmut a in alias self._abandoned { a:.join(); }
+        self._abandoned = [];
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          STEPS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Read the files of a scene in the background, once those before it are built
+     * */
+    fn load(mut self, name: [c8], path: [c8], added: bool) {
+        self._waiting ~= [copy SceneLoading(name, path, added)];
+        self:.next();
+    }
+
+    /**
+     * Start the reading of the next scene waiting, when none is read or built
+     * */
+    fn next(mut self) {
+        if self.isBusy || self._waiting.len == 0us { return; }
+
+        let dmut l = alias self._waiting[0];
+        self._waiting = alias self._waiting[1us .. $];
+        l:.start();
+        self._loading = (alias l)?;
+    }
+
+    /**
+     * Follow the reading of a scene, and start building it once it is read
+     * */
+    fn read(mut self)-> FlowStep {
+        let dmut l = if let Ok(dmut l) = alias self._loading { alias l } else { return FlowStep::IDLE; };
+        if !l:.isFinished() {
+            // the files are the first half of the work, building the nodes the other
+            self:.showProgress(l:.progress() / 2.0f);
+            return FlowStep::LOADING;
+        }
+
+        l:.join();
+        self._loading = none;
+        let description = if let Ok(d) = l:.description() { d } else {
+            return self:.failed(l.name, l.added, l:.failure());
+        };
+
+        // the scenes added go with the scene played, those asked for since being the ones waiting
+        if !l.added { self._parts = copy [w.name for w in self._waiting]; }
+        self._window:.lockFrame();
+        let dmut b = copy SceneBuilding(alias self._scene, l.name, description, l.added);
+        self._window:.unlockFrame();
+        self._building = (alias b)?;
+        self:.build()
+    }
+
+    /**
+     * Build the next nodes of the scene read: for a while at each update behind a loading screen and for a scene added, all
+     * of them otherwise
+     * */
+    fn build(mut self)-> FlowStep {
+        let dmut b = if let Ok(dmut b) = alias self._building { alias b } else { return FlowStep::IDLE; };
+        let sliced = b.added || self._screen.hasValue;
+        let start = Instant::now();
+        self._window:.lockFrame();
+        {
+            while !b.isFinished {
+                b:.next();
+                if sliced && (Instant::now() - start).allMillis >= SceneFlow::SLICE { break; }
+            }
+        } catch {
+            err: &BalderError => {
+                self._window:.unlockFrame();
+                self._building = none;
+                return self:.failed(b.name, b.added, err.msg);
+            }
+        }
+
+        self._window:.unlockFrame();
+        if !b.isFinished {
+            self:.showProgress(0.5f + b.progress / 2.0f);
+            return FlowStep::LOADING;
+        }
+
+        self._building = none;
+        if !b.added { self:.hideScreen(); }
+        self._message = if b.added { f"Added the scene '${b.name}'" } else { f"Playing the scene '${b.name}'" };
+        self:.next();
+        if b.added { FlowStep::ADDED } else { FlowStep::CHANGED }
+    }
+
+    /**
+     * Tell why a scene is not loaded, the game going on with the nodes it has
+     * */
+    fn failed(mut self, name: [c8], added: bool, why: [c8])-> FlowStep {
+        self._message = f"The scene '${name}' cannot be loaded: ${why}";
+        if added { self:.remove(name); } else { self:.hideScreen(); }
+        self:.next();
+        FlowStep::FAILED
+    }
+
+    /**
+     * Give up the scenes waiting, the one read and the one built
+     * */
+    fn giveUp(mut self) {
+        if let Ok(b) = self._building && b.added { self:.remove(b.name); }
+        self._waiting = [];
+        self._building = none;
+        self:.abandon();
+
+        let children = (alias self._scene:.getRootNode()):.getChilds();
+        self._parts = copy [p for p in self._parts if children[p].hasValue];
+    }
+
+    /**
+     * Give up the scene read, its thread ending by itself
+     * */
+    fn abandon(mut self) {
+        if let Ok(dmut l) = alias self._loading {
+            l:.cancel();
+            self._abandoned ~= [alias l];
+        }
+
+        self._loading = none;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =================================          LOADING SCREEN          =================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Cover the scene with the loading screen of the project, the game waiting, when the project has one
+     * */
+    fn showScreen(mut self) {
+        let file = self._project.loadingScreen;
+        if self._screen.hasValue || file.len == 0us { return; }
+
+        self._window:.lockFrame();
+        let dmut screen = copy HudLayer(SceneFlow::SCREEN, alias self._scene:.getRootNode());
+        screen.file = file;
+        self._window:.unlockFrame();
+
+        self._screen = (alias screen)?;
+        self._scene.held = true;
+        self._scene.capturesMouse = false;
+    }
+
+    /**
+     * Take the loading screen away, the game going on
+     * */
+    fn hideScreen(mut self) {
+        if let Ok(dmut s) = alias self._screen {
+            self._window:.lockFrame();
+            s:.dispose();
+            self._window:.unlockFrame();
+        }
+
+        self._screen = none;
+        self._scene.held = false;
+    }
+
+    /**
+     * Tell how far the scene is in the bar of the loading screen
+     * @params:
+     *    - part: from 0 to 1
+     * */
+    fn showProgress(mut self, part: f32) {
+        if let Ok(dmut s) = alias self._screen {
+            if let Ok(dmut bar: &ProgressBar) = s:.find("progress") { bar:.setValue(part); }
+        }
+    }
+
+}
+
+/**
+ * What the flow is made with
+ * */
+@companion
+pub mod SceneFlow {
+
+    /**
+     * The name of the layer of the loading screen, reserved (see isReservedName)
+     * */
+    pub def SCREEN = "__loading__";
+
+    /**
+     * How long an update builds nodes for, in milliseconds, the node started being finished
+     * */
+    pub def SLICE = 8u64;
+
+    /**
+     * @returns: the message of a scene the project does not have, naming the scenes it has
+     * */
+    pub fn unknownScene(project: &Project, name: [c8])-> [c8] {
+        let mut names = "";
+        for s in project.scenes { names ~= (if names.len == 0us { "" } else { ", " }) ~ s._0; }
+
+        f"The project has no scene '${name}', its scenes being: ${names}"
+    }
+
+}

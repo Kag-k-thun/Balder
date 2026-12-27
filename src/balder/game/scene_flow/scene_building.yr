@@ -1,0 +1,264 @@
+in scene_building;
+
+use balder::core::error;
+use balder::core::application::signal;
+use balder::scene::_;
+use balder::scene::actors::wiring;
+use balder::scene::asset::{assets, material_asset};
+use balder::scene::description;
+use balder::scene::description::{kind, node_description};
+use balder::scene::node;
+use balder::scene::node::node3D;
+use balder::scene::node::node3D::{camera, empty};
+use balder::scene::property::value;
+use balder::utils::log;
+
+use std::uuid;
+
+/**
+ * The building of a scene read, one node under its root after the other, in place of the nodes of the scene played or beside
+ * them
+ * @info: a scene added is built while the game goes on: its actors come last and together, so that they tick once the
+ * scene is whole
+ * */
+pub class SceneBuilding {
+
+    // The scene the nodes are built in
+    let dmut _scene: &Scene;
+
+    // The name of the scene read in the project
+    pub let name: [c8];
+
+    // True for a scene added to the one played
+    pub let added: bool;
+
+    // The node the nodes are built under
+    let dmut _under: &Node;
+
+    // The nodes left to build one by one, then those built together at the end
+    let mut _nodes: [NodeDescription] = [];
+    let mut _last: [NodeDescription] = [];
+
+    // The nodes built, connected once they all are, and the number of those there were to build
+    let dmut _built: [&Node3D] = [];
+    let mut _done: usize = 0us;
+    let mut _finished: bool = false;
+
+    /**
+     * Start building a scene: the nodes played dropped but those persistent, which take the places of the nodes of their
+     * names, or a node made for the scene added
+     * @info: called between Window::lockFrame and unlockFrame, as next is
+     * @params:
+     *    - scene: the scene the nodes are built in
+     *    - name: the name of the scene read in the project
+     *    - description: what was read
+     *    - added: true for a scene added to the one played
+     * */
+    pub self (dmut scene: &Scene, name: [c8], description: &SceneDescription, added: bool)
+        with _scene = alias scene
+        , name = name
+        , added = added
+        , _under = alias scene:.getRootNode()
+    {
+        // a material the cache holds may be the one of a document opened in the editor
+        for m in description.materials {
+            Assets::registerFirst(alias copy MaterialAsset(m.path, m.name, config-> m.config, maps-> m.maps));
+        }
+
+        if added {
+            self._under = copy Empty3D(name, alias scene:.getRootNode());
+            for n in description.nodes {
+                if SceneBuilding::holdsActor(n) { self._last ~= [SceneBuilding::unwatched(n)]; }
+                else { self._nodes ~= [SceneBuilding::unwatched(n)]; }
+            }
+
+            return;
+        }
+
+        SceneBuilding::drop(alias scene, persistent-> false);
+        let dmut root = alias scene:.getRootNode();
+        for n in description.nodes {
+            if let Ok(dmut k: &Node3D) = alias root:.getChilds()[n.name] {
+                SceneBuilding::keep(alias k, n);
+                self._built ~= [alias k];
+                self._done += 1us;
+            } else {
+                self._nodes ~= [n];
+            }
+        }
+    }
+
+    /**
+     * @returns: true once every node is built
+     * */
+    @field
+    pub fn isFinished(self)-> bool {
+        self._finished
+    }
+
+    /**
+     * @returns: the part of the nodes built, from 0 to 1
+     * */
+    @field
+    pub fn progress(self)-> f32 {
+        let all = self._done + self._nodes.len + self._last.len;
+        if all == 0us { 1.0f } else { cast!f32(cast!u32(self._done)) / cast!f32(cast!u32(all)) }
+    }
+
+    /**
+     * Build the next node, or the last ones, then connect the signals of the nodes and choose a camera
+     * @throws:
+     *    - &BalderError: if a node cannot be built
+     * */
+    pub fn next(mut self)
+        throws BalderError
+    {
+        if self._nodes.len != 0us {
+            self:.build(self._nodes[0]);
+            self._nodes = self._nodes[1us .. $];
+            return;
+        }
+
+        for n in self._last { self:.build(n); }
+        self._last = [];
+        for e in connectActors(alias self._built, alias self._scene:.getRootNode(), alias self._scene:.getSlotEmitter()) {
+            log::warn #("Scene", e);
+        }
+
+        if !self.added && !self._scene:.getActiveCamera().hasValue {
+            if let Ok(dmut c) = alias SceneBuilding::firstCamera(alias self._under:.getChildrenInOrder()) {
+                self._scene:.setActiveCamera(alias c);
+            } else {
+                log::warn #("Game", f"The scene '${self.name}' has no camera, nothing draws it");
+            }
+        }
+
+        self._finished = true;
+    }
+
+    /**
+     * Build a node with those under it
+     * */
+    fn build(mut self, n: NodeDescription)
+        throws BalderError
+    {
+        self._built ~= [alias n.build(alias self._under)];
+        self._done += 1us;
+    }
+
+}
+
+/**
+ * What a change of scene does to the nodes
+ * */
+@companion
+pub mod SceneBuilding {
+
+    /**
+     * Drop the nodes under the root of a scene, those of the tools staying (see isReservedName)
+     * @params:
+     *    - persistent: true to drop the persistent nodes too, which are disconnected from the nodes dropped otherwise
+     * */
+    pub fn drop(dmut scene: &Scene, persistent: bool) {
+        scene.capturesMouse = false;
+        scene:.dropChanges();
+        SceneBuilding::dropUnder(alias scene:.getRootNode(), alias scene:.getSlotEmitter(), persistent);
+    }
+
+    /**
+     * Drop the nodes under the root of a tree (see drop)
+     * @params:
+     *    - box: the mailbox emitting the slots of the nodes, those persistent staying connected to the nodes under them
+     * */
+    pub fn dropUnder(dmut root: &Node, dmut box: &SlotEmitter, persistent: bool) {
+        let dmut dropped: [&Node] = [], dmut kept: [&Node3D] = [];
+        for dmut n in alias root:.getChildrenInOrder() if !isReservedName(n.name.file()) {
+            let mut stays = false;
+            if let dmut d: &Node3D = alias n {
+                if d.persistent && !persistent {
+                    kept ~= [alias d];
+                    stays = true;
+                }
+            }
+
+            if !stays { dropped ~= [alias n]; }
+        }
+
+        disconnectActors(alias kept, alias root);
+        for dmut n in alias dropped { n:.dispose(); }
+        for dmut k in alias kept { SceneBuilding::forgetOthers(alias k); }
+        connectActors(alias kept, alias root, alias box);
+    }
+
+    /**
+     * Make a persistent node stand for a node of the scene coming, of its name: at its position and its rotation, with its
+     * id and its connections, those of the nodes under it too, by their names; everything else stays as the game left it
+     * @params:
+     *    - node: the persistent node
+     *    - n: the node of the scene coming
+     * */
+    pub fn keep(dmut node: &Node3D, n: NodeDescription) {
+        node.position = n.value("position").vector;
+        node.rotation = n.value("rotation").vector;
+        SceneBuilding::name(alias node, n);
+    }
+
+    /**
+     * Give a node the id and the connections of another one, and to the nodes under it those of the nodes of their names
+     * */
+    fn name(dmut node: &Node3D, n: NodeDescription) {
+        if !n.id.isNil() { node.guid = n.id; }
+        node.connections = n.connections;
+        for c in n.children {
+            if let Ok(dmut k: &Node3D) = alias node:.getChilds()[c.name] { SceneBuilding::name(alias k, c); }
+        }
+    }
+
+    /**
+     * Drop the connections of a node and of the nodes under it to nodes that are not under it
+     * */
+    fn forgetOthers(dmut node: &Node3D) {
+        let dmut under: [&Node] = [];
+        let dmut ids: [Uuid => ()] = copy [];
+        for n in node:.getAllNodes(ref under) {
+            if let d: &Node3D = n { ids[d.guid] = (); }
+        }
+
+        for dmut n in alias under {
+            if let dmut d: &Node3D = alias n { d.connections = copy [c for c in d.connections if c.target in ids]; }
+        }
+    }
+
+    /**
+     * @returns: true iif a node, or a node under it, is an actor
+     * */
+    fn holdsActor(n: NodeDescription)-> bool {
+        if n.kind == NodeKind::ACTOR { return true; }
+        for c in n.children if SceneBuilding::holdsActor(c) { return true; }
+        false
+    }
+
+    /**
+     * @returns: a node, its cameras and those under it not active: a scene added is seen through the camera of the one
+     * played
+     * */
+    fn unwatched(n: NodeDescription)-> NodeDescription {
+        let mut d = n;
+        if n.kind == NodeKind::CAMERA { d:.set("active", PropertyValue::flag(false)); }
+        d.children = copy [SceneBuilding::unwatched(c) for c in n.children];
+        d
+    }
+
+    /**
+     * @returns: the first camera among nodes and the nodes under them, depth first, none when there is none
+     * */
+    fn firstCamera(dmut nodes: [&Node])-> dmut (&Camera)? {
+        for dmut n in alias nodes {
+            if let dmut c: &Camera = alias n { return (alias c)?; }
+            if let Ok(dmut c) = alias SceneBuilding::firstCamera(alias n:.getChildrenInOrder()) { return (alias c)?; }
+        }
+
+        none
+    }
+
+}
