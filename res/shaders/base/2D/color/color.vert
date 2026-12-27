@@ -31,6 +31,10 @@ struct Object {
 
     // The standard deviation of the gaussian blurring the box, in CSS pixels, a sharp box when it is 0
     float blur;
+
+    // The sector of its centre the shape is cut to, its start clockwise from the top and its extent, in turns, the shape
+    // being whole when the extent is 0
+    vec2 sector;
 };
 
 layout (std430, set = 0, binding = 0) readonly buffer Objects {
@@ -57,6 +61,9 @@ layout (location = 5) flat out vec4 outRadii;
 
 // The standard deviation of the gaussian blurring the box, a sharp box when it is 0
 layout (location = 6) flat out float outBlur;
+
+// The sector the shape is cut to, its start clockwise from the top and its extent in turns, whole when the extent is 0
+layout (location = 7) flat out vec2 outSector;
 
 out gl_PerVertex {
     vec4 gl_Position;
@@ -90,4 +97,5 @@ void main () {
     outRatio = window.ratio;
     outRadii = world.radii;
     outBlur = world.blur;
+    outSector = world.sector;
 }
