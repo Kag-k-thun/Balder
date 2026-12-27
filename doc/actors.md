@@ -264,11 +264,14 @@ The nodes of Balder have signals too, connected in the same way, those of an act
 | sensor | `hit`, a body met | `SensorHit` |
 | body, character | `hit-by`, a sensor meeting it | `SensorHit` |
 | body, character | `contact-began`, `contact-stayed`, `contact-ended` | `&PhysicsBody3D` |
+| screen | `opened`, `closed` | none |
 
 A `SensorHit` tells the sensor, the body, the point, the normal and the direction (see *Sensors* in `doc/physics.md`). A
 signal of the class of one of these names hides it.
 
 ### `#[slot (name)]`, on a method: a slot
+
+The screens have slots of their own, `open` and `close` (see *The screens*), an actor over `GameScreen` too.
 
 A method taking the payload of the signals connected to it: `open (mut self)` takes the signals of no payload,
 `push (mut self, force: f32)` the signals of a number. A signal is connected to a slot only when the types match
@@ -291,8 +294,8 @@ output (`.target/game-build.log`).
 - **The tab of the actor**, opened by *Edit the actor…* in the inspector, shows its properties in the section of its class
   (or of their groups), edited and undone as any other. The elements of a list are numbered rows, with buttons moving one up or down and removing it, and
   *Add* under them. The inspector shows the properties too while the scene is played, or with several actors selected.
-- **Connections**: the *Signals* panel, a tool of the right rail, has the connections of the node selected, an actor, a body or a sensor. Choose a signal of the node, an
-  actor of the scene having a slot taking it, then the slot, and click *Connect*; pick a connection in the table and
+- **Connections**: the *Signals* panel, a tool of the right rail, has the connections of the node selected, an actor, a body, a sensor or a screen. Choose a signal of the node, an
+  actor or a screen of the scene having a slot taking it, then the slot, and click *Connect*; pick a connection in the table and
   click *Remove the connection* to remove it. Select the lever, choose `pressed`, the door, `open`: once the game
   builds the scene, pressing the lever opens the door. Each change is undone as the others (Ctrl+Z).
 
@@ -542,11 +545,48 @@ if let Ok(dmut hud: &HudLayer) = self:.getRoot():.find(Path("hud")) {
 }
 ```
 
-An `on-…` attribute names a slot of the program, which a layer has none of: a node listens to the signals of the widgets
-it finds (`button:.clicked():.connect(…)`). `shown` hides a layer and keeps its widgets. Several layers are drawn in the
+An `on-…` attribute names one of the slots every layer has, those of the screens (see below); for the rest, a node listens to
+the signals of the widgets it finds (`button:.clicked():.connect(…)`). A widget inside another one with an id is found by its
+path, `hud:.find("card-1/title")`. `shown` hides a layer and keeps its widgets. Several layers are drawn in the
 order they enter the scene, the last one over the others, and leave it with the nodes they are under.
 
 An export ships the file with what it and its sheets name: the files they import, their fonts and their images.
+
+### The screens
+
+A **screen** (`GameScreen`, *Add ▸ Screen* in the editor) is an interface layer opened over the scene and closed again: a
+title, a pause menu, its options, an inventory, a map. The screens opened are stacked: the last one is over the others and
+the only one taking the mouse, and closing it goes back to the one under it.
+
+| Property | Default | Meaning |
+|---|---|---|
+| `opened-by` | none | the input action opening it while no screen is open |
+| `closed-by` | none | the input action closing it while it is the last one opened, the same one or another |
+| `open-at-start` | `false` | open as the scene starts: a title |
+| `pauses` | `true` | the game waits while it is open, until it went out |
+| `covers` | `true` | the screens under it are hidden meanwhile |
+| `transition` | `fade` | `none`, `fade`, `from-left`, `from-right`, `from-top` or `from-bottom`, the other way round as it closes |
+| `transition-time` | `0.2` | in seconds |
+
+The buttons of a layer or of a screen need no code, its file naming the slots every layer has:
+
+```
+PushButton "Resume"   { on-click: screen::back; }
+PushButton "Options"  { on-click: screen::open("options"); }
+PushButton "Title"    { on-click: screen::change-scene("title"); }
+PushButton "Quit"     { on-click: screen::quit; }
+```
+
+`back` closes the screen, with those opened over it, `close-all` goes back to the game, and `open` takes the name of the node of
+the screen.
+
+- **The game paused.** The nodes are not ticked and the physics is not simulated, but for the open screens and the nodes under
+  them. A loading screen makes the game wait too (`Scene.held`), neither lifting what the other holds.
+- **The mouse** the scene captured is given back while a screen is open, and captured again once none is.
+- **Connections.** A screen has the slots `open` and `close` and the signals `opened` and `closed`, connected in the *Signals*
+  panel as those of an actor: `on-cleared: #<id of the screen> open;`.
+- **In code**, a class over `GameScreen` writes what it shows in `onOpened`, called before it is seen, and calls `close`.
+  `Scene.getScreens` is the stack: `named`, `last`, `back`, `closeAll`.
 
 ## Asking the runtime
 
