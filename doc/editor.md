@@ -163,7 +163,10 @@ stops the game first.
 The game played reads the input actions of the project (`[actions]`, installed as the editor opens it and again once its
 settings are saved), through the scene while the viewport has the focus: typing in a field of the inspector moves
 nothing. Its requests are run at the next update of the editor (`PlayBar::update`): `changeScene` stops the game, opens
-the scene named in its tab and plays it, `quitGame` stops it. Nothing is played while the game is exported.
+the scene named in its tab and plays it in the same run, `quitGame` stops it. Nothing is played while the game is exported.
+
+Play starts a run (`startRun`, see `doc/actors.md`), its seed told in the log: the one of the project settings (`[play] seed`),
+the same random choices being made each time, or a new one when it is empty. To play a run again, type the seed of its log.
 
 ### Live tuning
 
@@ -216,7 +219,7 @@ the changes of a scene are):
 
 | Tab | Holds |
 |---|---|
-| General | the name of the project, its main scene, the files the export ships as they are (`[export] include`, separated by commas), the archive, and the settings of the hulls the export decomposes |
+| General | the name of the project, its main scene, the files the export ships as they are (`[export] include`, separated by commas), the archive, the seed of the runs played from the editor (`[play] seed`, not read by the game exported), and the settings of the hulls the export decomposes |
 | Window | the title of the window, its width and its height as a share of the screen and a minimum in pixels (written only when they are changed, the other entries of `[window]` kept), resizable, and the resolution the scene renders at |
 | Input | the input actions, a row each with its bindings; *Add* and *Remove* an action, *Add a binding…* takes the next key (by its place on the keyboard), mouse button, notch of the wheel, gamepad button, or gamepad axis pushed past half its range as a binding of the action selected (Escape cancels), *Remove the last* drops its last binding, *Add a motion of the mouse…* binds the mouse moved one way; the dead zone, the sensitivity and the inversion of the action selected |
 
@@ -276,11 +279,12 @@ plays a game: it reads its `project.toml`, installs it, loads the library of the
 `library` the file names, else the shared target of its `gyllir.toml`), opens its window and plays its main scene in a
 Scene3D filling it (`engine:/config/game.gui`) at the resolution of `[render]`, its active camera, or its first camera,
 drawing it (`GameActivity`). A scene the game asks for (`changeScene`) is built at the next update in place of the one
-played, `quitGame` closes the window.
+played, `quitGame` closes the window. A run starts before the first scene, with the seed of `--seed`, or a new one.
 
 ```
 target/bin/balder-runtime --project path/to/game               # a project, its dev library, the engine in the current directory
 target/bin/balder-runtime --project path/to/game --scene level2 --engine-dir path/to/balder --library path/to/lib.so
+target/bin/balder-runtime --project path/to/game --seed 1234   # the same random choices each time
 export/my_game/my_game                                         # an exported game: the folder of the executable
 ```
 
