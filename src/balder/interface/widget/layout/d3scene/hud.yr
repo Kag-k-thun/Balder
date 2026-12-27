@@ -1,9 +1,9 @@
 in hud;
 
 use balder::core::{dispose, error};
-use balder::interface::style;
 use balder::interface::loader::registry::behaviors;
 use balder::interface::shape::view;
+use balder::interface::widget::layout::layer_view;
 use balder::interface::widget::layout::d3scene::layer_behavior;
 use balder::math::vector;
 use balder::scene::node::node3D::hud_layer;
@@ -16,31 +16,21 @@ use std::math;
 /**
  * The widget drawing an interface layer of a scene over its image (see HudLayer), created by the Scene3D drawing the
  * scene: it covers the image, its content covering it, and is transparent
- * @info:
- * It is the root of a layer of the style sheets (see StyleManager): the sheets of its file style it and what it holds
- * only, at the scale of the image. It takes the mouse over the widgets using it only (see takesMouse).
+ * @info: it takes the mouse over the widgets using it only (see takesMouse), and none of it for a layer previewed over a
+ * scene edited (see HudLayer.previewed)
  * */
 @final
-pub class SceneHud over Layout {
+pub class SceneHud over LayerView {
 
     // The node of the scene the widget draws
     let dmut _node: &HudLayer;
 
-    // The file of the node as it was loaded
+    // The file of the node as it was loaded, and how many times the node asked for it to be read again
     let mut _file: [c8] = "";
-
-    // The root widget of the file, none when it could not be loaded
-    let dmut _content: (&Widget)? = none;
-
-    // The scale of the pixels of the styles
-    let mut _scale: f32 = 1.0f;
+    let mut _version: u32 = 0u32;
 
     // True while the widgets are seen through the transition of a screen
     let mut _moving: bool = false;
-
-    // The position and the size of the content relative to the content box
-    let mut _contentPos: vec2 = vec2();
-    let mut _contentSize: vec2 = vec2();
 
     /**
      * @params:
@@ -48,12 +38,9 @@ pub class SceneHud over Layout {
      *    - node: the node of the scene to draw
      * */
     pub self (dmut manager: &WidgetManager, dmut node: &HudLayer)
-        with super(alias manager, "", "Hud")
+        with super(alias manager, "Hud", f"hud:${node.uid}")
         , _node = alias node
-    {
-        self._hasBackground = false;
-        self._hasBorder = false;
-    }
+    {}
 
     /*!
      * ====================================================================================================
@@ -72,22 +59,25 @@ pub class SceneHud over Layout {
     }
 
     /**
-     * Load the file of the node, an error being logged and nothing drawn when it cannot be
+     * Load the file of the node, an error being logged and told to the node (see HudLayer.problem): nothing is drawn then,
+     * or the last version of the file when it is read again
      * */
     pub fn load(mut self) {
+        if self._node.file != self._file { self:.unload(); }
+
         self._file = self._node.file;
+        self._version = self._node.version;
+        self._node.problem = "";
         if self._file == "" { return; }
 
         {
             let dmut behavior = copy Behavior();
             behavior:.behavior("screen", copy LayerBehavior(alias self._node));
-            let dmut content = alias self._manager:.loadLayerFile(self._file, self.layerName(), behavior);
-            self._content = (alias content)?;
-            if self._attached { content:.onAttach((self)?); }
-            self._node:.setContent((alias content)?);
+            self:.loadContent(self._file, behavior);
+            self._node:.setContent(alias self._content);
         } catch {
             err: &BalderError => {
-                self._manager:.closeLayer(self.layerName());
+                self._node.problem = err.msg;
                 log::error #("SceneHud", f"Failed to load the interface ${self._file} of ${self._node.name.toStr()}", err);
             }
         }
@@ -97,17 +87,20 @@ pub class SceneHud over Layout {
      * Follow the node: its file loaded again when it changed, shown or hidden, at its scale
      * */
     pub fn follow(mut self) {
-        if self._node.file != self._file {
-            self:.unload();
+        if self._node.file != self._file || self._node.version != self._version {
             self:.load();
             self._manager:.updateWidgets();
         }
 
-        if self._node.shown == self._hidden {
+        if (self._node.shown || self._node.previewed) == self._hidden {
             if self._hidden { self:.show(); } else { self:.hide(); }
         }
 
-        if self._scale != self._node.scaleIn(self._absoluteSize) { self._manager:.updateWidgets(); }
+        if self.isScaleStale() { self._manager:.updateWidgets(); }
+    }
+
+    prot over scaleIn(self, size: vec2)-> f32 {
+        self._node.scaleIn(size)
     }
 
     /**
@@ -118,7 +111,7 @@ pub class SceneHud over Layout {
         let mut view = ShapeView();
         let mut moving = false;
         if let s: &GameScreen = self._node {
-            moving = !self._hidden && s.part < 1.0f;
+            moving = !self._hidden && !s.previewed && s.part < 1.0f;
             if moving {
                 // whole pixels, for the texts to stay sharp
                 let ratio = self._manager:.getShapeDrawer().getPixelRatio();
@@ -131,9 +124,9 @@ pub class SceneHud over Layout {
         }
 
         if moving {
-            self._manager:.getShapeDrawer():.setView(self.layerName(), self._depth, self.getMaxDepth(), view);
+            self._manager:.getShapeDrawer():.setView(self.layerName, self._depth, self.getMaxDepth(), view);
         } else if self._moving {
-            self._manager:.getShapeDrawer():.removeView(self.layerName());
+            self._manager:.getShapeDrawer():.removeView(self.layerName);
         }
 
         self._moving = moving;
@@ -145,7 +138,7 @@ pub class SceneHud over Layout {
      * */
     @field
     pub fn answers(self)-> bool {
-        if self._hidden { return false; }
+        if self._hidden || self._node.previewed { return false; }
         if let s: &GameScreen = self._node { s.ready } else { true }
     }
 
@@ -161,72 +154,13 @@ pub class SceneHud over Layout {
      * Dispose the widgets of the file and drop its sheets
      * */
     fn unload(mut self) {
-        if let Ok(dmut c) = alias self._content {
-            self._content = none;
-            self._lastHover = none;
-            if self._manager.isFocusWithin(c) { self._manager:.setFocus(none); }
-            self._node:.setContent(none);
-            c:.dispose();
-        }
-
+        self._node:.setContent(none);
         if self._moving {
-            self._manager:.getShapeDrawer():.removeView(self.layerName());
+            self._manager:.getShapeDrawer():.removeView(self.layerName);
             self._moving = false;
         }
 
-        self._manager:.closeLayer(self.layerName());
-    }
-
-    /**
-     * @returns: the name of the layer of the style sheets of the widget, one for each node
-     * */
-    fn layerName(self)-> [c8] {
-        f"hud:${self._node.uid}"
-    }
-
-    prot over getElement(self)-> Element {
-        Element("Hud", layer-> self.layerName(), scale-> self._scale)
-    }
-
-    pub over getChildren(mut self)-> dmut [&Widget] {
-        let dmut res: [&Widget] = [];
-        if let Ok(dmut c) = alias self._content { res ~= [alias c]; }
-        alias res
-    }
-
-    /*!
-     * ====================================================================================================
-     * ====================================================================================================
-     * ===================================          DRAW SIZE          ====================================
-     * ====================================================================================================
-     * ====================================================================================================
-     */
-
-    /**
-     * The content covers the widget, its styles computed again when the scale changed
-     * */
-    over onUpdateSize(mut self) {
-        let dmut c = if let Ok(dmut c) = alias self._content { alias c } else { return; };
-        let scale = self._node.scaleIn(self._absoluteSize);
-        if scale != self._scale {
-            self._scale = scale;
-            c:.restyle(deep-> true);
-        }
-
-        let (relPos, relSize) = self:.placeChild(alias c, self._absolutePosition, self._absoluteSize, self._depth + 1);
-        self._contentPos = relPos;
-        self._contentSize = relSize;
-    }
-
-    over onUpdateScissors(mut self) {
-        if let Ok(dmut c) = alias self._content {
-            self:.clipChild(alias c, self._contentPos, self._contentSize);
-        }
-    }
-
-    pub over getMaxDepth(self)-> u32 {
-        if let Ok(c) = self._content { return c.getMaxDepth(); }
-        self._depth
+        self:.unloadContent();
     }
 
     /*!
@@ -251,21 +185,9 @@ pub class SceneHud over Layout {
         false
     }
 
-    prot over mouseToWidget(mut self, pos: vec2, ref mut canBeSelf: bool)-> dmut (&Widget, vec2)? {
-        canBeSelf = false;
-        let dmut c = if let Ok(dmut c) = alias self._content { alias c } else { return none; };
-        if let Ok(inside) = self.isInPadding(pos) {
-            if let Ok(relPos) = self.isInSquare(inside, self._contentPos, self._contentPos + self._contentSize) {
-                return (alias c, relPos)?;
-            }
-        }
-
-        none
-    }
-
     impl Disposable {
         pub over dispose(mut self) {
-            self:.unload();
+            if !self._isClosed { self:.unload(); }
             self.__super__:.dispose();
         }
     }
