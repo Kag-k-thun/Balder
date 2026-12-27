@@ -1,0 +1,355 @@
+in game_screen;
+
+pub mod ::transition;
+
+use balder::core::application::signal;
+use balder::scene::node::node3D::hud_layer;
+use balder::scene::node::node3D::game_screen::transition;
+use balder::scene::property::{choice_property, group, name_kind, name_source, node_schema, range, typed_property};
+
+/**
+ * An interface opened over the scene played and closed again: a title, a pause menu, its options, an inventory, a map, the
+ * page of an exhibit
+ * @info:
+ * A screen is an interface layer (see HudLayer) shown while it is open only, its widgets kept in between. The screens opened
+ * are stacked (see ScreenStack): the last one is drawn over the others and is the only one taking the mouse, which the scene
+ * gives back meanwhile (see Scene::capturesMouse), and closing it goes back to the one under it. While one that pauses the
+ * game is open, or still going out, the nodes of the scene are not ticked nor its physics simulated, but for the open screens
+ * and the nodes under them.
+ *
+ * It is opened and closed by input actions, by its slots `open` and `close`, by the buttons of the screens (`on-click:
+ * screen::open("options")`, see LayerBehavior) or by the code.
+ * @example:
+ * ```
+ * if let Ok(dmut map: &GameScreen) = self:.getRoot():.find(Path("map")) { map:.open(); }
+ * ```
+ * */
+pub class GameScreen over HudLayer {
+
+    // The input actions opening it when no screen is open, and closing it when it is the last one opened, empty for none
+    let mut _openedBy: [c8] = "";
+    let mut _closedBy: [c8] = "";
+
+    // True when it is open as the scene starts
+    let mut _openAtStart: bool = false;
+
+    // True when the game waits while it is open
+    let mut _pauses: bool = true;
+
+    // True when the screens under it are hidden while it is open
+    let mut _covers: bool = true;
+
+    // How it comes in and goes out, and the time it takes, in seconds
+    let mut _transition: ScreenTransition = ScreenTransition::FADE;
+    let mut _transitionTime: f32 = 0.2f;
+
+    // True while it is in the stack of the scene, and while a screen over it hides it
+    let mut _opened: bool = false;
+    let mut _covered: bool = false;
+
+    // True when no screen is open over it, one that does not hide it included
+    let mut _isLast: bool = false;
+
+    // How far it came in, from 0, hidden, to 1, in its place
+    let mut _part: f32 = 0.0f;
+
+    // Emitted once it is opened, and once it is closed, as its transitions start
+    let dmut _openedSignal: &Signal!{()} = copy Signal!{()}();
+    let dmut _closedSignal: &Signal!{()} = copy Signal!{()}();
+
+    /**
+     * @params:
+     *    - name: the name of the node, the one the buttons of the other screens open it by
+     *    - parent: the node the screen is attached to
+     * */
+    pub self (name: [c8], dmut parent: &Node)
+        with super(name, alias parent)
+    {
+        self._shown = false;
+    }
+
+    pub over onEnter(mut self, dmut scene: &Scene) {
+        self.__super__:.onEnter(alias scene);
+        scene:.getScreens():.register(alias self);
+    }
+
+    pub over onExit(mut self, dmut scene: &Scene) {
+        scene:.getScreens():.remove(alias self);
+        self.__super__:.onExit(alias scene);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ==================================          OPEN/CLOSE          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Open the screen over those that are, nothing done when it is open or in no scene
+     * */
+    pub fn open(mut self) {
+        if let Ok(dmut s) = alias self:.getScene() { s:.getScreens():.open(alias self); }
+    }
+
+    /**
+     * Close the screen with those opened over it, nothing done when it is not open
+     * */
+    pub fn close(mut self) {
+        if let Ok(dmut s) = alias self:.getScene() { s:.getScreens():.close(alias self); }
+    }
+
+    /**
+     * Called once the screen is opened, before it is seen: what it shows is written there
+     * */
+    pub fn onOpened(mut self) {}
+
+    /**
+     * Called once the screen is closed, its transition only starting
+     * */
+    pub fn onClosed(mut self) {}
+
+    /**
+     * @returns: the signal emitted once the screen is opened
+     * */
+    pub fn openedSignal(mut self)-> dmut &Signal!{()} {
+        alias self._openedSignal
+    }
+
+    /**
+     * @returns: the signal emitted once the screen is closed
+     * */
+    pub fn closedSignal(mut self)-> dmut &Signal!{()} {
+        alias self._closedSignal
+    }
+
+    /**
+     * @returns: true iif the screen is open, hidden by another one or not
+     * */
+    @field
+    pub fn opened(self)-> bool {
+        self._opened
+    }
+
+    /**
+     * @returns: true iif the screen is in its place and the last one open, its widgets taking the mouse and the keys
+     * */
+    @field
+    pub fn ready(self)-> bool {
+        self._opened && self._part >= 1.0f && !self._covered && self._isLast
+    }
+
+    /**
+     * @returns: how far the screen came in, from 0, hidden, to 1, in its place
+     * */
+    @field
+    pub fn part(self)-> f32 {
+        self._part
+    }
+
+    /**
+     * @returns: true iif the game waits for the screen: it pauses the game, and is open or still going out
+     * */
+    @field
+    pub fn holdsGame(self)-> bool {
+        self._pauses && (self._opened || self._part > 0.0f)
+    }
+
+    /**
+     * Tell the screen its place in the stack, done by the stack
+     * @params:
+     *    - opened: true while it is in the stack
+     *    - covered: true while a screen over it hides it
+     *    - isLast: true when no screen is over it
+     * */
+    pub fn place(mut self, opened: bool, covered: bool, isLast: bool) {
+        self._opened = opened;
+        self._covered = covered;
+        self._isLast = isLast;
+    }
+
+    /**
+     * Go on with the transition of the screen, hidden once it went out, done by the stack at each tick, the game paused or not
+     * */
+    pub fn advance(mut self, seconds: f32) {
+        let step = if self._transition == ScreenTransition::NONE || self._transitionTime <= 0.0f { 1.0f } else { seconds / self._transitionTime };
+        let part = if self._opened && !self._covered { self._part + step } else { self._part - step };
+        self._part = if part < 0.0f { 0.0f } else if part > 1.0f { 1.0f } else { part };
+        self._shown = self._part > 0.0f;
+    }
+
+    /**
+     * Hide the screen at once, out of the stack, done as it leaves the scene
+     * */
+    pub fn reset(mut self) {
+        self:.place(false, false, false);
+        self._part = 0.0f;
+        self._shown = false;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GET/SET          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the input action opening the screen, empty for none
+     * */
+    @field
+    pub fn openedBy(self)-> [c8] {
+        self._openedBy
+    }
+
+    /**
+     * Open the screen by an input action while no screen is open, empty for none
+     * */
+    @field
+    pub fn openedBy(mut self, action: [c8]) {
+        self._openedBy = action;
+    }
+
+    /**
+     * @returns: the input action closing the screen, empty for none
+     * */
+    @field
+    pub fn closedBy(self)-> [c8] {
+        self._closedBy
+    }
+
+    /**
+     * Close the screen by an input action while it is the last one opened, empty for a screen the player answers to
+     * */
+    @field
+    pub fn closedBy(mut self, action: [c8]) {
+        self._closedBy = action;
+    }
+
+    /**
+     * @returns: true iif the screen is open as the scene starts
+     * */
+    @field
+    pub fn openAtStart(self)-> bool {
+        self._openAtStart
+    }
+
+    /**
+     * Open the screen as the scene starts (a title), or leave it closed until it is asked for
+     * */
+    @field
+    pub fn openAtStart(mut self, opens: bool) {
+        self._openAtStart = opens;
+    }
+
+    /**
+     * @returns: true iif the game waits while the screen is open
+     * */
+    @field
+    pub fn pauses(self)-> bool {
+        self._pauses
+    }
+
+    /**
+     * Make the game wait while the screen is open, or let it go on
+     * */
+    @field
+    pub fn pauses(mut self, pauses: bool) {
+        self._pauses = pauses;
+    }
+
+    /**
+     * @returns: true iif the screens under it are hidden while the screen is open
+     * */
+    @field
+    pub fn covers(self)-> bool {
+        self._covers
+    }
+
+    /**
+     * Hide the screens under the screen while it is open, or leave them seen (a question asked over a menu)
+     * */
+    @field
+    pub fn covers(mut self, covers: bool) {
+        self._covers = covers;
+    }
+
+    /**
+     * @returns: how the screen comes in
+     * */
+    @field
+    pub fn transition(self)-> ScreenTransition {
+        self._transition
+    }
+
+    /**
+     * Change how the screen comes in, and goes out the other way round
+     * */
+    @field
+    pub fn transition(mut self, transition: ScreenTransition) {
+        self._transition = transition;
+    }
+
+    /**
+     * @returns: the time the screen takes to come in, in seconds
+     * */
+    @field
+    pub fn transitionTime(self)-> f32 {
+        self._transitionTime
+    }
+
+    /**
+     * Change the time the screen takes to come in, and to go out, in seconds
+     * */
+    @field
+    pub fn transitionTime(mut self, seconds: f32) {
+        self._transitionTime = seconds;
+    }
+
+}
+
+/**
+ * The properties of the screens
+ * */
+pub mod GameScreen {
+
+    /**
+     * The group of the properties of the screens in the inspector, after the one of the interface layers
+     * */
+    pub def GROUP = "Screen";
+
+    /**
+     * @returns: the schema of the screens: those of the interface layers but whether they are shown, which the stack tells,
+     * then their own
+     * */
+    pub fn schema()-> &NodeSchema {
+        copy NodeSchema("screen", groups-> copy [PropertyGroup(name-> HudLayer::GROUP), PropertyGroup(name-> GROUP)],
+                        properties-> HudLayer::properties() ~ copy [
+            copy Property!{&GameScreen, [c8]}("opened-by", "", |dmut s| => s.openedBy, set-> (|dmut s, v| => { s.openedBy = v; })?,
+                                              label-> "Opened by", group-> GROUP, names-> NameSource(kind-> NameKind::ACTION)?),
+            copy Property!{&GameScreen, [c8]}("closed-by", "", |dmut s| => s.closedBy, set-> (|dmut s, v| => { s.closedBy = v; })?,
+                                              label-> "Closed by", group-> GROUP, names-> NameSource(kind-> NameKind::ACTION)?),
+            copy Property!{&GameScreen, bool}("open-at-start", false, |dmut s| => s.openAtStart, set-> (|dmut s, v| => { s.openAtStart = v; })?,
+                                              label-> "Open at the start", group-> GROUP),
+            copy Property!{&GameScreen, bool}("pauses", true, |dmut s| => s.pauses, set-> (|dmut s, v| => { s.pauses = v; })?,
+                                              label-> "Pauses the game", group-> GROUP),
+            copy Property!{&GameScreen, bool}("covers", true, |dmut s| => s.covers, set-> (|dmut s, v| => { s.covers = v; })?,
+                                              label-> "Hides those under it", group-> GROUP),
+            copy ChoiceProperty!{&GameScreen, ScreenTransition}("transition", ScreenTransition::FADE,
+                                                                copy [("none", "None", ScreenTransition::NONE),
+                                                                      ("fade", "Fade", ScreenTransition::FADE),
+                                                                      ("from-left", "From the left", ScreenTransition::FROM_LEFT),
+                                                                      ("from-right", "From the right", ScreenTransition::FROM_RIGHT),
+                                                                      ("from-top", "From the top", ScreenTransition::FROM_TOP),
+                                                                      ("from-bottom", "From the bottom", ScreenTransition::FROM_BOTTOM)],
+                                                                |dmut s| => s.transition, set-> (|dmut s, v| => { s.transition = v; })?,
+                                                                label-> "Transition", group-> GROUP),
+            copy Property!{&GameScreen, f32}("transition-time", 0.2f, |dmut s| => s.transitionTime, set-> (|dmut s, v| => { s.transitionTime = v; })?,
+                                             label-> "Transition time", group-> GROUP,
+                                             range-> NumberRange(min-> 0.0f, max-> 10.0f, step-> 0.05f, decimals-> 2u32))
+        ])
+    }
+
+}
