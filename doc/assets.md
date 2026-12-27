@@ -91,11 +91,36 @@ told (`MeshInstance3D.refresh`, `MeshInstance3D::refreshUnder` for the nodes und
 same takes the new factors in place (`IndexedMesh3D.setMaterialConfig`, its material word written again), a part whose
 maps changed is drawn again by a new mesh, where the old one was among the children of the node.
 
+## Data assets
+
+A `.data` file holds the values of a record the game declares with `#[dataAsset]` (see `doc/actors.md`): the type of the
+class, then its fields, written as the properties of the nodes of a scene file are, a field at its default left out:
+
+```
+data 1;
+
+surface {
+    grip: 0.2;
+    sound: "res:/sounds/ice.ogg";
+}
+```
+
+`Assets::data(path)` gives the `DataAsset`, whose `to!{T}()` builds the record; `DataAsset(path, className, value)` and
+`save()` write one. A field the class does not have, or a value it does not take, is refused, the error telling its line;
+the editor reads leniently instead, dropping it and saying so (`DataAsset.dropped`), since a class changes while its files
+exist. A scene file declares the ones its nodes name, `asset <key> data "<path>";`. The classes come from the library of
+the game: when the editor closes it the data assets read are forgotten (`Assets::forgetData`).
+
+In the editor, *New data asset* in the menu of the Files panel lists the classes of the game and writes a file in the
+folder right clicked, named in place; *Open*, a double click, or the `→` of a property naming it opens it in a tab (see
+*Documents* in `doc/editor.md`). The export of a game takes the data assets its scenes name and the files they name in
+turn, and reports a missing one, or one of another class than the property asks for.
+
 ## The cache
 
 `Assets` holds the assets loaded, by their paths: `Assets::mesh(path, lods)` and `Assets::material(path)` load an asset
 the first time it is asked and give the same one afterwards, `Assets::register` puts a material made by the program (or
-a local one) under its path, `forget` and `clear` drop assets, the nodes using them keeping them. A model file reads
+a local one) under its path, `forget` and `clear` drop assets, the nodes using them keeping them; `Assets::data(path)` does as much for the data assets. A model file reads
 its materials into the cache, so that a material embedded in it is the same whether its mesh was read with its levels
 of detail or without. A mesh whose geometry released its vertices once placed in a scene (`MeshAsset.isReleased`) is
 read again when asked, a node drawing it elsewhere needing them.

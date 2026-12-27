@@ -230,7 +230,7 @@ the status bar telling its step and the bar on its right how far it is, the cros
 until it ends. Its steps, each told by its report (`ExportReport`):
 
 1. **Check**: the files of the game are found from the scenes of the project (`ResourceSet`): the assets their nodes
-   name (models, material files, the maps of both, the hulls saved next to a model, the materials and the buffers an
+   name (models, material files, data assets and the files they name, the maps of both, the hulls saved next to a model, the materials and the buffers an
    `.obj` or a `.gltf` reads beside it), the `[export] include`, and the files of the engine the runtime reads (its
    interface `engine:/config/game.gui`, the fonts, the images, the colour tables, the tooltips, the dialogs). A file
    missing and an actor of a class the library of the game does not declare (the dev build the editor loaded) are
@@ -375,6 +375,13 @@ clips at once: the game played signals them before they are saved.
   event is dragged, or an end of it, the mesh posed at what is dragged, and Delete removes it. The event selected has its
   name, its time and how long it lasts in the fields beside the preview.
 
+A data asset is a document too (`DataDocument`), opened from the Files panel or by the `→` of a property naming it: the
+data editor (`DataPanel`, `editor/ui/data.gui`) shows the fields of its class in the rows of the inspector
+(`PropertyRows`), the asset being the only node of a schema of its own (`DataNode`), in no scene. Its changes are in a
+history of its own, a dot on its tab while they are unsaved, and Ctrl+S writes its file. As the library of the game is
+loaded again the document keeps its text and reads it with the new classes, unsaved changes kept and its history starting
+again; when its class is gone, the tab says so and the text is kept as it was.
+
 ## Using it
 
 - **Grid**: a grid in metres lies on the ground (y = 0), a unit of the world being a metre: a line every step, every
@@ -501,14 +508,15 @@ clips at once: the game played signals them before they are saved.
   node named as a child of its new parent takes a free name (`cube_2`).
 - **Files**: under the outline, the files of the `res/` of the project in a tree (`FilesPanel`, a `FileTreeModel`), the
   folders first then the files, each by name and after the icon of its kind (`editor/ui/icons/files`: the models blue,
-  the materials purple, the textures yellow, the scenes and the other files grey), the scene shown in the colour of
+  the materials purple, the textures yellow, the data assets green, the scenes and the other files grey), the scene shown in the colour of
   the focus. A watcher of the directories of `res/` reads them again as files are written, created, renamed or removed,
   by the editor or another program, the folders expanded and the files selected staying so. The kinds menu of its head
-  shows the files a scene places (*Placeable*: the models, the scenes, the materials and the textures) or *Every file*;
+  shows the files a scene uses (*Placeable*: the models, the scenes, the materials, the textures and the data assets) or *Every file*;
   the filter keeps the names holding its text, whatever the case of their letters, the folders holding them expanded.
   The footer tells the path and the size of the file selected last (`res:/models/table.glb · 412 KB`), or the entries
   of a folder.
-  - *Adding*: Enter, a double click, or *Add to the scene* adds the files selected to the scene shown; a file dragged
+  - *Adding*: Enter, a double click, or *Add to the scene* adds the files selected to the scene shown (a data asset
+    opens in a tab instead); a file dragged
     onto the viewport goes under the cursor, onto a row of the outline under the node of the row (the row marked while
     the file is over it), each a change undone as any other; the icon of the file follows the cursor while it is
     dragged, the cursor a hand. A model is a mesh node of its mesh, on the surface seen
@@ -517,12 +525,12 @@ clips at once: the game played signals them before they are saved.
     yet, and is not added into itself); a material goes on the part of the mesh under the cursor, on every part of a
     mesh node of the outline, or of the mesh nodes selected; a texture is the base colour map of a material local to
     the scene made from the material of each of those parts, as Godot does.
-  - *Menu*: a right click opens the menu of the files selected: *Add to the scene*, *Open in a tab* (a scene or a
-    material), *Rename* (F2, in place, the name selected without its extension, Escape cancelling; the tabs of the
+  - *Menu*: a right click opens the menu of the files selected: *Add to the scene*, *Open in a tab* (a scene, a
+    material, a data asset, or a model for its clips), *Rename* (F2, in place, the name selected without its extension, Escape cancelling; the tabs of the
     files renamed follow them, the status bar telling the files still naming their old path), *Duplicate* (Ctrl+D,
     beside it, `crate_2.obj`), *Delete* (Delete: once confirmed, moved to the trash of the desktop, as Godot does, the
-    question telling the scene files and the material files naming them), *New folder* (in the folder right clicked,
-    named in place), *Copy the path* (`res:/…`) and *Show in the file manager* (selected in its folder). The button
+    question telling the scene files, the material files and the data assets naming them), *New folder* (in the folder
+    right clicked, named in place), *New data asset* (of a class of the game, there too), *Copy the path* (`res:/…`) and *Show in the file manager* (selected in its folder). The button
     beside the filter creates a folder too. The convex hulls of a model are shown by its mesh node (see below), not by
     its file.
 - **Inspector**: a head telling the node selected last, its icon beside its name, edited in place (applied when
@@ -802,10 +810,11 @@ is the order of the nodes (`Node::getChildrenInOrder`), which the outline shows 
 | `projection`, `fov`, `size`, `near`, `far`, `active` | camera | `perspective` or `orthographic`; the vertical field of view of a perspective camera in degrees, the height of the view of an orthographic one; its planes; whether it is the active camera of the scene (`true`, one camera of the file at most) |
 | `radius`, `height`, `up`, `slope-limit`, `step-offset`, `snap-distance`, `skin`, `coyote-time`, `push-mass`, `max-slides`, `depenetrations` | character | its capsule (0.4 and 1.8 by default), then as `CharacterSettings` has them, the slope limit in degrees |
 
-An asset is `asset <key> mesh "<path>";`, `asset <key> material "<path>";` or `asset <key> animation "<path>";` (a file
-of clips, possibly a model file declared as a mesh too), the path a `res:/…`, an absolute one, a
+An asset is `asset <key> mesh "<path>";`, `asset <key> material "<path>";`, `asset <key> data "<path>";` (a data asset) or
+`asset <key> animation "<path>";` (a file of clips, possibly a model file declared as a mesh too), the path a `res:/…`, an absolute one, a
 built-in mesh (`engine:/meshes/cube`) or a material embedded in a model file (`res:/models/table.glb#0`), named by the
-`mesh` and the `materials` of a mesh node and the `model` of a body, each reading assets of its kind. A material block,
+`mesh` and the `materials` of a mesh node and the `model` of a body, each reading assets of its kind. A file
+named inside a list or a structure is not declared: its path is written there, `surfaces: "res:/a.data" "res:/b.data";`. A material block,
 `material #<uuid> "<name>" { … }`, is a material local to the file, of the entries of a `.material` file (see
 `doc/assets.md`), named by its id in the slots of the meshes; building the scene puts it in the cache of the assets. The
 kinds of the files of version 1, `model`, `cube`, `sphere` and `plane`, are refused, the error telling the mesh node
