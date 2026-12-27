@@ -1,0 +1,540 @@
+in graph;
+
+use balder::blueprint::{kind, library, link, node, pin, pin_ref, problem, state};
+use balder::core::error;
+use balder::math::vector;
+use balder::utils::{path, toml_file};
+
+use std::{config, conv, stream};
+
+// The version of the format of the files of blueprints
+def VERSION = 1i64;
+
+// The digits written after the decimal point of a position
+def DIGITS = 2u32;
+
+/**
+ * A graph of nodes whose outputs are linked to the inputs of others, saved in a file, that a program goes through to make
+ * what it stands for
+ * @info:
+ * The kinds of the nodes and the types of their pins are those of its library. An input holds a value until it is linked. A
+ * link of values never loops, an input taking a single one; a link of a flow type may loop, an output having a single one.
+ *
+ * The file is a toml:
+ * ```
+ * # A blueprint of Balder, its nodes, the values of their inputs and their links (see Blueprint)
+ * version = 1
+ *
+ * [[node]]
+ * id = 1
+ * kind = "add"
+ * x = 40.0
+ * y = 60.0
+ *
+ * [[value]]
+ * node = 1
+ * pin = "a"
+ * value = "0.5"
+ *
+ * [[link]]
+ * from = 1
+ * from-pin = "sum"
+ * to = 2
+ * to-pin = "a"
+ * ```
+ * @example:
+ * ```
+ * let graph = copy Blueprint::read("res:/shaders/wood.blueprint", library);
+ * for id in graph.ordered() { … }       // each node after those it reads
+ * ```
+ * */
+pub class Blueprint {
+
+    // The kinds of the nodes and the types of their pins
+    let _library: &BlueprintLibrary;
+
+    // The nodes and the links, in the order they were added
+    let mut _nodes: [BlueprintNode] = [];
+    let mut _links: [BlueprintLink] = [];
+
+    /**
+     * An empty blueprint
+     * */
+    pub self (library: &BlueprintLibrary)
+        with _library = library
+    {}
+
+    /**
+     * The blueprint of a file
+     * @params:
+     *    - file: the project path of the file
+     *    - library: the library its nodes are of
+     * @throws: BalderError when the file cannot be read, is not a toml, is of another version, or holds a node of a kind the
+     * library does not have, or a link it refuses
+     * */
+    pub self read(file: [c8], library: &BlueprintLibrary)
+        with self(library)
+        throws BalderError
+    {
+        self:.load(file);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          NODES          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the library the nodes are of
+     * */
+    pub fn library(self)-> &BlueprintLibrary {
+        self._library
+    }
+
+    /**
+     * @returns: the nodes, in the order they were added
+     * */
+    pub fn nodes(self)-> [BlueprintNode] {
+        self._nodes
+    }
+
+    /**
+     * @returns: the node of an id, none when there is none
+     * */
+    pub fn nodeOf(self, id: u32)-> (BlueprintNode)? {
+        for n in self._nodes if n.id == id { return (n)?; }
+        none
+    }
+
+    /**
+     * @returns: the kind of a node, none when there is no node of the id
+     * */
+    pub fn kindOf(self, id: u32)-> (BlueprintKind)? {
+        if let Ok(n) = self.nodeOf(id) { return self._library.kindOf(n.kind); }
+        none
+    }
+
+    /**
+     * @returns: what a pin of a node is, none when the node does not have it
+     * */
+    pub fn pinOf(self, at: BlueprintPinRef)-> (BlueprintPin)? {
+        if let Ok(k) = self.kindOf(at.node) {
+            for p in (if at.output { k.outputs } else { k.inputs }) if p.name == at.pin { return (p)?; }
+        }
+
+        none
+    }
+
+    /**
+     * Add a node
+     * @params:
+     *    - kind: the name of its kind
+     *    - pos: the place of its top left corner on the canvas
+     * @returns: the id of the node
+     * @throws: BalderError when the library does not have the kind
+     * */
+    pub fn addNode(mut self, kind: [c8], pos: vec2, values: [([c8], [c8])] = [])-> u32
+        throws BalderError
+    {
+        let mut id = 1u32;
+        for n in self._nodes if n.id >= id { id = n.id + 1u32; }
+        self:.insertNode(BlueprintNode(id, kind, pos, values-> values));
+        id
+    }
+
+    /**
+     * Move a node
+     * */
+    pub fn moveNode(mut self, id: u32, pos: vec2) {
+        if let Ok(n) = self.nodeOf(id) { self:.replaceNode(BlueprintNode(id, n.kind, pos, values-> n.values)); }
+    }
+
+    /**
+     * Remove a node, with its links
+     * */
+    pub fn removeNode(mut self, id: u32) {
+        let mut nodes: [BlueprintNode] = [], mut links: [BlueprintLink] = [];
+        for n in self._nodes if n.id != id { nodes ~= [n]; }
+        for l in self._links if l.from != id && l.to != id { links ~= [l]; }
+        self._nodes = nodes;
+        self._links = links;
+    }
+
+    /**
+     * Change the value of an input, used while it is not linked
+     * */
+    pub fn setValue(mut self, id: u32, pin: [c8], value: [c8]) {
+        if let Ok(n) = self.nodeOf(id) {
+            let mut values: [([c8], [c8])] = [];
+            for v in n.values if v._0 != pin { values ~= [v]; }
+            self:.replaceNode(BlueprintNode(id, n.kind, n.pos, values-> values ~ [(pin, value)]));
+        }
+    }
+
+    /**
+     * @returns: the value of an input, the one of its kind when none was given to the node
+     * */
+    pub fn valueOf(self, id: u32, pin: [c8])-> [c8] {
+        if let Ok(n) = self.nodeOf(id) {
+            for v in n.values if v._0 == pin { return v._1; }
+        }
+
+        if let Ok(p) = self.pinOf(BlueprintPinRef(id, pin, false)) { return p.value; }
+        ""
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          LINKS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the links, in the order they were made
+     * */
+    pub fn links(self)-> [BlueprintLink] {
+        self._links
+    }
+
+    /**
+     * @returns: the links of a pin
+     * */
+    pub fn linksOf(self, at: BlueprintPinRef)-> [BlueprintLink] {
+        let mut res: [BlueprintLink] = [];
+        for l in self._links {
+            if at.output && l.from == at.node && l.fromPin == at.pin { res ~= [l]; }
+            if !at.output && l.to == at.node && l.toPin == at.pin { res ~= [l]; }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: why two pins cannot be linked, empty when they can
+     * @params:
+     *    - a, b: the pins, whichever is the output
+     * */
+    pub fn refusal(self, a: BlueprintPinRef, b: BlueprintPinRef)-> [c8] {
+        if a.output == b.output { return "A link goes from an output to an input"; }
+        if a.node == b.node { return "A node is not linked to itself"; }
+
+        let from = if a.output { a } else { b }, to = if a.output { b } else { a };
+        let leaving = self.pinOf(from), entered = self.pinOf(to);
+        if !leaving.hasValue || !entered.hasValue { return "There is no such pin"; }
+
+        if let Ok(p) = leaving {
+            if let Ok(q) = entered && !self._library.accepts(p.type, q.type) { return f"A ${q.type} does not take a ${p.type}"; }
+            if !self.isFlow(p.type) && self.reads(from.node, to.node) { return "The values would loop"; }
+        }
+
+        ""
+    }
+
+    /**
+     * Link two pins, the link of an input of values, or of an output of a flow, being replaced
+     * @params:
+     *    - a, b: the pins, whichever is the output
+     * @returns: false iif they cannot be linked (see refusal)
+     * */
+    pub fn connect(mut self, a: BlueprintPinRef, b: BlueprintPinRef)-> bool {
+        if self.refusal(a, b) != "" { return false; }
+
+        let from = if a.output { a } else { b }, to = if a.output { b } else { a };
+        let flow = if let Ok(p) = self.pinOf(from) { self.isFlow(p.type) } else { false };
+        let mut links: [BlueprintLink] = [];
+        for l in self._links {
+            let sameFrom = l.from == from.node && l.fromPin == from.pin, sameTo = l.to == to.node && l.toPin == to.pin;
+            if (flow && !sameFrom) || (!flow && !sameTo) { links ~= [l]; }
+        }
+
+        self._links = links ~ [BlueprintLink(from.node, from.pin, to.node, to.pin)];
+        true
+    }
+
+    /**
+     * Remove a link
+     * */
+    pub fn disconnect(mut self, link: BlueprintLink) {
+        let mut links: [BlueprintLink] = [];
+        for l in self._links if !Blueprint::sameLink(l, link) { links ~= [l]; }
+        self._links = links;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          USAGE          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the ids of the nodes, each after those whose values it reads
+     * */
+    pub fn ordered(self)-> [u32] {
+        let mut res: [u32] = [];
+        for n in self._nodes { res = self.orderedFrom(n.id, res); }
+        res
+    }
+
+    /**
+     * @returns: what keeps the blueprint from being used: the inputs that must be linked and are not
+     * */
+    pub fn problems(self)-> [BlueprintProblem] {
+        let mut res: [BlueprintProblem] = [];
+        for n in self._nodes {
+            if let Ok(k) = self._library.kindOf(n.kind) {
+                for p in k.inputs if p.required && self.linksOf(BlueprintPinRef(n.id, p.name, false)).len == 0us {
+                    res ~= [BlueprintProblem(n.id, p.name, f"${k.label}: ${p.name} is not linked")];
+                }
+            }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the nodes and the links as they are, to come back to them
+     * */
+    pub fn state(self)-> BlueprintState {
+        BlueprintState(nodes-> self._nodes, links-> self._links)
+    }
+
+    /**
+     * Take the nodes and the links of a state back
+     * */
+    pub fn restore(mut self, state: BlueprintState) {
+        self._nodes = state.nodes;
+        self._links = state.links;
+    }
+
+    /**
+     * @returns: some nodes and the links between them, to add copies of them (see insert)
+     * */
+    pub fn extract(self, ids: [u32])-> BlueprintState {
+        let mut nodes: [BlueprintNode] = [], mut links: [BlueprintLink] = [];
+        for n in self._nodes if Blueprint::isIn(n.id, ids) { nodes ~= [n]; }
+        for l in self._links if Blueprint::isIn(l.from, ids) && Blueprint::isIn(l.to, ids) { links ~= [l]; }
+        BlueprintState(nodes-> nodes, links-> links)
+    }
+
+    /**
+     * Add copies of nodes and of the links between them, with ids of their own
+     * @params:
+     *    - part: the nodes and the links (see extract)
+     *    - by: how far the copies are from the nodes
+     * @returns: the ids of the copies
+     * @throws: BalderError when the library does not have the kind of a node
+     * */
+    pub fn insert(mut self, part: BlueprintState, by: vec2)-> [u32]
+        throws BalderError
+    {
+        let mut ids: [u32] = [];
+        for n in part.nodes { ids ~= [self:.addNode(n.kind, n.pos + by, values-> n.values)]; }
+        for l in part.links {
+            let mut from = 0u32, mut to = 0u32;
+            for i in 0us .. part.nodes.len {
+                if part.nodes[i].id == l.from { from = ids[i]; }
+                if part.nodes[i].id == l.to { to = ids[i]; }
+            }
+
+            self:.connect(BlueprintPinRef(from, l.fromPin, true), BlueprintPinRef(to, l.toPin, false));
+        }
+
+        ids
+    }
+
+    /**
+     * Write the blueprint in a file
+     * @params:
+     *    - file: the project path of the file
+     * @throws: BalderError when the file cannot be written
+     * */
+    pub fn save(self, file: [c8])
+        throws BalderError
+    {
+        toml_file::writeFile(projectPath(file).toStr(), self.text());
+    }
+
+    /**
+     * @returns: the text of the file of the blueprint
+     * */
+    pub fn text(self)-> [c8] {
+        let dmut s = copy StringStream();
+        s:.write("# A blueprint of Balder, its nodes, the values of their inputs and their links (see Blueprint)\n");
+        s:.write(f"version = ${VERSION}\n");
+        for n in self._nodes {
+            s:.write(f"\n[[node]]\nid = ${n.id}\nkind = ${toml_file::quoted(n.kind)}\n");
+            s:.write(f"x = ${to!{[c8]}(n.pos.x, prec-> DIGITS)}\ny = ${to!{[c8]}(n.pos.y, prec-> DIGITS)}\n");
+        }
+
+        for n in self._nodes {
+            for v in n.values {
+                s:.write(f"\n[[value]]\nnode = ${n.id}\npin = ${toml_file::quoted(v._0)}\nvalue = ${toml_file::quoted(v._1)}\n");
+            }
+        }
+
+        for l in self._links {
+            s:.write(f"\n[[link]]\nfrom = ${l.from}\nfrom-pin = ${toml_file::quoted(l.fromPin)}\n");
+            s:.write(f"to = ${l.to}\nto-pin = ${toml_file::quoted(l.toPin)}\n");
+        }
+
+        s[]
+    }
+
+    /**
+     * Add the nodes, the values and the links of a file
+     * */
+    fn load(mut self, file: [c8])
+        throws BalderError
+    {
+        let cfg = toml_file::readToml(projectPath(file).toStr());
+        let version = Blueprint::intOf(cfg, "version", file);
+        if version != VERSION {
+            throw copy BalderError(f"${file} is of the version ${version}, this Balder reading version ${VERSION}");
+        }
+
+        if let Ok(list: &Array) = cfg["node"]? {
+            for n in list[] {
+                self:.insertNode(BlueprintNode(cast!u32(Blueprint::intOf(n, "id", file)), toml_file::stringOf(n, "kind", file),
+                                               makeVec2(Blueprint::numberOf(n, "x", file), Blueprint::numberOf(n, "y", file))));
+            }
+        }
+
+        if let Ok(list: &Array) = cfg["value"]? {
+            for v in list[] {
+                self:.setValue(cast!u32(Blueprint::intOf(v, "node", file)), toml_file::stringOf(v, "pin", file),
+                               toml_file::stringOf(v, "value", file));
+            }
+        }
+
+        if let Ok(list: &Array) = cfg["link"]? {
+            for l in list[] {
+                let from = BlueprintPinRef(cast!u32(Blueprint::intOf(l, "from", file)), toml_file::stringOf(l, "from-pin", file), true);
+                let to = BlueprintPinRef(cast!u32(Blueprint::intOf(l, "to", file)), toml_file::stringOf(l, "to-pin", file), false);
+                let refused = self.refusal(from, to);
+                if refused != "" {
+                    throw copy BalderError(f"${file}: the link from ${from.node} (${from.pin}) to ${to.node} (${to.pin}): ${refused}");
+                }
+
+                self:.connect(from, to);
+            }
+        }
+    }
+
+    /**
+     * Add a node with its id
+     * */
+    fn insertNode(mut self, node: BlueprintNode)
+        throws BalderError
+    {
+        if !self._library.kindOf(node.kind).hasValue { throw copy BalderError(f"There is no kind of node '${node.kind}'"); }
+        if node.id == 0u32 || self.nodeOf(node.id).hasValue { throw copy BalderError(f"The id ${node.id} is not free"); }
+        self._nodes ~= [node];
+    }
+
+    /**
+     * Put a node in the place of the one of its id
+     * */
+    fn replaceNode(mut self, node: BlueprintNode) {
+        let mut nodes: [BlueprintNode] = [];
+        for n in self._nodes { nodes ~= [if n.id == node.id { node } else { n }]; }
+        self._nodes = nodes;
+    }
+
+    /**
+     * @returns: true iif a type is an order of execution
+     * */
+    fn isFlow(self, type: [c8])-> bool {
+        if let Ok(t) = self._library.typeOf(type) { return t.flow; }
+        false
+    }
+
+    /**
+     * @returns: true iif a node reads the values of another one, directly or through others
+     * */
+    fn reads(self, id: u32, other: u32)-> bool {
+        for i in self.orderedFrom(id, []) if i == other { return true; }
+        false
+    }
+
+    /**
+     * @returns: a list of ids with a node after it, the nodes it reads the values of before it, those already in the list left
+     * where they are
+     * */
+    fn orderedFrom(self, id: u32, before: [u32])-> [u32] {
+        for i in before if i == id { return before; }
+
+        let mut res = before;
+        for l in self._links if l.to == id {
+            if let Ok(p) = self.pinOf(BlueprintPinRef(l.from, l.fromPin, true)) && !self.isFlow(p.type) {
+                res = self.orderedFrom(l.from, res);
+            }
+        }
+
+        res ~ [id]
+    }
+
+}
+
+/**
+ * The links and the files of the blueprints
+ * */
+@companion
+pub mod Blueprint {
+
+    /**
+     * The extension of the files of the blueprints
+     * */
+    pub def EXTENSION = ".blueprint";
+
+    /**
+     * @returns: true iif two links go between the same pins
+     * */
+    pub fn sameLink(a: BlueprintLink, b: BlueprintLink)-> bool {
+        a.from == b.from && a.to == b.to && a.fromPin == b.fromPin && a.toPin == b.toPin
+    }
+
+    /**
+     * @returns: true iif an id is in a list
+     * */
+    pub fn isIn(id: u32, ids: [u32])-> bool {
+        for i in ids if i == id { return true; }
+        false
+    }
+
+    /**
+     * @returns: the whole number of an entry of a file
+     * @throws: BalderError when the entry is missing, or is not a whole number
+     * */
+    fn intOf(entry: &Config, key: [c8], file: [c8])-> i64
+        throws BalderError
+    {
+        if let Ok(Int(value-> i)) = entry[key]? { return i; }
+        throw copy BalderError(f"${file}: '${key}' must be a whole number");
+    }
+
+    /**
+     * @returns: the number of an entry of a file
+     * @throws: BalderError when the entry is missing, or is not a number
+     * */
+    fn numberOf(entry: &Config, key: [c8], file: [c8])-> f32
+        throws BalderError
+    {
+        if let Ok(v) = entry[key]? {
+            match v {
+                Float(value-> f) => { return cast!f32(f); }
+                Int(value-> i) => { return cast!f32(i); }
+                _ => {}
+            }
+        }
+
+        throw copy BalderError(f"${file}: '${key}' must be a number");
+    }
+
+}
