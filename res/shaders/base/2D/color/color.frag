@@ -24,6 +24,9 @@ layout (location = 6) flat in float inBlur;
 // The sector the shape is cut to, its start clockwise from the top and its extent in turns, whole when the extent is 0
 layout (location = 7) flat in vec2 inSector;
 
+// The curve the shape is drawn as: how far its tangents go along x, and its width, the shape being its box when it is 0
+layout (location = 8) flat in vec2 inCurve;
+
 layout (location = 0) out vec4 out_color;
 
 // The colors of the shapes are sRGB values, like those of the style sheets, and the framebuffer encodes linear ones
@@ -152,10 +155,36 @@ float sectorCoverage (vec2 pixel) {
     return clamp (0.5 + inside * TURN * length (p), 0.0, 1.0);
 }
 
-// The coverage of the shape at a framebuffer pixel: its box blurred when it is a shadow, otherwise the pixels the
+// The coverage of the curve at a point, in CSS pixels, antialiased over a framebuffer pixel: a cubic Bezier from the first
+// corner of the box to the second one, leaving and entering them along x, its distance being the one to the closest of the
+// segments it is cut in
+float curveCoverage (vec2 point) {
+    const int SEGMENTS = 32;
+    vec2 a = inBox.xy, d = inBox.zw;
+    vec2 b = a + vec2 (inCurve.x, 0), c = d - vec2 (inCurve.x, 0);
+
+    float closest = 1.0e9;
+    vec2 from = a;
+    for (int i = 1; i <= SEGMENTS; i++) {
+        float t = float (i) / float (SEGMENTS), u = 1.0 - t;
+        vec2 to = u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+        vec2 along = to - from, p = point - from;
+        float where = clamp (dot (p, along) / max (dot (along, along), 1.0e-6), 0.0, 1.0);
+        closest = min (closest, length (p - along * where));
+        from = to;
+    }
+
+    return clamp (0.5 + (inCurve.y * 0.5 - closest) * inRatio.x, 0.0, 1.0);
+}
+
+// The coverage of the shape at a framebuffer pixel: the curve it is drawn as, its box blurred when it is a shadow, otherwise the pixels the
 // rasterizer would cover with its box, less those within its edges when it is drawn as a ring, the radius of each inner
 // corner being that of the corner less the widest of its two edges
 float shapeCoverage (vec2 pixel) {
+    if (inCurve.y > 0.0) {
+        return curveCoverage ((pixel + 0.5) / inRatio);
+    }
+
     if (inBlur > 0.0) {
         return shadowCoverage ((pixel + 0.5) / inRatio, inBox, inRadii, inBlur);
     }

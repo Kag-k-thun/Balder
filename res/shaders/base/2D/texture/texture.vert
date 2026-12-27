@@ -36,6 +36,10 @@ struct Object {
     // The sector of its centre the shape is cut to, its start clockwise from the top and its extent, in turns, the shape
     // being whole when the extent is 0
     vec2 sector;
+
+    // The curve the shape is drawn as, between the corners of its box: how far its tangents go along x, and its width, in
+    // CSS pixels, the shape being its box when the width is 0
+    vec4 curve;
 };
 
 layout (std430, set = 0, binding = 0) readonly buffer Objects {

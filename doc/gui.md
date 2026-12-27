@@ -289,10 +289,22 @@ Collapsible #ADVANCED "Advanced" { expanded: false; on-toggle: folded;  // fn fo
 TabBar #DOCUMENTS { tabs: "main", "level_2"; on-select: shown; on-close: closing;  // fn closing (mut self, tab: usize)
                     on-move: moved; on-add: added; }                     // fn moved (mut self, m: TabMove)
 Timeline #EVENTS { on-seek: at; on-move: moved; on-add: added; }           // fn moved (mut self, m: TimelineMove)
+BlueprintView #GRAPH { on-edit: edited; on-select: shown; }               // fn shown (mut self, node: u32)
 Separator;
 Image "res:/images/logo.png";
 ```
 
+- **A blueprint is edited on a canvas.** A `Blueprint` (`balder::blueprint`) is made of nodes whose kinds, pins and types
+  come from a `BlueprintLibrary`: `addType` declares a type of pin and its colour, `flow` for the order the nodes run in,
+  `editable` or `choices` for a value typed in the node, `convert` lets an output enter an input of another type, and
+  `addKind` declares a node. The code gives the blueprint to a `BlueprintView` with `setBlueprint`; the canvas changes it
+  and emits `on-edit`. `Blueprint.save` writes it in a `.blueprint` file, a toml, and `Blueprint::read` reads it back.
+  What it makes (a shader, a script) is up to the code: `ordered` gives the nodes after those they read, `linksOf` and
+  `valueOf` what enters an input, `problems` what is missing. `example/blueprint` writes a fragment shader that way.
+  A link is dragged from a pin to another pin or to a box, `::hint` telling why a pin refuses it, and to an empty place to
+  choose the node it goes to; a link in place is dragged by its closest end, or dropped on an empty place to be removed.
+  The right and the middle buttons move the canvas, the wheel zooms, and a right click opens the palette. The fields are
+  input texts of the classes `blueprint-edit` and `blueprint-search`.
 - **A button writes its shortcut after its text.** The `shortcut` of a `PushButton` or a `MenuButton`
   (`PushButton .item "Save" { shortcut: "Ctrl+S"; }`), the keys doing what it does, is its part `::shortcut`, at the end
   of its content box and as wide as its text and its margins (a `margin-left` keeps it apart from the label), the
@@ -482,6 +494,7 @@ LinearLayout #FORM {
   | `Slider` | the arrows move the value by a step, up for Up and Right; Page Up and Page Down by ten steps; Home and End to `min` and `max` |
   | `SpinBox` | Up and Down move the value by a step, Page Up and Page Down by ten steps, from the number typed; Left and Right move the caret |
   | `Timeline` | Left and Right move the cursor by a hundredth of a second, Home and End to the start and the end, emitting `on-seek`; Delete and Backspace emit `on-remove` with the item selected; Escape takes the item dragged back where it was |
+  | `BlueprintView` | Delete and Backspace remove the link or the nodes selected; Ctrl-Z undoes, Ctrl-Y and Ctrl-Shift-Z redo; Ctrl-C, Ctrl-X, Ctrl-V and Ctrl-D copy, cut, paste and duplicate the nodes, Ctrl-A selects them all; Home shows the whole blueprint; Escape gives a drag up |
   | `TabLayout` | Left and Right select the tab before or after the selected one, wrapping around; Home and End the first and the last one |
   | `InputText` | the keys of the text; Enter and Escape validate it, the focus leaving the input |
 
@@ -994,6 +1007,17 @@ Any colour may be followed by `/` and an opacity, a number from 0 to 1 or a perc
 ## Widget types
 
 The attributes of a type are set in the block of a node, `max-length: 64;`, its default attribute by the value after the selector, `Label "Name";`. The attributes of the children are set on a child by its parent's type, `tab: "Form";`. The signals are connected to the slots the code registers, `on-click: submit;`, the slot taking the arguments bound to it then the payload of the signal. The properties are style properties the type reads beyond the common ones.
+
+### `BlueprintView`
+
+- **Attributes:** `tab-index`: an integer; `tooltip`: a string; `tooltip-shortcut`: a string
+- **Default attribute:** none
+- **Children:** none
+- **Attributes of the children:** none
+- **Signals:** `on-click` (u8), `on-focus`, `on-blur`, `on-edit`, `on-select` (u32)
+- **States:** `hover`, `focus`
+- **Parts:** `grid`, `node` (states `selected`, `error`), `title`, `pin`, `field`, `marquee`, `hint`, `palette`, `entry` (states `selected`)
+- **Properties:** none
 
 ### `Box`
 
