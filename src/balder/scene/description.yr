@@ -7,7 +7,7 @@ mod ::writer;
 
 use balder::core::error;
 use balder::scene::actors::wiring;
-use balder::scene::asset::{assets, material_asset};
+use balder::scene::asset::{assets, material_asset, prefab_asset};
 use balder::scene::description::{node_description, reader, writer};
 use balder::scene::node;
 use balder::scene::node::node3D;
@@ -73,15 +73,17 @@ pub class SceneDescription {
      *    - file: the name of the file, quoted in the errors
      *    - lenient: drop what the classes of the actors do not declare (an entry, a signal, a connection), told by
      *               dropped, rather than refuse it (see SceneReader)
+     *    - within: the paths of the files being read that hold this one, the outermost first, this one the last, a
+     *              prefab of the content being none of them (see Assets::prefab)
      * @throws:
      *    - &BalderError: if the content is not a scene file, the message telling where and why
      * */
-    pub self (content: [c8], file: [c8] = "", lenient: bool = false)
+    pub self (content: [c8], file: [c8] = "", lenient: bool = false, within: [[c8]] = [])
         with _nodes = []
         throws BalderError
     {
         {
-            let dmut r = SceneReader(content, lenient-> lenient);
+            let dmut r = SceneReader(content, lenient-> lenient, within-> within);
             self._nodes = r:.read();
             self._materials = r.materials;
             self._dropped = r.dropped;
@@ -97,11 +99,13 @@ pub class SceneDescription {
      * Read the description of a scene from a scene file
      * @params:
      *    - path: the project path of the file ('res:/...')
+     *    - lenient: drop what the classes of the actors do not declare rather than refuse it
+     *    - within: the paths of the files being read that hold this one, the outermost first
      * @throws:
      *    - &BalderError: if the file cannot be read, or is not a scene file
      * */
-    pub self fromFile(path: [c8])
-        with self(readSceneFile(path), file-> path)
+    pub self fromFile(path: [c8], lenient: bool = false, within: [[c8]] = [])
+        with self(readSceneFile(path), file-> path, lenient-> lenient, within-> within ~ [qualifiedPath(path)])
         throws BalderError
     {}
 
@@ -125,6 +129,18 @@ pub class SceneDescription {
 
         self._materials = localMaterialsOf(root, []);
     }
+
+    /**
+     * The description of one node with the nodes under it, as a scene file holding it alone saves them, with the materials
+     * local to a scene file they draw with
+     * @throws:
+     *    - &BalderError: if a node is of a kind no scene file describes (see NodeDescription)
+     * */
+    pub self alone(dmut node: &Node3D)
+        with _nodes = copy [NodeDescription(alias node)]
+        , _materials = localMaterialsAt(node, [])
+        throws BalderError
+    {}
 
     /**
      * A description of the nodes given
@@ -192,10 +208,25 @@ pub class SceneDescription {
     }
 
     /**
-     * @returns: the same nodes without their ids, the nodes built taking new ones, and the same materials local to the
-     * file under new ids, the nodes naming them by those: a scene started from a template has ids of its own
+     * @returns: the same nodes under new ids, their properties and their connections naming each other by those, and the
+     * same materials local to the file under new ids, the nodes naming them by those: a scene started from a template, or
+     * added to another one, has ids of its own; a node of another scene named keeps its id
      * */
-    pub fn withoutIds(self)-> &SceneDescription {
+    pub fn withNewIds(self)-> &SceneDescription {
+        let own = self.withNewMaterials();
+        let dmut ids: [Uuid => Uuid] = copy [];
+        for n in self._nodes { giveNewIds(n, alias ids); }
+
+        let numbered = ids;
+        let nodes = copy [n.renumbered(copy |id| => { if let Ok(fresh) = numbered[id] { fresh } else { id } }) for n in own._nodes];
+        copy SceneDescription(nodes, materials-> own._materials)
+    }
+
+    /**
+     * @returns: the same nodes, the materials local to the file being the same under new ids, the nodes naming them by
+     * those: what is taken out of a scene file has materials of its own
+     * */
+    pub fn withNewMaterials(self)-> &SceneDescription {
         let mut renamed: [([c8], [c8])] = [];
         let mut materials: [&MaterialAsset] = [];
         for m in self._materials {
@@ -204,7 +235,7 @@ pub class SceneDescription {
             materials ~= [fresh];
         }
 
-        copy SceneDescription(nodesWithoutIds(self._nodes, renamed), materials-> materials)
+        copy SceneDescription(withMaterials(self._nodes, renamed), materials-> materials)
     }
 
     /**
@@ -242,43 +273,75 @@ pub class SceneDescription {
 
 /**
  * @returns: the materials local to a scene file the mesh nodes under a node draw with, each once, added to those found
- * already, the nodes named __…__ left out
+ * already, the nodes named __…__ and those of the instances of a prefab left out, its materials being local to its file
  * */
 fn localMaterialsOf(node: &Node, found: [&MaterialAsset])-> [&MaterialAsset] {
     let mut res = found;
-    for c in node.childrenInOrder() if !isReservedName(c.name.file()) {
-        if let m: &MeshInstance3D = c {
-            for slot in m.materials {
-                if let Ok(mat) = slot && mat.isLocal {
-                    let mut known = false;
-                    for f in res if f.path == mat.path { known = true; }
-                    if !known { res ~= [mat]; }
-                }
-            }
-        }
-
-        res = localMaterialsOf(c, res);
-    }
-
+    for c in node.childrenInOrder() if !isReservedName(c.name.file()) { res = localMaterialsAt(c, res); }
     res
 }
 
 /**
- * @returns: nodes, and the nodes under them, of nil ids, naming the materials local to the file by their new paths
+ * @returns: the materials local to a scene file a node and the nodes under it draw with (see localMaterialsOf)
+ * */
+fn localMaterialsAt(node: &Node, found: [&MaterialAsset])-> [&MaterialAsset] {
+    let mut res = found;
+    let prefab = if let n: &Node3D = node { n.prefab } else { "" };
+    let shared = materialsOfPrefab(prefab);
+    if let m: &MeshInstance3D = node {
+        for slot in m.materials {
+            if let Ok(mat) = slot && mat.isLocal {
+                let mut known = false;
+                for s in shared if s.path == mat.path { known = true; }
+                for f in res if f.path == mat.path { known = true; }
+                if !known { res ~= [mat]; }
+            }
+        }
+    }
+
+    if prefab.len == 0us { localMaterialsOf(node, res) } else { res }
+}
+
+/**
+ * @returns: the materials local to the file of a prefab, which its instances draw with, none for no prefab or one that
+ * cannot be read
+ * */
+fn materialsOfPrefab(path: [c8])-> [&MaterialAsset] {
+    if path.len == 0us { return []; }
+    if let Ok(p) = Assets::prefab(path)? { p.materials } else { [] }
+}
+
+/**
+ * Give a node and the nodes under it a new id each, by the one they have
+ * */
+fn giveNewIds(n: NodeDescription, dmut ids: [Uuid => Uuid]) {
+    let fresh = v4();
+    if !n.id.isNil() { ids[n.id] = fresh; }
+    if n.prefab.len == 0us {
+        for c in n.children { giveNewIds(c, alias ids); }
+        return;
+    }
+
+    // the ids of the nodes of an instance come from the one of the instance
+    let moved = combinedId(n.id, fresh);
+    for inner, _ in PrefabAsset::idsOf(n.children) { ids[inner] = combinedId(moved, inner); }
+}
+
+/**
+ * @returns: nodes, and the nodes under them, naming the materials local to the file by their new paths
  * @params:
  *    - renamed: the old path and the new path of each material local to the file
  * */
-fn nodesWithoutIds(nodes: [NodeDescription], renamed: [([c8], [c8])])-> [NodeDescription] {
+fn withMaterials(nodes: [NodeDescription], renamed: [([c8], [c8])])-> [NodeDescription] {
     let mut res: [NodeDescription] = [];
     for n in nodes {
         let mut d = n;
-        d.id = Uuid::nil();
         for p in n.schema().properties if p.kind == PropertyKind::ASSETS {
             let paths = copy [renamedPath(t, renamed) for t in n.value(p.name).texts];
             d:.set(p.name, PropertyValue::assets(paths));
         }
 
-        d.children = nodesWithoutIds(n.children, renamed);
+        d.children = withMaterials(n.children, renamed);
         res = res ~ [d];
     }
 

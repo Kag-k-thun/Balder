@@ -1,0 +1,357 @@
+in prefabs;
+
+use balder::core::error;
+use balder::core::application::signal;
+use balder::math::vector;
+use balder::scene::selection;
+use balder::scene::actors::{node_connection, wiring};
+use balder::scene::asset::{assets, prefab_asset};
+use balder::scene::description;
+use balder::scene::description::node_description;
+use balder::scene::edit::prefab_extraction;
+use balder::scene::node::node3D;
+use balder::scene::node::node3D::mesh_instance;
+use balder::scene::property::value;
+use balder::utils::toml_file;
+
+use integration::scene::actors::fixtures;
+use integration::utils::{compare, root};
+
+use std::{fs, io, uuid};
+
+// The ids of the nodes of the prefabs, and of the instances of the scenes
+def GATE  = "11111111-2222-4333-8444-555555555555";
+def LEVER = "9a3c1f20-7b6d-4e58-91a2-0c4d5e6f7081";
+def PANEL = "5b0e7d13-2c4f-4a69-b8d1-3e2f1a0b9c8d";
+def LOCK  = "c71f0a92-6e3d-4b85-a4f0-7d9e8c1b2a36";
+def LEFT  = "e2d4c6b8-1a3f-4957-8c0d-6b5a49382716";
+def RIGHT = "7f6e5d4c-3b2a-4190-9f8e-a7b6c5d4e3f2";
+def PAINT = "1e2f3a4b-5c6d-4e7f-8a9b-0c1d2e3f4a5b";
+
+/**
+ * A door with a lever opening it, and a panel painted with a material local to its file
+ * */
+def DOOR = "scene 2;\n\nasset cube mesh \"engine:/meshes/cube\";\n"
+    ~ "\nmaterial #" ~ PAINT ~ " \"paint\" {\n    roughness: 0.25;\n}\n"
+    ~ "\nnode #" ~ GATE ~ " test-door \"door\" {\n    position: 5 0 0;\n    speed: 4.5;\n    label: \"gate\";\n    partner: #" ~ GATE ~ ";\n}\n"
+    ~ "\nnode #" ~ LEVER ~ " test-switch \"lever\" {\n    parent: #" ~ GATE ~ ";\n    on-pressed: #" ~ GATE ~ " open;\n}\n"
+    ~ "\nnode #" ~ PANEL ~ " mesh \"panel\" {\n    parent: #" ~ GATE ~ ";\n    mesh: @cube;\n    materials: #" ~ PAINT ~ ";\n}\n";
+
+/**
+ * A room holding an instance of the door
+ * */
+def ROOM = "scene 2;\n\nasset door prefab \"res:/door.scene\";\n"
+    ~ "\nnode #" ~ LOCK ~ " empty \"room\" {\n}\n"
+    ~ "\nnode #" ~ LEFT ~ " @door \"way\" {\n    parent: #" ~ LOCK ~ ";\n    speed: 1;\n}\n";
+
+/**
+ * A scene of two instances of the door, the right one having values of its own
+ * */
+def HALL = "scene 2;\n\nasset door prefab \"res:/door.scene\";\n"
+    ~ "\nnode #" ~ LEFT ~ " @door \"left\" {\n}\n"
+    ~ "\nnode #" ~ RIGHT ~ " @door \"right\" {\n    position: 1 2 3;\n    speed: 2;\n    locked: true;\n    partner: none;\n}\n";
+
+/**
+ * @returns: a directory of its own holding the files of the prefabs of a test, res:/ in them naming it
+ * */
+fn prefabsOf(files: [([c8], [c8])])-> Path
+    throws FsError, BalderError
+{
+    let dir = tempDirectory(prefix-> "balder_prefabs_");
+    for f in files { toml_file::writeFile(dir.push(f._0).toStr(), under(f._1, dir)); }
+    dir
+}
+
+/**
+ * @returns: a text, res:/ replaced by the path of a directory
+ * */
+fn under(text: [c8], dir: Path)-> [c8] {
+    let mark = "res:/";
+    let mut res = "";
+    let mut i = 0us;
+    while i < text.len {
+        if i + mark.len <= text.len && text[i .. i + mark.len] == mark {
+            res = res ~ dir.toStr() ~ "/";
+            i += mark.len;
+        } else {
+            res = res ~ text[i .. i + 1us];
+            i += 1us;
+        }
+    }
+
+    res
+}
+
+/**
+ * @returns: the message of the error reading a scene throws, empty when it reads it
+ * */
+fn errorOf(content: [c8])-> [c8] {
+    {
+        copy SceneDescription(content);
+        ""
+    } catch {
+        err: &BalderError => { err.msg }
+    }
+}
+
+/**
+ * @returns: a scene of one instance of a prefab
+ * */
+fn user(dir: Path, file: [c8])-> [c8] {
+    under("scene 2;\nasset p prefab \"res:/" ~ file ~ "\";\nnode #" ~ LEFT ~ " @p \"p\" {}\n", dir)
+}
+
+fn holds(text: [c8], part: [c8])-> bool {
+    if part.len > text.len { return false; }
+    for i in 0us ... text.len - part.len {
+        if text[i .. i + part.len] == part { return true; }
+    }
+
+    false
+}
+
+fn id(text: [c8])-> Uuid {
+    if let Ok(u) = std::uuid::parse(text)? { u } else { Uuid::nil() }
+}
+
+fn same(a: Uuid, b: Uuid)-> bool {
+    a.opCmp(b) == 0
+}
+
+fn sameConnections(a: [NodeConnection], b: [NodeConnection])-> bool {
+    if a.len != b.len { return false; }
+    for i, c in a if c.signal != b[i].signal || c.slot != b[i].slot || !same(c.target, b[i].target) { return false; }
+    true
+}
+
+__test the_ids_combine_in_any_order_and_back {
+    let (a, b, c) = (id(LEFT), id(GATE), id(LOCK));
+    assert (same(combinedId(a, combinedId(b, c)), combinedId(combinedId(a, b), c)));
+    assert (same(combinedId(a, combinedId(a, b)), b) && !same(combinedId(a, b), b));
+}
+
+__test an_instance_has_the_nodes_and_the_values_of_its_prefab_and_its_own {
+    let dir = prefabsOf(copy [("door.scene", DOOR)]);
+    let nodes = (copy SceneDescription(under(HALL, dir))).nodes;
+    assert (nodes.len == 2us);
+
+    let left = nodes[0], right = nodes[1];
+    assert (left.prefab == dir.push("door.scene").toStr() && left.name == "left" && left.typeName() == "test-door");
+    assert (left.value("speed") == PropertyValue::number(4.5f) && left.value("label") == PropertyValue::text("gate"));
+    assert (right.value("speed") == PropertyValue::number(2.0f) && right.value("label") == PropertyValue::text("gate"));
+
+    // the place of the prefab is not taken, that of the instance is its own
+    assert (near(left.value("position").vector, vec3()));
+    assert (near(right.value("position").vector, makeVec3(1.0f, 2.0f, 3.0f)));
+
+    // the nodes of each have ids of their own, their references following
+    assert (same(left.id, id(LEFT)) && left.children.len == 2us && right.children.len == 2us);
+    assert (left.value("partner") == PropertyValue::node(id(LEFT)));
+    assert (right.value("partner") == PropertyValue::node(Uuid::nil()));
+    assert (same(left.children[0].connections[0].target, id(LEFT)));
+    assert (same(right.children[0].connections[0].target, id(RIGHT)));
+    assert (!same(left.children[0].id, right.children[0].id));
+    removeDir(dir, recursive-> true);
+}
+
+__test a_scene_of_instances_is_written_back_as_it_is_read_with_the_values_of_the_instances_only {
+    let dir = prefabsOf(copy [("door.scene", DOOR)]);
+    let content = (copy SceneDescription(under(HALL, dir))).content();
+    if content != under(HALL, dir) { println(content); }
+    assert (content == under(HALL, dir));
+
+    // and so is the scene built from it, the material local to the prefab staying in its file
+    let dmut root = copy Root();
+    (copy SceneDescription(under(HALL, dir))).build(alias root);
+    let back = (copy SceneDescription(alias root)).content();
+    if back != under(HALL, dir) { println(back); }
+    assert (back == under(HALL, dir));
+    removeDir(dir, recursive-> true);
+}
+
+__test a_change_of_the_prefab_changes_the_values_its_instances_share {
+    let dir = prefabsOf(copy [("door.scene", DOOR)]);
+    assert ((copy SceneDescription(under(HALL, dir))).nodes[0].value("speed") == PropertyValue::number(4.5f));
+
+    let mut root = Assets::prefab(dir.push("door.scene").toStr()).root;
+    root:.set("speed", PropertyValue::number(9.0f));
+    (copy SceneDescription(copy [root], materials-> Assets::prefab(dir.push("door.scene").toStr()).materials)).save(dir.push("door.scene").toStr());
+    Assets::forget(dir.push("door.scene").toStr());
+
+    let nodes = (copy SceneDescription(under(HALL, dir))).nodes;
+    assert (nodes[0].value("speed") == PropertyValue::number(9.0f));
+    assert (nodes[1].value("speed") == PropertyValue::number(2.0f));
+    removeDir(dir, recursive-> true);
+}
+
+__test the_instances_are_built_connected_and_painted {
+    let dir = prefabsOf(copy [("door.scene", DOOR)]);
+    let dmut root = copy Root();
+    let dmut built = alias (copy SceneDescription(under(HALL, dir))).build(alias root);
+    let dmut box = copy SlotEmitter();
+    assert ((connectActors(alias built, alias root, alias box)).len == 0us);
+    assert (built[0].prefab == dir.push("door.scene").toStr());
+
+    if let Ok(dmut s: &TestSwitch) = alias built[1]:.find(Path("lever")) { s.pressed:.emit(); } else { assert (false); }
+    box:.emit();
+    if let l: &TestDoor = built[0] { assert (!l.opened); } else { assert (false); }
+    if let r: &TestDoor = built[1] { assert (r.opened && r.locked); } else { assert (false); }
+
+    if let Ok(p: &MeshInstance3D) = built[0]:.find(Path("panel")) {
+        assert (near(p.materialOf(0us).config.roughness, 0.25f) && p.prefab == "");
+    } else { assert (false); }
+    removeDir(dir, recursive-> true);
+}
+
+__test a_prefab_holds_instances_of_others {
+    let dir = prefabsOf(copy [("door.scene", DOOR), ("room.scene", ROOM)]);
+    let content = under("scene 2;\n\nasset room prefab \"res:/room.scene\";\n\nnode #" ~ RIGHT ~ " @room \"hall\" {\n}\n", dir);
+    let read = copy SceneDescription(content);
+    let way = read.nodes[0].children[0];
+    assert (way.prefab == dir.push("door.scene").toStr() && way.value("speed") == PropertyValue::number(1.0f) && way.children.len == 2us);
+    assert (Assets::prefab(dir.push("room.scene").toStr()).holds(dir.push("door.scene").toStr()));
+    assert (read.content() == content);
+
+    // unpacked, the door it holds is an instance of the same nodes, of the same ids
+    let alone = Assets::prefab(dir.push("door.scene").toStr()).instance(way.id, "way");
+    assert (same(way.children[0].id, alone.children[0].id));
+    assert (same(way.children[0].connections[0].target, way.id));
+    removeDir(dir, recursive-> true);
+}
+
+__test the_instances_given_new_ids_are_those_of_the_prefab_for_their_new_id {
+    let dir = prefabsOf(copy [("door.scene", DOOR), ("room.scene", ROOM)]);
+    let content = under("scene 2;\nasset room prefab \"res:/room.scene\";\nnode #" ~ RIGHT ~ " @room \"hall\" {}\n", dir);
+    let hall = (copy SceneDescription(content)).withNewIds().nodes[0];
+    let expected = Assets::prefab(dir.push("room.scene").toStr()).instance(hall.id, "hall");
+    assert (!same(hall.id, id(RIGHT)) && hall == expected);
+    removeDir(dir, recursive-> true);
+}
+
+__test an_instance_drops_the_connections_of_its_prefab_and_has_its_own {
+    let pair = "scene 2;\n\nnode #" ~ GATE ~ " test-switch \"pair\" {\n    on-pressed: #" ~ LOCK ~ " open;\n    on-struck: #" ~ LOCK ~ " take-hit;\n}\n"
+        ~ "\nnode #" ~ LOCK ~ " test-door \"door\" {\n    parent: #" ~ GATE ~ ";\n}\n";
+    let dir = prefabsOf(copy [("pair.scene", pair)]);
+    let content = under("scene 2;\n\nasset pair prefab \"res:/pair.scene\";\n"
+        ~ "\nnode #" ~ LEFT ~ " @pair \"left\" {\n    on-struck: none;\n}\n"
+        ~ "\nnode #" ~ RIGHT ~ " test-door \"right\" {\n}\n"
+        ~ "\nnode #" ~ PANEL ~ " @pair \"last\" {\n    on-pressed: #" ~ RIGHT ~ " open;\n}\n", dir);
+    let read = copy SceneDescription(content);
+    assert (read.nodes[0].connections.len == 1us && read.nodes[0].connections[0].signal == "pressed");
+    assert (read.nodes[2].connections.len == 2us);
+    if read.content() != content { println(read.content()); }
+    assert (read.content() == content);
+    removeDir(dir, recursive-> true);
+}
+
+__test the_prefabs_that_cannot_be_instanced_are_told {
+    let first = "scene 2;\nasset room prefab \"res:/b.scene\";\nnode #" ~ LOCK ~ " @room \"a\" {}\n";
+    let second = "scene 2;\nasset room prefab \"res:/a.scene\";\nnode #" ~ GATE ~ " @room \"b\" {}\n";
+    let two = "scene 2;\nnode #" ~ LOCK ~ " empty \"a\" {}\nnode #" ~ GATE ~ " empty \"b\" {}\n";
+    let dir = prefabsOf(copy [("door.scene", DOOR), ("a.scene", first), ("b.scene", second), ("two.scene", two)]);
+    let cases = copy [
+        (user(dir, "a.scene"), "a prefab cannot hold an instance of itself"),
+        (user(dir, "two.scene"), "is not a prefab: it has 2 nodes under its root"),
+        (user(dir, "none.scene"), "Scene file not found"),
+        ("scene 2;\nnode #" ~ LEFT ~ " @p \"p\" {}\n", "'p' is an instance of the prefab 'p', not declared before it"),
+        (user(dir, "door.scene") ~ "node #" ~ RIGHT ~ " empty \"hat\" { parent: #" ~ LEFT ~ "; }\n", "empty 'hat' is under 'p', an instance of "),
+        (user(dir, "door.scene") ~ "node #" ~ LEFT ~ " empty \"hat\" {}\n", "given to two nodes")
+    ];
+
+    for c in cases if !holds(errorOf(c._0), c._1) {
+        println("expected '", c._1, "', got '", errorOf(c._0), "'");
+        assert (false);
+    }
+
+    // the file opened being one of the prefabs of the loop
+    let mut told = "";
+    {
+        copy SceneDescription::fromFile(dir.push("a.scene").toStr());
+    } catch {
+        err: &BalderError => { told = err.msg; }
+    }
+
+    assert (holds(told, "a prefab cannot hold an instance of itself"));
+    removeDir(dir, recursive-> true);
+}
+
+__test a_prefab_is_instantiated_in_a_scene_by_the_program {
+    let dir = prefabsOf(copy [("door.scene", DOOR)]);
+    let dmut root = copy Root();
+    let dmut a = alias Assets::prefab(dir.push("door.scene").toStr()).instantiate("a", alias root);
+    let dmut b = alias Assets::prefab(dir.push("door.scene").toStr()).instantiate("b", alias root);
+    assert (!same(a.guid, b.guid) && a.prefab == dir.push("door.scene").toStr() && b:.find(Path("lever")).hasValue);
+    removeDir(dir, recursive-> true);
+}
+
+__test a_node_taken_out_into_a_prefab_is_replaced_by_an_instance_the_scene_refers_to_as_before {
+    let dir = prefabsOf(copy [("hall.scene", DOOR ~ "\nnode #" ~ LOCK ~ " test-door \"other\" {\n    partner: #" ~ LEVER ~ ";\n}\n")]);
+    let dmut root = copy Root();
+    let dmut built = alias (copy SceneDescription::fromFile(dir.push("hall.scene").toStr())).build(alias root);
+    let extraction = copy PrefabExtraction(alias built[0]);
+    let file = dir.push("taken.scene").toStr();
+    extraction.file.save(file);
+
+    let prefab = Assets::prefab(file);
+    let instance = extraction.instanceOf(prefab);
+    let before = NodeDescription(alias built[0]);
+    assert (!extraction.holds(file) && same(instance.id, id(GATE)) && instance.prefab == file);
+    assert (prefab.root.value("position") == PropertyValue::vector(vec3()) && !same(prefab.root.id, id(GATE)));
+    assert (instance.value("position") == PropertyValue::vector(makeVec3(5.0f, 0.0f, 0.0f)));
+    assert (instance.value("partner") == PropertyValue::node(id(GATE)) && instance.value("speed") == before.value("speed"));
+    assert (instance.children.len == 2us);
+    for i, c in instance.children {
+        assert (same(c.id, before.children[i].id) && c.name == before.children[i].name && sameConnections(c.connections, before.children[i].connections));
+    }
+
+    // the material local to the scene is copied in the prefab
+    assert (prefab.materials.len == 1us && prefab.materials[0].path != "#" ~ PAINT);
+    assert (prefab.sharedValue(id(LEFT), "partner") == PropertyValue::node(id(LEFT)));
+    removeDir(dir, recursive-> true);
+}
+
+__test what_the_node_of_a_prefab_refers_to_outside_stays_with_its_instance_and_the_nodes_under_it_refer_to_none {
+    let content = "scene 2;\n\nnode #" ~ LOCK ~ " test-door \"door\" {\n}\n"
+        ~ "\nnode #" ~ LEFT ~ " test-switch \"out\" {\n    on-pressed: #" ~ LOCK ~ " open;\n}\n"
+        ~ "\nnode #" ~ GATE ~ " test-door \"gate\" {\n    partner: #" ~ LOCK ~ ";\n}\n"
+        ~ "\nnode #" ~ LEVER ~ " empty \"group\" {\n}\n"
+        ~ "\nnode #" ~ RIGHT ~ " test-door \"inner\" {\n    parent: #" ~ LEVER ~ ";\n    partner: #" ~ LOCK ~ ";\n}\n";
+    let dir = prefabsOf(copy []);
+    let dmut root = copy Root();
+    let dmut built = alias (copy SceneDescription(content)).build(alias root);
+
+    let switch = copy PrefabExtraction(alias built[1]);
+    switch.file.save(dir.push("switch.scene").toStr());
+    assert (switch.file.nodes[0].connections.len == 0us);
+    assert (sameConnections(switch.instanceOf(Assets::prefab(dir.push("switch.scene").toStr())).connections, built[1].connections));
+
+    let gate = copy PrefabExtraction(alias built[2]);
+    gate.file.save(dir.push("gate.scene").toStr());
+    assert (gate.file.nodes[0].value("partner") == PropertyValue::node(Uuid::nil()));
+    assert (gate.instanceOf(Assets::prefab(dir.push("gate.scene").toStr())).value("partner") == PropertyValue::node(id(LOCK)));
+
+    let mut told = "";
+    {
+        copy PrefabExtraction(alias built[3]);
+    } catch {
+        err: &BalderError => { told = err.msg; }
+    }
+
+    removeDir(dir, recursive-> true);
+    if !holds(told, "inner refers to a node outside of the prefab") { println(told); }
+    assert (holds(told, "inner refers to a node outside of the prefab"));
+}
+
+__test a_click_in_an_instance_selects_the_outermost_one {
+    let dir = prefabsOf(copy [("door.scene", DOOR), ("room.scene", ROOM)]);
+    let dmut root = copy Root();
+    let dmut room = alias Assets::prefab(dir.push("room.scene").toStr()).instantiate("room", alias root);
+    assert (!room.isHeldByInstance() && selectedFor(alias room).uid == room.uid);
+    if let Ok(dmut panel: &Node3D) = alias room:.find(Path("way/panel")) {
+        assert (panel.isHeldByInstance() && selectedFor(alias panel).uid == room.uid);
+    } else {
+        assert (false);
+    }
+
+    removeDir(dir, recursive-> true);
+}

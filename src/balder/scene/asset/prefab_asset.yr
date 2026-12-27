@@ -1,0 +1,262 @@
+in prefab_asset;
+
+use balder::core::error;
+use balder::scene::actors::wiring;
+use balder::scene::asset::material_asset;
+use balder::scene::description;
+use balder::scene::description::node_description;
+use balder::scene::node;
+use balder::scene::node::node3D;
+use balder::scene::property::value;
+use balder::utils::{log, path};
+
+use std::uuid;
+
+/**
+ * A prefab as an asset: a scene file of one node under its root, with the nodes under it, placed in the scenes by
+ * reference, an instance of it being that node with a name, a place and an id of its own (see NodeDescription.prefab)
+ * @info: the scene files name the prefab of an instance and the values it does not share with the prefab, so a change of
+ * the prefab changes its instances. The ids of the nodes under an instance come from the id of the instance and from
+ * their own in the prefab (see combinedId): they are the same each time the scene is built, no two instances have the
+ * same, and a scene can name them. A prefab holds instances of others, never of itself.
+ * @example:
+ * ```
+ * let lamp = Assets::prefab("res:/prefabs/lamp.scene");
+ * let dmut left = alias lamp.instantiate("left", alias root);
+ * left.position = makeVec3(-1.0f, 0.0f, 0.0f);
+ * ```
+ * */
+pub class PrefabAsset {
+
+    // The path naming the asset, in the cache of the assets and in the scene files
+    let _path: [c8];
+
+    // The node of the prefab, with the nodes under it, as its file describes them
+    let _root: NodeDescription;
+
+    // The materials local to its file
+    let _materials: [&MaterialAsset];
+
+    // The ids of its nodes, those of the instances it holds included
+    let _ids: [Uuid => ()];
+
+    /**
+     * @params:
+     *    - path: the path naming the asset
+     *    - description: the content of its file
+     * @throws:
+     *    - &BalderError: if the description is not one of a single node with the nodes under it
+     * */
+    pub self (path: [c8], description: &SceneDescription)
+        with _path = path
+        , _root = PrefabAsset::singleRoot(path, description)
+        , _materials = description.materials
+        , _ids = PrefabAsset::idsOf(description.nodes)
+        throws BalderError
+    {}
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GETTERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the path naming the asset
+     * */
+    @field
+    pub fn path(self)-> [c8] {
+        self._path
+    }
+
+    /**
+     * @returns: the node of the prefab, with the nodes under it, as its file describes them
+     * */
+    @field
+    pub fn root(self)-> NodeDescription {
+        self._root
+    }
+
+    /**
+     * @returns: the materials local to the file of the prefab
+     * */
+    @field
+    pub fn materials(self)-> [&MaterialAsset] {
+        self._materials
+    }
+
+    /**
+     * @returns: true iif the prefab holds an instance of another one, directly or in one of its instances
+     * */
+    pub fn holds(self, path: [c8])-> bool {
+        PrefabAsset::uses(self._root, path)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          INSTANCES          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: an instance of the prefab, sharing every value of it: its node, at the origin of its parent, with the
+     * nodes under it
+     * @params:
+     *    - id: the id of the instance
+     *    - name: the name of the instance
+     * */
+    pub fn instance(self, id: Uuid, name: [c8])-> NodeDescription {
+        let mut d = self._root.renumbered(self.idsIn(id));
+
+        d.name = name;
+        d.prefab = self._path;
+        for p in d.schema().properties if PrefabAsset::isPlace(p.name) { d:.set(p.name, p.defaultValue); }
+        d
+    }
+
+    /**
+     * @returns: the value an instance shares with the prefab for a property of its node
+     * @params:
+     *    - id: the id of the instance
+     *    - name: the name of the property
+     * */
+    pub fn sharedValue(self, id: Uuid, name: [c8])-> PropertyValue {
+        self._root.value(name).renumbered(self.idsIn(id))
+    }
+
+    /**
+     * @returns: the id in an instance of a node of the prefab, by its id there, the id of another node staying
+     * @params:
+     *    - id: the id of the instance
+     * */
+    fn idsIn(self, id: Uuid)-> dg (Uuid)-> Uuid {
+        let root = self._root.id, ids = self._ids;
+        copy |inner: Uuid|-> Uuid => {
+            if inner.opCmp(root) == 0 { id } else if inner in ids { combinedId(id, inner) } else { inner }
+        }
+    }
+
+    /**
+     * Create an instance of the prefab under a node, of a new id, its signals connected as those of the nodes of a scene
+     * are: what a game adds to its scene while it is played
+     * @returns: the node of the instance
+     * @params:
+     *    - name: the name of the instance, among the children of the parent
+     * @throws:
+     *    - &BalderError: if a mesh or a material of its nodes cannot be loaded
+     * */
+    pub fn instantiate(self, name: [c8], dmut parent: &Node)-> dmut &Node3D
+        throws BalderError
+    {
+        let dmut node = alias self.instance(v4(), name).build(alias parent);
+        if let Ok(dmut scene) = alias parent:.getScene() {
+            let dmut built = copy [alias node];
+            for e in connectActors(alias built, alias parent:.getRoot(), alias scene:.getSlotEmitter()) {
+                log::warn #("Prefab", e);
+            }
+        }
+
+        alias node
+    }
+
+}
+
+/**
+ * The reading of the prefabs, and what an instance shares with its prefab
+ * */
+@companion
+pub mod PrefabAsset {
+
+    /**
+     * Read a prefab from its scene file
+     * @params:
+     *    - path: the project path of the file
+     *    - lenient: drop what the classes of its actors do not declare, each told in the log, rather than refuse it
+     *    - within: the paths of the files being read that name it, the outermost first, a prefab among them being an
+     *              instance of itself
+     * @throws:
+     *    - &BalderError: if the file cannot be read, is not a scene file, holds no node or several under its root, or an
+     *                    instance of one of the files being read
+     * */
+    pub fn read(path: [c8], lenient: bool = false, within: [[c8]] = [])-> dmut &PrefabAsset
+        throws BalderError
+    {
+        let description = copy SceneDescription::fromFile(path, lenient-> lenient, within-> within);
+        for d in description.dropped { log::warn #("Prefab", f"${path}: ${d}, dropped"); }
+        copy PrefabAsset(path, description)
+    }
+
+    /**
+     * @returns: the node of a prefab, the one under the root of its file
+     * @throws:
+     *    - &BalderError: if there is none, or several
+     * */
+    pub fn singleRoot(path: [c8], description: &SceneDescription)-> NodeDescription
+        throws BalderError
+    {
+        if description.nodes.len != 1us {
+            throw copy BalderError(f"${path} is not a prefab: it has ${description.nodes.len} nodes under its root, a prefab having one");
+        }
+
+        description.nodes[0]
+    }
+
+    /**
+     * @returns: the ids of nodes and of the nodes under them
+     * */
+    pub fn idsOf(nodes: [NodeDescription])-> [Uuid => ()] {
+        let dmut ids: [Uuid => ()] = copy [];
+        let mut left = nodes;
+        while left.len != 0us {
+            let mut under: [NodeDescription] = [];
+            for n in left {
+                ids[n.id] = ();
+                under ~= n.children;
+            }
+
+            left = under;
+        }
+
+        ids
+    }
+
+    /**
+     * @returns: true iif a node, or a node under it, is an instance of a prefab
+     * @params:
+     *    - path: the path of the prefab
+     * */
+    pub fn uses(n: NodeDescription, path: [c8])-> bool {
+        if n.prefab == path { return true; }
+        for c in n.children if PrefabAsset::uses(c, path) { return true; }
+        false
+    }
+
+    /**
+     * @returns: true iif a property is where a node is, which an instance never takes from its prefab
+     * @params:
+     *    - name: the name of the property
+     * */
+    pub fn isPlace(name: [c8])-> bool {
+        name == "position" || name == "rotation"
+    }
+
+}
+
+/**
+ * @returns: the id of a node of a prefab in an instance of it, the bits of both ids combined (their exclusive or): a node
+ * of an instance held by another instance has the same id whichever is unpacked first, and combining it with the id of
+ * the instance again gives its id in the prefab
+ * @params:
+ *    - instance: the id of the instance
+ *    - inner: the id of the node in the prefab
+ * */
+pub fn combinedId(instance: Uuid, inner: Uuid)-> Uuid {
+    let (a, b) = (instance.bytes, inner.bytes);
+    let dmut bytes = [0u8 ; 16];
+    for i in 0us .. 16us { bytes[i] = a[i] ^ b[i]; }
+    Uuid(bytes)
+}

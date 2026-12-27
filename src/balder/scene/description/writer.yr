@@ -1,7 +1,7 @@
 in writer;
 
 use balder::math::{utils, vector};
-use balder::scene::asset::material_asset;
+use balder::scene::asset::{material_asset, prefab_asset};
 use balder::scene::description::{node_description, reader};
 use balder::scene::property::{kind, node_property, value};
 
@@ -15,7 +15,9 @@ use std::algorithm::sorting;
  * order of their paths, each keyed by the name of its file; the materials local to the file in the order of their names
  * then of their ids, their entries holding the defaults left out; the nodes parents first, in the order of the descriptions
  * among their siblings; the entries of a node in the order of the schema of its kind, those that do not apply (see
- * NodeProperty.condition) and those holding the default of the schema left out; each number the shortest decimal that
+ * NodeProperty.condition) and those holding the default of the schema left out; an instance of a prefab without the nodes
+ * under it, its entries being the values and the connections its prefab does not give it (every one when the file of the
+ * prefab cannot be read); each number the shortest decimal that
  * reads back the same float (the angles, in degrees, the same radians).
  * */
 pub record SceneWriter {
@@ -79,32 +81,43 @@ mod SceneWriter {
     pub fn writeNode(dmut out: &StringStream, n: NodeDescription, parent: (Uuid)?, assets: [([c8], [c8], [c8])]) {
         let id = if n.id.isNil() { v4() } else { n.id };
 
-        out:.write(f"\nnode #${id} ${n.typeName()} ${SceneWriter::quoted(n.name)} {\n");
+        let isInstance = n.prefab.len != 0us;
+        let kind = if isInstance { SceneWriter::reference(n.prefab, "prefab", assets) } else { n.typeName() };
+        let shared = n.shared();
+
+        out:.write(f"\nnode #${id} ${kind} ${SceneWriter::quoted(n.name)} {\n");
         if let Ok(p) = parent {
             SceneWriter::entry(alias out, "parent", f"#${p}");
         }
 
-        for p in n.schema().properties if n.applies(p) {
+        for p in n.schema().properties if SceneWriter::isWritten(n, shared, p) {
             let v = n.value(p.name);
             if p.kind == PropertyKind::ASSET {
-                if v.text.len != 0us {
-                    SceneWriter::entry(alias out, p.name, SceneWriter::reference(v.text, SceneWriter::kindOf(p), assets));
-                }
+                SceneWriter::entry(alias out, p.name, SceneWriter::reference(v.text, SceneWriter::kindOf(p), assets));
             } else if p.kind == PropertyKind::ASSETS {
-                if v.texts.len != 0us {
-                    let refs = copy [SceneWriter::reference(t, SceneWriter::kindOf(p), assets) for t in v.texts];
-                    SceneWriter::entry(alias out, p.name, SceneWriter::joined(refs));
-                }
-            } else if !(v == p.defaultValue) {
+                let refs = copy [SceneWriter::reference(t, SceneWriter::kindOf(p), assets) for t in v.texts];
+                SceneWriter::entry(alias out, p.name, if refs.len == 0us { "none" } else { SceneWriter::joined(refs) });
+            } else {
                 SceneWriter::entry(alias out, p.name, SceneWriter::valueOf(p, v));
             }
         }
 
-        for e in n.entries {
+        let given = if let Ok(s) = shared { s.entries } else { [] };
+        for e in n.entries if e !in given {
             SceneWriter::entry(alias out, e._0, e._1);
         }
 
-        for signal in SceneWriter::signalsOf(n) {
+        let signals = SceneWriter::signalsOf(n);
+        if let Ok(s) = shared {
+            for signal in SceneWriter::signalsOf(s) if signal !in signals {
+                SceneWriter::entry(alias out, "on-" ~ signal, "none");
+            }
+        }
+
+        for signal in signals {
+            if let Ok(s) = shared && SceneWriter::sameConnected(n, s, signal) { continue; }
+
+
             let mut targets = "";
             for c in n.connections if c.signal == signal {
                 targets = (if targets.len == 0us { "" } else { targets ~ " " }) ~ f"#${c.target} ${c.slot}";
@@ -114,9 +127,36 @@ mod SceneWriter {
         }
 
         out:.write("}\n");
+        if isInstance { return; }
         for c in n.children {
             SceneWriter::writeNode(alias out, c, (id)?, assets);
         }
+    }
+
+    /**
+     * @returns: true iif the entry of a property of a node is written: it applies, and its value is neither the default
+     * of the schema, nor, for an instance, the one of its prefab
+     * @params:
+     *    - shared: the node as its prefab gives it, none for a node of no prefab (see NodeDescription::shared)
+     * */
+    pub fn isWritten(n: NodeDescription, shared: (NodeDescription)?, p: &NodeProperty)-> bool {
+        if !n.applies(p) { return false; }
+        let v = n.value(p.name);
+        if let Ok(s) = shared && !PrefabAsset::isPlace(p.name) { return !(v == s.value(p.name)); }
+        if p.kind == PropertyKind::ASSET { return v.text.len != 0us; }
+        if p.kind == PropertyKind::ASSETS { return v.texts.len != 0us; }
+        !(v == p.defaultValue)
+    }
+
+    /**
+     * @returns: true iif a signal of two descriptions of a node is connected to the same slots, in the same order
+     * */
+    pub fn sameConnected(a: NodeDescription, b: NodeDescription, signal: [c8])-> bool {
+        let mine = copy [(c.target, c.slot) for c in a.connections if c.signal == signal];
+        let others = copy [(c.target, c.slot) for c in b.connections if c.signal == signal];
+        if mine.len != others.len { return false; }
+        for i, c in mine if (c._0).opCmp((others[i])._0) != 0 || c._1 != (others[i])._1 { return false; }
+        true
     }
 
     /**
@@ -221,7 +261,7 @@ mod SceneWriter {
             PropertyKind::BOOL   => { return SceneWriter::boolean(v.flag); }
             PropertyKind::STRING => { return SceneWriter::quoted(v.text); }
             PropertyKind::TEXTS  => { return SceneWriter::strings(v.texts); }
-            PropertyKind::NODE   => { return f"#${v.node}"; }
+            PropertyKind::NODE   => { return if v.node.isNil() { "none" } else { f"#${v.node}" }; }
             PropertyKind::COUNT  => { return f"${v.bits}"; }
             PropertyKind::LAYERS => { return SceneWriter::layers(v.bits); }
             PropertyKind::LIST      => { return SceneWriter::list(p, v); }
@@ -309,7 +349,8 @@ mod SceneWriter {
     pub fn assetPaths(nodes: [NodeDescription], found: [([c8], [c8])])-> [([c8], [c8])] {
         let mut res = found;
         for n in nodes {
-            for p in n.schema().properties if n.applies(p) {
+            let shared = n.shared();
+            for p in n.schema().properties if SceneWriter::isWritten(n, shared, p) {
                 let kind = SceneWriter::kindOf(p);
                 if p.kind == PropertyKind::ASSET {
                     res = SceneWriter::withPath(res, n.value(p.name).text, kind);
@@ -320,7 +361,8 @@ mod SceneWriter {
                 }
             }
 
-            res = SceneWriter::assetPaths(n.children, res);
+            if n.prefab.len == 0us { res = SceneWriter::assetPaths(n.children, res); }
+            res = SceneWriter::withPath(res, n.prefab, "prefab");
         }
 
         res

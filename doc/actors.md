@@ -169,6 +169,7 @@ The field is mutable, private ones included, of one of the types of the properti
 | `layers` | `false` | a `u32` holding the bits of the collision layers |
 | `degrees` | `false` | an angle in radians, given in degrees by the scene files and the inspector |
 | `clip` | none | a `[c8]` naming a clip of a mesh, the property of the actor giving that mesh (see *Clips*): a dropdown of its clips |
+| `instance` | `false` | meant to differ from an instance of a prefab to another: shown by the inspector for an instance (see `doc/assets.md`) |
 | `set` | none | a method `(mut self, T)` giving the value instead of the field being written |
 
 The default of a property is the value of the field in a node just built. The members of an enum are named in kebab
