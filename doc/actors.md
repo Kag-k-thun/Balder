@@ -166,6 +166,7 @@ The field is mutable, private ones included, of one of the types of the properti
 | `min`, `max`, `step`, `decimals` | -10000, 10000, 0.01, 2 | the range of a number or a vector, and how it steps |
 | `color` | `false` | a `vec3` holding a colour |
 | `asset` | `false` | a `[c8]` holding the path of a file of the project (`res:/…`) |
+| `data` | none | a `[c8]` holding the path of a data asset, the name of its class (see `#[dataAsset]`): another file is refused |
 | `layers` | `false` | a `u32` holding the bits of the collision layers |
 | `degrees` | `false` | an angle in radians, given in degrees by the scene files and the inspector |
 | `clip` | none | a `[c8]` naming a clip of a mesh, the property of the actor giving that mesh (see *Clips*): a dropdown of its clips |
@@ -179,7 +180,7 @@ tagged #[export] is a f32, a vec3, …`).
 ### `#[structure]`, on a record: a value of several fields
 
 A record tagged `#[structure]`, built without argument, groups values that go together; its fields tagged `#[export]`
-are the ones the editor edits, in the tab of the actor, and the scene files hold, of the types above but the path of a file (`asset`), with the
+are the ones the editor edits, in the tab of the actor, and the scene files hold, of the types above, with the
 same parameters (`group` and `set` apart). A property holds one, or a list of them:
 
 ```
@@ -206,7 +207,38 @@ takes its default in the scenes already saved.
            { speed: 1.4; };
 ```
 
-The range, the colour and the angle given to the `#[export]` of a list are those of its elements.
+The range, the colour, the angle, `asset` and `data` given to the `#[export]` of a list are those of its elements.
+
+### `#[dataAsset (name, label)]`, on a record: a class of data assets
+
+Values that belong to no actor (a surface, a vehicle, a line of a dialog) go in files of their own, the data assets, each
+of a class the game declares: a record tagged `#[dataAsset]`, built without argument, whose fields tagged `#[export]` are
+the properties of its files, with every type and parameter above but `set` (`group` makes a section):
+
+```
+#[dataAsset ("surface", label-> "Surface")]
+@data
+pub record Surface {
+
+    #[export (min-> 0.0f, max-> 1.0f)]
+    pub let mut grip: f32 = 1.0f;
+
+    #[export (asset-> true)]
+    pub let mut sound: [c8] = "";
+}
+```
+
+An actor names one with `data`, or several with a list, and reads it through the cache of the assets:
+
+```
+#[export (data-> "surface")]
+let mut _surface: [c8] = "";
+
+let surface = Assets::data(self._surface).to!{Surface}();
+```
+
+A data asset names others the same way. It belongs to no node, so a `Uuid` or a `clip` means nothing in it. Its format,
+its cache and its editing are described in `doc/assets.md`.
 
 ### `#[emits (name)]`, on a field or a method: a signal
 

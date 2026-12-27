@@ -1,0 +1,264 @@
+in data_document;
+
+use balder_editor::{command, data_node, document, history};
+use balder::core::error;
+use balder::scene::actors::data_classes;
+use balder::scene::asset::{assets, data_asset};
+use balder::scene::editable;
+use balder::scene::property::node_schema;
+use balder::utils::{log, path};
+
+use std::fs;
+
+/**
+ * A data asset opened in the editor, in a tab of its own (see DataPanel): the values of its fields, edited as the
+ * properties of a node are (see DataNode), and the history of their changes
+ * @info:
+ * Its class is one of the library of the game: as the library is closed the document keeps the text its file would have
+ * (see forget), read again with the classes of the library loaded next (see restore), leniently, its history starting
+ * again; without its class, it only tells why it cannot be shown (see problem), and saves that text.
+ * */
+pub class DataDocument over Document {
+
+    // The asset edited and the schema of its fields, none while its class is not known
+    let dmut _node: (&DataNode)? = none;
+    let mut _schema: (&NodeSchema)? = none;
+
+    // The name of its class, and its label
+    let mut _className: [c8] = "";
+    let mut _label: [c8] = "";
+
+    // The text of its file while its class is not known, and why it is not
+    let mut _text: [c8] = "";
+    let mut _problem: [c8] = "";
+
+    // The history of its changes
+    let dmut _history: &EditHistory = copy EditHistory();
+
+    /**
+     * @params:
+     *    - file: the project path of the .data file
+     * @throws: BalderError when the file cannot be read (see DataAsset::read)
+     * */
+    pub self (file: [c8])
+        throws BalderError
+    {
+        self._path = file;
+        self:.take(DataAsset::read(file, lenient-> true));
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GETTERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the asset edited, none while its class is not known
+     * */
+    pub fn node(mut self)-> dmut (&DataNode)? {
+        alias self._node
+    }
+
+    /**
+     * @returns: the schema of its fields, none while its class is not known
+     * */
+    @field
+    pub fn schema(self)-> (&NodeSchema)? {
+        self._schema
+    }
+
+    /**
+     * @returns: the name of its class
+     * */
+    @field
+    pub fn className(self)-> [c8] {
+        self._className
+    }
+
+    /**
+     * @returns: the label of its class
+     * */
+    @field
+    pub fn label(self)-> [c8] {
+        self._label
+    }
+
+    /**
+     * @returns: why the asset cannot be shown, empty when it is
+     * */
+    @field
+    pub fn problem(self)-> [c8] {
+        self._problem
+    }
+
+    /**
+     * @returns: the history of its changes
+     * */
+    @field
+    pub fn history(self)-> &EditHistory {
+        self._history
+    }
+
+    @field
+    pub over name(self)-> [c8] {
+        Path(self._path).file()
+    }
+
+    @field
+    pub over title(self)-> [c8] {
+        Document::stem(self._path)
+    }
+
+    @field
+    pub over unsaved(self)-> bool {
+        self._history.unsaved
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CHANGES          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Make a change of the asset, kept in the history, or merged into the last command executed (the steps of one field)
+     * @returns: true iif the asset changed
+     * @throws: BalderError if the change cannot be made
+     * */
+    pub fn execute(mut self, dmut scene: &EditableScene, dmut command: &EditCommand)-> bool
+        throws BalderError
+    {
+        if !command:.apply(alias scene) { return false; }
+
+        self._history:.push(alias command);
+        self._history:.setChange(command.describe());
+        true
+    }
+
+    /**
+     * Revert the last change of the asset
+     * @returns: true iif there was one
+     * */
+    pub fn undo(mut self, dmut scene: &EditableScene)-> bool {
+        let dmut command = if let Ok(dmut c) = alias self._history:.back() { alias c } else { return false; };
+        command:.revert(alias scene);
+        self._history:.setChange("Undone: " ~ command.describe());
+        true
+    }
+
+    /**
+     * Make again the last change of the asset that was undone
+     * @returns: true iif there was one
+     * @throws: BalderError if the change cannot be made again
+     * */
+    pub fn redo(mut self, dmut scene: &EditableScene)-> bool
+        throws BalderError
+    {
+        let dmut command = if let Ok(dmut c) = alias self._history:.next() { alias c } else { return false; };
+        if !command:.apply(alias scene) { return false; }
+
+        self._history:.forward();
+        self._history:.setChange("Redone: " ~ command.describe());
+        true
+    }
+
+    /**
+     * Write the asset in its file, the game reading it from there the next time it asks for it
+     * @throws: BalderError when the file cannot be written
+     * */
+    pub fn save(mut self)
+        throws BalderError
+    {
+        let text = self.content();
+        {
+            writeFile(projectPath(self._path), text);
+        } catch {
+            err => {
+                throw copy BalderError(f"Failed to write the data asset ${self._path}: ${err}");
+            }
+        }
+
+        Assets::forget(self._path);
+        self._history:.markSaved();
+    }
+
+    /**
+     * @returns: the text its file would have
+     * */
+    fn content(self)-> [c8]
+        throws BalderError
+    {
+        if let Ok(n) = self._node { return (copy DataAsset(self._path, self._className, n.value)).content(); }
+        self._text
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          LIBRARY          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Forget what is of the library of the game, which is about to be closed: the asset is kept as the text of its file
+     * */
+    pub fn forget(mut self) {
+        if !self._node.hasValue { return; }
+
+        let unsaved = self._history.unsaved;
+        {
+            self._text = dcopy self.content();
+        } catch {
+            err: &BalderError => { log::error #("Editor", f"${self._path} could not be kept", err); }
+        }
+
+        self._node = none;
+        self._schema = none;
+        self._className = dcopy self._className;
+        self._label = dcopy self._label;
+        self._problem = "The library of the game is not loaded";
+        self._history:.restart();
+        if unsaved { self._history:.markUnsaved(); }
+    }
+
+    /**
+     * Read the asset kept (see forget) with the classes of the library loaded, the document telling why when it cannot be;
+     * a field its class no longer has is dropped, and the asset is then unsaved
+     * */
+    pub fn restore(mut self) {
+        if self._node.hasValue { return; }
+        {
+            self:.take(DataAsset::parse(self._path, self._text, lenient-> true));
+            self._text = "";
+        } catch {
+            err: &BalderError => { self._problem = err.msg; }
+        }
+    }
+
+    /**
+     * Edit an asset read
+     * @throws: BalderError when no class of its name is registered
+     * */
+    fn take(mut self, asset: &DataAsset)
+        throws BalderError
+    {
+        let c = if let Ok(c) = dataClass(asset.className) { c } else {
+            throw copy BalderError(f"${asset.path} is of the class '${asset.className}', which the game does not declare");
+        };
+
+        self._node = (copy DataNode(Document::stem(self._path), asset.value))?;
+        self._schema = (DataNode::schemaOf(c))?;
+        self._className = c.name;
+        self._label = c.label;
+        self._problem = "";
+        for d in asset.dropped { log::warn #("Editor", f"${self._path}: ${d}, dropped"); }
+        if asset.dropped.len != 0us { self._history:.markUnsaved(); }
+    }
+
+}

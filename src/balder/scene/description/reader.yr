@@ -3,7 +3,7 @@ in reader;
 use balder::core::error;
 use balder::math::{utils, vector};
 use balder::scene::node;
-use balder::scene::actors::{node_classes, node_connection};
+use balder::scene::actors::{data_classes, node_classes, node_connection};
 use balder::scene::asset::{assets, material_asset};
 use balder::scene::description::{kind, node_description};
 use balder::scene::property::{choice, kind, node_property, node_schema, value};
@@ -17,11 +17,16 @@ use std::{conv, syntax, uuid};
 pub def SCENE_VERSION = 2u32;
 
 /**
+ * The version of the files of the data assets this Balder reads and writes, the number of their 'data' statement
+ * */
+pub def DATA_VERSION = 1u32;
+
+/**
  * Reader of a scene file into the descriptions of its nodes (see SceneDescription for the format)
  * @info:
  * ```
  * file     = "scene" number ";" { asset | material | node } ;
- * asset    = "asset" key ( "mesh" | "material" | "animation" | "prefab" | "interface" ) string ";" ;
+ * asset    = "asset" key ( "mesh" | "material" | "animation" | "prefab" | "interface" | "data" ) string ";" ;
  * material = "material" "#" uuid string "{" { entry } "}" ;
  * node     = "node" "#" uuid ( kind | "@" key ) string "{" { entry } "}" ;
  * entry    = name ":" value { value } ";" ;
@@ -106,7 +111,7 @@ pub record SceneReader {
     pub fn read(mut self)-> [NodeDescription]
         throws SyntaxError
     {
-        self:.readHeader();
+        self:.readHeader("scene", SCENE_VERSION, "the scene file");
 
         let mut nodes: [FlatNode] = [];
         let mut assets: [Asset] = [];
@@ -146,6 +151,40 @@ pub record SceneReader {
         SceneReader::assemble(SceneReader::withShared(SceneReader::resolveAssets(nodes, assets, self._materials)))
     }
 
+    /**
+     * Read the whole content as the file of a data asset, `data 1; <class> { <field>: <value>; … }` (see DataAsset)
+     * @returns: the name of its class, and the value of its fields, a structure in the order of the class
+     * */
+    pub fn readData(mut self)-> ([c8], PropertyValue)
+        throws SyntaxError
+    {
+        self:.readHeader("data", DATA_VERSION, "the file of a data asset");
+
+        let name = self._scanner:.next();
+        if name.kind != TokenKind::IDENT { throw self._scanner.expected(name, "the class of the data asset"); }
+
+        let c = if let Ok(c) = dataClass(name.text) { c } else {
+            throw copy SyntaxError(f"the data class '${name.text}', which the program does not declare", name.line, name.col);
+        };
+
+        let mut fields: [Token] = [];
+        let mut depth = 0us;
+        loop {
+            let tok = self._scanner:.next();
+            if tok.kind == TokenKind::EOF {
+                if depth != 0us { throw self._scanner.expected(tok, "'}'"); }
+                break;
+            }
+
+            if tok.kind == TokenKind::DELIM && tok.text == "{" { depth += 1us; }
+            if tok.kind == TokenKind::DELIM && tok.text == "}" && depth != 0us { depth -= 1us; }
+            fields ~= [tok];
+        }
+
+        // the class kept is the name of the class registered, the text of the file being the one of the reader
+        (c.name, self:.fields(c.properties, name, fields))
+    }
+
     /*!
      * ====================================================================================================
      * ====================================================================================================
@@ -155,19 +194,23 @@ pub record SceneReader {
      */
 
     /**
-     * Read the statement opening the file, `scene 1;`, the version of its format
+     * Read the statement opening the file, `scene 2;`, the version of its format
+     * @params:
+     *    - keyword: the word opening it
+     *    - expected: the version this Balder reads
+     *    - what: what the file is, for the errors
      * */
-    fn readHeader(mut self)
+    fn readHeader(mut self, keyword: [c8], expected: u32, what: [c8])
         throws SyntaxError
     {
         let tok = self._scanner:.next();
-        if tok.kind != TokenKind::IDENT || tok.text != "scene" {
-            throw self._scanner.expected(tok, f"'scene ${SCENE_VERSION};' opening the scene file");
+        if tok.kind != TokenKind::IDENT || tok.text != keyword {
+            throw self._scanner.expected(tok, f"'${keyword} ${expected};' opening ${what}");
         }
 
         let version = self._scanner:.next();
-        if version.kind != TokenKind::NUMBER || version.unit != "" || version.text != f"${SCENE_VERSION}" {
-            throw copy SyntaxError(f"version '${self._scanner.source(version.start, version.end)}' of the scene file, this Balder reading version ${SCENE_VERSION}",
+        if version.kind != TokenKind::NUMBER || version.unit != "" || version.text != f"${expected}" {
+            throw copy SyntaxError(f"version '${self._scanner.source(version.start, version.end)}' of ${what}, this Balder reading version ${expected}",
                                    version.line, version.col);
         }
 
@@ -186,8 +229,8 @@ pub record SceneReader {
         }
 
         let kind = self._scanner:.next();
-        if kind.kind != TokenKind::IDENT || kind.text !in ["mesh", "material", "animation", "prefab", "interface"] {
-            throw self._scanner.expected(kind, "the kind of the asset, mesh, material, animation, prefab or interface");
+        if kind.kind != TokenKind::IDENT || kind.text !in ["mesh", "material", "animation", "prefab", "interface", "data"] {
+            throw self._scanner.expected(kind, "the kind of the asset, mesh, material, animation, prefab, interface or data");
         }
 
         let path = self._scanner:.next();
@@ -476,7 +519,7 @@ pub record SceneReader {
             _ => {}
         }
 
-        PropertyValue::asset(self.asset(key, values))
+        PropertyValue::asset(self.path(key, values))
     }
 
     /**
@@ -511,13 +554,24 @@ pub record SceneReader {
     fn structure(mut self, p: &NodeProperty, key: Token, values: [Token])-> PropertyValue
         throws SyntaxError
     {
+        self:.fields(p.parts(), key, values)
+    }
+
+    /**
+     * @returns: the value of fields between braces, a structure (see structure)
+     * @params:
+     *    - fields: what the fields are
+     *    - key: what they are the value of
+     * */
+    fn fields(mut self, fields: [&NodeProperty], key: Token, values: [Token])-> PropertyValue
+        throws SyntaxError
+    {
         let isBlock = values.len != 0us && values[0].kind == TokenKind::DELIM && values[0].text == "{";
         if !isBlock || SceneReader::blockEnd(values, 0us) != values.len {
             let at = if values.len == 0us { key } else { values[0] };
             throw copy SyntaxError(f"${key.text} must be the fields of a structure, { name: value; }", at.line, at.col);
         }
 
-        let fields = p.parts();
         let mut res = PropertyValue::structure(copy [f.defaultValue for f in fields]);
         let mut given: [[c8]] = [];
         let mut i = 1us;
@@ -619,6 +673,21 @@ pub record SceneReader {
         if SceneReader::isNone(tok) { return ""; }
         if tok.kind != TokenKind::DIRECTIVE {
             throw copy SyntaxError(f"${key.text} must be an asset, @<key>, or none", tok.line, tok.col);
+        }
+
+        tok.text
+    }
+
+    /**
+     * @returns: the path of a file held by a list or a structure, "res:/…", empty for none
+     * */
+    fn path(self, key: Token, values: [Token])-> [c8]
+        throws SyntaxError
+    {
+        let tok = self.single(key, values);
+        if SceneReader::isNone(tok) { return ""; }
+        if tok.kind != TokenKind::STRING {
+            throw copy SyntaxError(f"${key.text} must be the path of a file, \"res:/…\", or none", tok.line, tok.col);
         }
 
         tok.text

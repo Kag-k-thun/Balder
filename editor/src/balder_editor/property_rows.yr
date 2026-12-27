@@ -2,6 +2,7 @@ in property_rows;
 
 use balder_editor::{body_reshape, command, editor, naming, node_picking, value_text};
 use balder_editor::command::{active_camera, body, projection, property};
+use balder_editor::files::file_kind;
 use balder::core::application::signal;
 use balder::core::error;
 use balder::interface;
@@ -12,7 +13,7 @@ use balder::interface::widget::layout::{collapsible, linear};
 use balder::interface::widget::text::_;
 use balder::math::{_, utils};
 use balder::scene::actors::node_classes;
-use balder::scene::asset::{assets, prefab_asset};
+use balder::scene::asset::{assets, data_asset, prefab_asset};
 use balder::scene::description::kind;
 use balder::scene::edit::{body_edit, property_edit};
 use balder::scene::node::node3D;
@@ -190,6 +191,11 @@ pub class PropertyRows over Behavior {
     // The editor of the scene, once bound
     let dmut _editor: (&SceneEditor)? = none;
 
+    // The schema of the nodes shown when it is not the one of their class, none otherwise (see buildFor), and what makes
+    // their changes in the place of the editor of the scene (see runThrough)
+    let mut _given: (&NodeSchema)? = none;
+    let mut _run: (dg (dmut &EditCommand)-> void)? = none;
+
     // The nodes whose properties are shown, and the schema of the class of each
     let dmut _selection: [&Node3D] = [];
     let mut _schemas: [&NodeSchema] = [];
@@ -278,6 +284,15 @@ pub class PropertyRows over Behavior {
     }
 
     /**
+     * Change the nodes another way than through the editor of the scene: what the rows show is not in it (a data asset)
+     * @params:
+     *    - run: makes a change, telling why it cannot be
+     * */
+    pub fn runThrough(mut self, run: dg (dmut &EditCommand)-> void) {
+        self._run = run?;
+    }
+
+    /**
      * @returns: the signal emitted when a file is to be chosen for a property, with the kind of its assets, empty for any
      * file (see giveFile)
      * */
@@ -355,6 +370,7 @@ pub class PropertyRows over Behavior {
         if let Ok(dmut l: &LinearLayout) = self._gui:.find(self._root) { l:.removeChilds(); }
         self._selection = [];
         self._schemas = [];
+        self._given = none;
         self._rows = [];
         self._written = [];
         self._sections = [];
@@ -370,16 +386,17 @@ pub class PropertyRows over Behavior {
      * */
     pub fn build(mut self) {
         self._gui:.holdLayout();
-        if self._full { self:.buildOwnSections(); }
+        if self._full && !self._given.hasValue { self:.buildOwnSections(); }
 
         for schema in self.shownSchemas() {
-            for g in schema.groups {
+            for g in schema.groups if !self.isLeftOut(g.name) {
                 self:.sectionOf(g.name, folded-> g.folded);
             }
 
             for p in schema.properties {
                 // the materials of a mesh have a panel of their own (see MaterialSlotsPanel)
                 if p.kind == PropertyKind::ASSETS && p.asset == "material" { continue; }
+                if self.isLeftOut(p.group) { continue; }
 
                 let mut known = false;
                 for r in self._rows if r.key == p.key() { known = true; }
@@ -391,9 +408,28 @@ pub class PropertyRows over Behavior {
     }
 
     /**
-     * @returns: the schemas the rows are built from: those of the actor classes for the full rows, which show actors
+     * Drop the rows, and create those of the nodes of a schema, which is not the one of their class: nodes in no scene,
+     * whose transform has no row
+     * */
+    pub fn buildFor(mut self, schema: &NodeSchema) {
+        self:.clear();
+        self._given = schema?;
+        self:.build();
+    }
+
+    /**
+     * @returns: true iif a group has no section: the transform of nodes in no scene (see buildFor)
+     * */
+    fn isLeftOut(self, group: [c8])-> bool {
+        self._given.hasValue && group == NodeSchema::TRANSFORM
+    }
+
+    /**
+     * @returns: the schemas the rows are built from: the one given (see buildFor), those of the actor classes for the full
+     * rows, which show actors
      * */
     fn shownSchemas(self)-> [&NodeSchema] {
+        if let Ok(s) = self._given { return copy [s]; }
         if !self._full { return schemas(); }
         copy [c.schema() for c in actorClasses()]
     }
@@ -632,7 +668,7 @@ pub class PropertyRows over Behavior {
     pub fn show(mut self, dmut nodes: [&Node3D]) {
         self:.endPicking();
         self._selection = alias nodes;
-        self._schemas = copy [schemaOfNode(n) for n in self._selection];
+        self._schemas = copy [if let Ok(s) = self._given { s } else { schemaOfNode(n) } for n in self._selection];
         self:.refresh();
     }
 
@@ -1335,14 +1371,15 @@ pub class PropertyRows over Behavior {
     }
 
     /**
-     * Go to what a property refers to: its node is selected, its file shown in the Files panel
+     * Go to what a property refers to: its node is selected, its data asset opened, another file shown in the Files panel
      * */
     #[slot (name-> "show")]
     fn onShow(mut self, key: [c8], b: u8) {
         if b != SDL_BUTTON_LEFT { return; }
         let v = if let Ok(v) = self:.valueOfKey(key) { v } else { return; };
         if v.kind != PropertyKind::NODE {
-            self._sceneAsked:.emit();
+            // a data asset opens in a tab, the panels of the scene staying hidden
+            if !FileKinds::isData(v.text) { self._sceneAsked:.emit(); }
             self._fileShown:.emit(v.text);
             return;
         }
@@ -1473,6 +1510,12 @@ pub class PropertyRows over Behavior {
                 let before = p.get(alias n);
                 let part = if let Ok(d) = p.partAt(address) { d } else { continue; };
                 let held = if let Ok(v) = before.at(address) { v } else { continue; };
+                let refused = dataRefusal(part, change.text);
+                if refused.len != 0us {
+                    self._status(refused);
+                    continue;
+                }
+
                 let after = before.replacing(address, changedValue(part, held, change));
                 if !(after == before) { edits ~= [PropertyEdit(alias n, p, before, after)]; }
             }
@@ -1603,6 +1646,11 @@ pub class PropertyRows over Behavior {
      * Change the scene through the editor, telling in the status bar why the change failed
      * */
     fn run(mut self, dmut command: &EditCommand) {
+        if let Ok(r) = self._run {
+            r(alias command);
+            return;
+        }
+
         if let Ok(dmut e) = alias self._editor {
             {
                 e:.execute(alias command);
@@ -1614,6 +1662,22 @@ pub class PropertyRows over Behavior {
         }
     }
 
+}
+
+/**
+ * @returns: why a property referring to the data assets of a class refuses a file: it is not one, or of another class;
+ * empty when it takes it, and for the other properties
+ * */
+fn dataRefusal(p: &NodeProperty, path: [c8])-> [c8] {
+    if p.dataClass.len == 0us || path.len == 0us { return ""; }
+    let file = Path(path).file();
+    if !FileKinds::isData(path) { return f"${labelOf(p)} takes a data asset of the class ${p.dataClass}: ${file} is not one"; }
+    {
+        let d = DataAsset::read(path, lenient-> true);
+        return if d.className == p.dataClass { "" } else { f"${labelOf(p)} takes a ${p.dataClass}: ${file} is a ${d.className}" };
+    } catch {
+        err: &BalderError => { err.msg }
+    }
 }
 
 /**
