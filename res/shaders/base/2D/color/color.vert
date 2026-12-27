@@ -35,6 +35,10 @@ struct Object {
     // The sector of its centre the shape is cut to, its start clockwise from the top and its extent, in turns, the shape
     // being whole when the extent is 0
     vec2 sector;
+
+    // The curve the shape is drawn as, between the corners of its box: how far its tangents go along x, and its width, in
+    // CSS pixels, the shape being its box when the width is 0
+    vec4 curve;
 };
 
 layout (std430, set = 0, binding = 0) readonly buffer Objects {
@@ -64,6 +68,9 @@ layout (location = 6) flat out float outBlur;
 
 // The sector the shape is cut to, its start clockwise from the top and its extent in turns, whole when the extent is 0
 layout (location = 7) flat out vec2 outSector;
+
+// The curve the shape is drawn as: how far its tangents go along x, and its width, the shape being its box when it is 0
+layout (location = 8) flat out vec2 outCurve;
 
 out gl_PerVertex {
     vec4 gl_Position;
@@ -98,4 +105,5 @@ void main () {
     outRadii = world.radii;
     outBlur = world.blur;
     outSector = world.sector;
+    outCurve = world.curve.xy;
 }
