@@ -47,6 +47,7 @@ my_game/
 # The project of a game made with Balder: its name, its scenes by name, the scene the game starts with, then its settings
 name = "My game"
 main-scene = "main"
+loading-screen = "res:/ui/loading.gui"  # what covers the image as a scene is loaded, none when left out
 
 [scenes]
 main = "res:/scenes/main.scene"
@@ -162,8 +163,9 @@ stops the game first.
 
 The game played reads the input actions of the project (`[actions]`, installed as the editor opens it and again once its
 settings are saved), through the scene while the viewport has the focus: typing in a field of the inspector moves
-nothing. Its requests are run at the next update of the editor (`PlayBar::update`): `changeScene` stops the game, opens
-the scene named in its tab and plays it in the same run, `quitGame` stops it. Nothing is played while the game is exported.
+nothing. Its requests are run at the updates of the editor (`PlayBar::update`) by the `SceneFlow` the runtime uses too:
+`changeScene`, `addScene` and `removeScene` change the nodes played, the document shown staying the one played from, whose
+nodes come back once the game stops; `quitGame` stops it. Nothing is played while the game is exported.
 
 Play starts a run (`startRun`, see `doc/actors.md`), its seed told in the log: the one of the project settings (`[play] seed`),
 the same random choices being made each time, or a new one when it is empty. To play a run again, type the seed of its log.
@@ -219,7 +221,7 @@ the changes of a scene are):
 
 | Tab | Holds |
 |---|---|
-| General | the name of the project, its main scene, the files the export ships as they are (`[export] include`, separated by commas), the archive, the seed of the runs played from the editor (`[play] seed`, not read by the game exported), and the settings of the hulls the export decomposes |
+| General | the name of the project, its main scene, its loading screen (`loading-screen`, a `.gui` file), the files the export ships as they are (`[export] include`, separated by commas), the archive, the seed of the runs played from the editor (`[play] seed`, not read by the game exported), and the settings of the hulls the export decomposes |
 | Window | the title of the window, its width and its height as a share of the screen and a minimum in pixels (written only when they are changed, the other entries of `[window]` kept), resizable, and the resolution the scene renders at |
 | Input | the input actions, a row each with its bindings; *Add* and *Remove* an action, *Add a binding…* takes the next key (by its place on the keyboard), mouse button, notch of the wheel, gamepad button, or gamepad axis pushed past half its range as a binding of the action selected (Escape cancels), *Remove the last* drops its last binding, *Add a motion of the mouse…* binds the mouse moved one way; the dead zone, the sensitivity and the inversion of the action selected |
 
@@ -278,8 +280,9 @@ the last folder written staying; a build cancelled leaves the library loaded as 
 plays a game: it reads its `project.toml`, installs it, loads the library of the game (`GameLibrary::ofProject`: the
 `library` the file names, else the shared target of its `gyllir.toml`), opens its window and plays its main scene in a
 Scene3D filling it (`engine:/config/game.gui`) at the resolution of `[render]`, its active camera, or its first camera,
-drawing it (`GameActivity`). A scene the game asks for (`changeScene`) is built at the next update in place of the one
-played, `quitGame` closes the window. A run starts before the first scene, with the seed of `--seed`, or a new one.
+drawing it (`GameActivity`). The scenes the game asks for (`changeScene`, `addScene`, `removeScene`) are read in
+the background, then built by `SceneFlow` (`balder::game`), under the loading screen of the project when it has one
+(*Loading screen* in the project settings); `quitGame` closes the window. A run starts before the first scene, with the seed of `--seed`, or a new one.
 
 ```
 target/bin/balder-runtime --project path/to/game               # a project, its dev library, the engine in the current directory

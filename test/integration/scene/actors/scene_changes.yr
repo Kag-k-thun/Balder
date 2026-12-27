@@ -1,0 +1,139 @@
+in scene_changes;
+
+use balder::core::application::signal;
+use balder::game::{requests, scene_loading};
+use balder::game::scene_flow::scene_building;
+use balder::math::vector;
+use balder::scene::description;
+use balder::scene::actors::wiring;
+use balder::scene::asset::asset_list;
+use balder::scene::node::node3D;
+use balder::utils::toml_file;
+
+use integration::scene::actors::fixtures;
+use integration::utils::{compare, root};
+
+use std::fs;
+
+// The ids of the nodes of the scenes
+def LEVER = "9a3c1f20-7b6d-4e58-91a2-0c4d5e6f7081";
+def PART  = "5b0e7d13-2c4f-4a69-b8d1-3e2f1a0b9c8d";
+def DOOR  = "11111111-2222-4333-8444-555555555555";
+def OTHER = "c71f0a92-6e3d-4b85-a4f0-7d9e8c1b2a36";
+def LATER = "e2d4c6b8-1a3f-4957-8c0d-6b5a49382716";
+def UNDER = "7f6e5d4c-3b2a-4190-9f8e-a7b6c5d4e3f2";
+
+/**
+ * A scene with a lever staying from a scene to the next, connected to a door under it and to another one beside it
+ * */
+def FIRST = "scene 2;\n"
+    ~ "\nnode #" ~ LEVER ~ " test-switch \"lever\" {\n    persistent: true;\n    on-pressed: #" ~ PART ~ " open #" ~ DOOR ~ " open;\n}\n"
+    ~ "\nnode #" ~ PART ~ " test-door \"part\" {\n    parent: #" ~ LEVER ~ ";\n}\n"
+    ~ "\nnode #" ~ DOOR ~ " test-door \"door\" {\n}\n";
+
+/**
+ * A scene with a lever of the same name elsewhere, connected to its own door
+ * */
+def SECOND = "scene 2;\n"
+    ~ "\nnode #" ~ OTHER ~ " test-switch \"lever\" {\n    position: 1 2 3;\n    persistent: true;\n    on-pressed: #" ~ LATER ~ " open;\n}\n"
+    ~ "\nnode #" ~ UNDER ~ " test-door \"part\" {\n    parent: #" ~ OTHER ~ ";\n}\n"
+    ~ "\nnode #" ~ LATER ~ " test-door \"door\" {\n}\n";
+
+/**
+ * Emit the signal of a lever, then the slots connected to it
+ * */
+fn press(dmut lever: &Node3D, dmut box: &SlotEmitter) {
+    if let dmut s: &TestSwitch = alias lever { s.pressed:.emit(); }
+    box:.emit();
+}
+
+/**
+ * @returns: true iif a node is a door that is opened
+ * */
+fn isOpened(node: &Node3D)-> bool {
+    if let d: &TestDoor = node { d.opened } else { false }
+}
+
+__test a_persistent_node_stays_without_its_connections_to_the_nodes_dropped {
+    let dmut root = copy Root(), dmut box = copy SlotEmitter();
+    let dmut built = alias (copy SceneDescription(FIRST)).build(alias root);
+    connectActors(alias built, alias root, alias box);
+    let dmut lever = alias built[0], dmut door = alias built[1];
+    assert (lever.persistent && !door.persistent && lever.isUnderRoot);
+
+    SceneBuilding::dropUnder(alias root, alias box, persistent-> false);
+    assert (root.childrenInOrder().len == 1us && !door.getParent().hasValue && lever.connections.len == 1us);
+
+    press(alias lever, alias box);
+    assert (!isOpened(door));
+    if let Ok(dmut part: &Node3D) = alias lever:.getChilds()["part"] {
+        assert (isOpened(part) && !part.isUnderRoot);
+    } else {
+        assert (false);
+    }
+
+    SceneBuilding::dropUnder(alias root, alias box, persistent-> true);
+    assert (root.childrenInOrder().len == 0us);
+}
+
+__test a_persistent_node_stands_for_the_one_of_its_name_in_the_next_scene {
+    let dmut root = copy Root(), dmut box = copy SlotEmitter();
+    let dmut built = alias (copy SceneDescription(FIRST)).build(alias root);
+    connectActors(alias built, alias root, alias box);
+    let dmut lever = alias built[0];
+
+    let next = (copy SceneDescription(SECOND)).nodes;
+    SceneBuilding::dropUnder(alias root, alias box, persistent-> false);
+    SceneBuilding::keep(alias lever, next[0]);
+    let dmut later = alias next[1].build(alias root);
+    connectActors(alias copy [alias lever, alias later], alias root, alias box);
+
+    assert (near(lever.position, makeVec3(1.0f, 2.0f, 3.0f)) && lever.guid == next[0].id);
+    if let Ok(dmut part: &Node3D) = alias lever:.getChilds()["part"] { assert (part.guid == next[0].children[0].id); } else { assert (false); }
+
+    press(alias lever, alias box);
+    assert (isOpened(later));
+}
+
+__test the_files_of_a_scene_are_read_in_a_thread {
+    let dir = tempDirectory(prefix-> "balder_scenes_");
+    let first = dir.push("first.scene").toStr(), broken = dir.push("broken.scene").toStr();
+    toml_file::writeFile(first, FIRST);
+    toml_file::writeFile(broken, "scene 2;\n\nnode nothing {");
+
+    let dmut a = copy SceneLoading("first", first, false), dmut b = copy SceneLoading("broken", broken, true);
+    a:.start();
+    b:.start();
+    a:.join();
+    b:.join();
+    removeDir(dir, recursive-> true);
+
+    assert (a:.isFinished() && a:.failure() == "" && b:.isFinished() && b:.failure() != "");
+    if let Ok(d) = a:.description() { assert (d.nodes.len == 2us && d.nodes[0].value("persistent").flag); } else { assert (false); }
+    assert (!b:.description().hasValue);
+}
+
+__test the_assets_of_nodes_are_listed_once {
+    let content = "scene 2;\n\nasset cube mesh \"engine:/meshes/cube\";\nasset sphere mesh \"engine:/meshes/sphere\";\n"
+        ~ "\nnode #" ~ LEVER ~ " mesh \"a\" {\n    mesh: @cube;\n}\n\nnode #" ~ PART ~ " mesh \"b\" {\n    parent: #" ~ LEVER ~ ";\n    mesh: @cube;\n}\n"
+        ~ "\nnode #" ~ DOOR ~ " mesh \"c\" {\n    mesh: @sphere;\n}\n";
+    let list = copy AssetList((copy SceneDescription(content)).nodes, false);
+    assert (list.len == 2us);
+    for i in 0us .. list.len { list.load(i); }
+}
+
+__test the_requests_of_a_game_are_taken_once_in_order {
+    clearGameRequests();
+    addScene("cave");
+    removeScene("cave");
+    changeScene("first");
+    changeScene("second");
+    let parts = takePartRequests();
+    assert (parts.len == 2us && parts[0]._0 == "cave" && parts[0]._1 && !parts[1]._1);
+    assert ((takeSceneRequest() ?? "") == "second");
+    assert (takePartRequests().len == 0us && !takeSceneRequest().hasValue);
+
+    addScene("cave");
+    clearGameRequests();
+    assert (takePartRequests().len == 0us);
+}

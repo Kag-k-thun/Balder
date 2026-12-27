@@ -558,6 +558,29 @@ if self.reachedTheDoor { changeScene("level2"); }
 if a:.pressed("menu") { quitGame(); }
 ```
 
+The files of the scene are read in the background, the scene played going on meanwhile. With a loading screen
+(`loading-screen` of `project.toml`, a `.gui` file), the screen covers the image at once and the game waits under it, its
+`ProgressBar` of the id `progress` (`max: 1`) told how far the scene is.
+
+A node under the root of the scene marked `persistent` ("Kept by the next scene" in the inspector, group *Scenes*) goes
+to the next scene as it is, with the nodes under it: a player and what it holds, the score, a music. When the next scene
+has a node of the same name under its root, the node kept takes its place and its connections, so that each scene can be
+played alone. A game over sets `persistent` to false before it asks for the first scene.
+
+A scene is added to the one played, and removed, by its name too: the rooms of a building near the player, the next part
+of a track, an interior.
+
+```
+#[slot]
+fn onNear(mut self) { addScene("cave"); }
+
+#[slot]
+fn onFar(mut self) { removeScene("cave"); }
+```
+
+Its nodes are built over several updates under a node of the name of the scene, its actors last, all at once; its cameras
+draw nothing. `changeScene` drops the scenes added.
+
 ## Random choices
 
 What a game draws at random comes from its run (`balder::game::run`): a seed, and a stream of numbers for each use, by
