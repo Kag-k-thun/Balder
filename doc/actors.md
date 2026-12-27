@@ -534,6 +534,8 @@ A child of a `FloatingLayout` is anchored to the sides its style sets: `left` an
   size of the window and the scale of the desktop. *Zoom* makes it larger or smaller, for a setting of the player.
 - **Sheets.** They style the widgets of the layer only, and the sheets of the interface around the scene (the editor) do
   not reach them: a layer looks the same played in the editor and in the game. A widget given no colour is transparent.
+  Their conditions read the size of the image as the one of the window, `@when (window.width < 1000)`, before *made for*
+  scales it.
 - **Mouse.** The scene takes the clicks and the cursor but over the widgets that use them (a button, a field, a widget
   with a tooltip or whose click is listened to), and everywhere while it holds the mouse (`capturesMouse`).
 
@@ -549,6 +551,9 @@ An `on-…` attribute names one of the slots every layer has, those of the scree
 the signals of the widgets it finds (`button:.clicked():.connect(…)`). A widget inside another one with an id is found by its
 path, `hud:.find("card-1/title")`. `shown` hides a layer and keeps its widgets. Several layers are drawn in the
 order they enter the scene, the last one over the others, and leave it with the nodes they are under.
+
+The editor previews the file in a tab, in an image of any size, and over the viewport (see *The interfaces* in
+`doc/editor.md`). A file that cannot be read keeps the last version read, `problem` telling why.
 
 An export ships the file with what it and its sheets name: the files they import, their fonts and their images.
 

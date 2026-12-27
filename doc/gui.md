@@ -910,7 +910,7 @@ LinearLayout.row {
 | Variable | Value |
 |---|---|
 | `width`, `height` | the space available to the widget: the content box of its nearest ancestor whose size on that axis is fixed, the window for the root |
-| `window.width`, `window.height` | the size of the window, in layout pixels |
+| `window.width`, `window.height` | the size of the window, in layout pixels; in the sheets of an interface layer of a scene, the size of the image it covers |
 | `window.scale` | the display scale, 1.5 on an output scaled to 150% |
 | `window.density` | the physical pixels in a layout pixel |
 | `window.dpi` | the dots per inch of the display |
