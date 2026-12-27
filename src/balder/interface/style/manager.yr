@@ -3,6 +3,7 @@ in manager;
 use balder::interface::font::family;
 use balder::interface::loader::parser;
 use balder::interface::style::{conditions, implem};
+use balder::math::vector;
 
 /**
  * A @font-face rule of a style sheet, registering the faces of a font file in a family
@@ -51,6 +52,13 @@ pub record Element {
 
     // The states the widget is in
     pub let states: [[c8]] = [];
+
+    // The layer the widget is the root of, the widgets under it styled by the sheets of the layer only, "" for a widget
+    // starting none
+    pub let layer: [c8] = "";
+
+    // The scale of the pixels of the styles of the layer
+    pub let scale: f32 = 1.0f;
 }
 
 /**
@@ -70,6 +78,9 @@ record HeldRule {
 
     // The variables read by its condition and by those of its @when blocks
     pub let reads: [[c8]];
+
+    // The layer of its sheet, whose widgets alone it styles, "" for a sheet of the interface
+    pub let layer: [c8];
 }
 
 /**
@@ -106,6 +117,11 @@ record Match {
  * A computed style starts from the inherited properties of the computed style of the parent(Style::inherit): a part
  * inherits from its widget, and a widget from its parent. The inline style of a widget, set by code, comes after every
  * rule, as the style attribute of an HTML element.
+ *
+ * A widget may be the root of a layer (Element.layer), an interface of its own over another one: it and the widgets
+ * under it are styled by the sheets added for that layer only, their selectors not reaching the ancestors of the root,
+ * which inherits nothing from them, the pixels of their styles are multiplied by the scale of the layer, and a widget
+ * given no colour has a transparent background, what is under the layer being seen through it.
  * */
 pub class StyleManager {
 
@@ -143,10 +159,11 @@ pub class StyleManager {
      * Add the rules of a sheet, after those already added
      * @params:
      *    - origin: where the sheet comes from
+     *    - layer: the layer whose widgets the sheet styles, "" for those of the interface, in no layer
      * */
-    pub fn addSheet(mut self, sheet: StyleSheet, origin: SheetOrigin = SheetOrigin::APPLICATION) {
+    pub fn addSheet(mut self, sheet: StyleSheet, origin: SheetOrigin = SheetOrigin::APPLICATION, layer: [c8] = "") {
         for rule in sheet.rules {
-            self:.insertRule(rule, origin-> origin);
+            self:.insertRule(rule, origin-> origin, layer-> layer);
         }
     }
 
@@ -154,14 +171,15 @@ pub class StyleManager {
      * Add a rule, after those already added
      * @params:
      *    - origin: where the sheet of the rule comes from
+     *    - layer: the layer whose widgets the rule styles, "" for those of the interface, in no layer
      * */
-    pub fn insertRule(mut self, rule: StyleRule, origin: SheetOrigin = SheetOrigin::APPLICATION) {
+    pub fn insertRule(mut self, rule: StyleRule, origin: SheetOrigin = SheetOrigin::APPLICATION, layer: [c8] = "") {
         let reads = StyleManager::readsOf(rule);
         for name in reads {
             self._variables[name] = true;
         }
 
-        self._rules ~= [HeldRule(rule, origin, self._rules.len, reads)];
+        self._rules ~= [HeldRule(rule, origin, self._rules.len, reads, layer)];
         for sel in rule.selectors {
             for i, c in sel.compounds {
                 if i + 1us != sel.compounds.len {
@@ -213,8 +231,9 @@ pub class StyleManager {
      * */
     pub fn reads(self, path: [Element])-> [[c8]] {
         let mut result: [[c8]] = [];
+        let (inLayer, layer, _) = StyleManager::layerOf(path);
         for h in self._rules {
-            if h.reads.len != 0us && StyleManager::matchesAny(h.rule, path) {
+            if h.reads.len != 0us && h.layer == layer && StyleManager::matchesAny(h.rule, inLayer) {
                 for name in h.reads {
                     if !StyleManager::includes(result, copy [name]) { result ~= [name]; }
                 }
@@ -238,19 +257,22 @@ pub class StyleManager {
     pub fn compute(self, path: [Element], parent: &Style, parts: [[c8]] = [], inline: (&Style)? = none,
                    scope: ConditionScope = ConditionScope())-> &Style
     {
+        let (inLayer, layer, scale) = StyleManager::layerOf(path);
         let dmut style = copy Style();
-        style:.inherit(parent);
-        self.cascade(alias style, path, "", [], scope);
+
+        // the root of a layer inherits nothing of the interface it is over
+        if layer == "" || inLayer.len != 1us { style:.inherit(parent, scale); }
+        self.cascade(alias style, inLayer, layer, "", [], scope);
         if let Ok(i) = inline {
             style:.merge(i);
         }
 
         let mut names = parts;
-        for h in self._rules {
+        for h in self._rules if h.layer == layer {
             for sel in h.rule.selectors {
                 let last = sel.compounds[$ - 1us];
                 if last.part != "" && last.part !in names && last.partStates.len == 0us {
-                    if StyleManager::matches(sel, path, last.part, []) {
+                    if StyleManager::matches(sel, inLayer, last.part, []) {
                         names ~= [last.part];
                     }
                 }
@@ -258,10 +280,13 @@ pub class StyleManager {
         }
 
         for name in names {
-            style.subItems[name] = self.computePart(path, style, name, scope-> scope);
+            let dmut p = copy Style();
+            p:.inherit(style);
+            self.cascade(alias p, inLayer, layer, name, [], scope);
+            style.subItems[name] = p;
         }
 
-        style
+        style.scaled(scale)
     }
 
     /**
@@ -277,11 +302,12 @@ pub class StyleManager {
     pub fn computePart(self, path: [Element], owner: &Style, part: [c8], states: [[c8]] = [],
                        scope: ConditionScope = ConditionScope())-> &Style
     {
+        let (inLayer, layer, scale) = StyleManager::layerOf(path);
         let dmut style = copy Style();
-        style:.inherit(owner);
-        self.cascade(alias style, path, part, states, scope);
+        style:.inherit(owner, scale);
+        self.cascade(alias style, inLayer, layer, part, states, scope);
 
-        style
+        style.scaled(scale)
     }
 
     /*!
@@ -293,11 +319,11 @@ pub class StyleManager {
      */
 
     /**
-     * Apply the rules matching a widget, or one of its parts, to a style, in the order of the cascade
+     * Apply the rules of a layer matching a widget, or one of its parts, to a style, in the order of the cascade
      * */
-    fn cascade(self, dmut style: &Style, path: [Element], part: [c8], partStates: [[c8]], scope: ConditionScope) {
+    fn cascade(self, dmut style: &Style, path: [Element], layer: [c8], part: [c8], partStates: [[c8]], scope: ConditionScope) {
         let mut matched: [mut Match] = [];
-        for i, h in self._rules {
+        for i, h in self._rules if h.layer == layer {
             let applies = if let Ok(c) = h.rule.condition { holds(c, scope) } else { true };
             if applies {
                 let mut best: (u64)? = none;
@@ -328,6 +354,8 @@ pub class StyleManager {
                 }
             }
         }
+
+        if layer != "" && !style.backgroundColor._0 && !style.color._0 { style.backgroundColor = (true, vec4()); }
     }
 }
 
@@ -335,6 +363,22 @@ pub class StyleManager {
  * The matching of the selectors and their specificity
  * */
 pub mod StyleManager {
+
+    /**
+     * @returns:
+     *    - .0: the path up to the root of the layer the widget is in, the whole of it in no layer
+     *    - .1: the name of the layer, "" in none
+     *    - .2: the scale of the pixels of its styles, 1 in none
+     * @params:
+     *    - path: the widget, then its ancestors up to the root
+     * */
+    pub fn layerOf(path: [Element])-> ([Element], [c8], f32) {
+        for i, e in path if e.layer != "" {
+            return (path[0us .. i + 1us], e.layer, e.scale);
+        }
+
+        (path, "", 1.0f)
+    }
 
     /**
      * @returns: true iif a selector styles a part of a widget(or the widget itself when part is "") in some states of
