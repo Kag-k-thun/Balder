@@ -167,6 +167,8 @@ The field is mutable, private ones included, of one of the types of the properti
 | `color` | `false` | a `vec3` holding a colour |
 | `asset` | `false` | a `[c8]` holding the path of a file of the project (`res:/…`) |
 | `data` | none | a `[c8]` holding the path of a data asset, the name of its class (see `#[dataAsset]`): another file is refused |
+| `prefab` | `false` | a `[c8]` holding the path of a prefab, a scene file: what an actor adds to the scene while it is played (see *In the game*) |
+| `scene` | `false` | a `[c8]` naming a scene of the project (see *Asking the runtime*): a dropdown of its scenes |
 | `layers` | `false` | a `u32` holding the bits of the collision layers |
 | `degrees` | `false` | an angle in radians, given in degrees by the scene files and the inspector |
 | `clip` | none | a `[c8]` naming a clip of a mesh, the property of the actor giving that mesh (see *Clips*): a dropdown of its clips |
@@ -331,6 +333,25 @@ has no such slot, or its slot does not take the payload of the signal; the actor
 connections without them being made. The actors built in code connect their signals themselves:
 `lever.pressed:.connect(alias box, &door:.open)`, or give a node its connections (`node.connections = …`) before
 building, as the scene files do.
+
+An actor adds an instance of a prefab to the scene it is in, and removes a node from it:
+
+```
+if let Ok(dmut scene) = alias self:.getScene() {
+    scene:.instantiateLater("res:/prefabs/crate.scene", RigidTransform(marker.transformation), (&self:.placed)?);
+    scene:.removeLater(alias old);
+}
+```
+
+Both wait until every actor ticked, and are made before the physics steps, no frame being drawn meanwhile: an actor
+never ticks in a scene half changed. The instance goes under the root of the scene, named after its file (`crate`,
+`crate_2`…), its signals connected; its actors tick from the next tick on. The last argument is given the instance once
+it is in the scene (`fn placed(mut self, dmut node: &Node3D)`), `none` when nothing is done with it. A prefab that
+cannot be read is logged as an error, and left out.
+
+Reading the files of a prefab takes a while the first time: `Assets::preload(path)` loads them as the scene starts (see
+`doc/assets.md`). The places are the markers of the scene, by their purpose for one:
+`Marker3D::ofPurpose(alias self:.getRoot(), MarkerPurpose::SPAWN)`.
 
 ## Clips
 
@@ -536,6 +557,36 @@ by its name in `[scenes]`, or to quit, both run at its next update, never inside
 if self.reachedTheDoor { changeScene("level2"); }
 if a:.pressed("menu") { quitGame(); }
 ```
+
+## Random choices
+
+What a game draws at random comes from its run (`balder::game::run`): a seed, and a stream of numbers for each use, by
+its name. The same seed gives the same choices, and the choices of a use do not depend on how many numbers the others
+drew:
+
+```
+let dmut rooms = alias randomStream("rooms");
+if let Ok(i) = weightedIndex(alias rooms, copy [r.weight for r in self.rooms]) { changeScene(self.rooms[i].scene); }
+```
+
+`weightedIndex` draws an index as often as its weight, from a list of structures edited in the inspector for one:
+
+```
+#[structure]
+@data
+pub record Room {
+    #[export (scene-> true)]
+    pub let mut scene: [c8] = "";
+
+    #[export (min-> 0.0f)]
+    pub let mut weight: f32 = 1.0f;
+}
+```
+
+The program starts a run before the first scene and logs its seed; the run goes on from a scene to the next. `Play` starts
+one with the seed of the project settings, a new one when it has none (see `doc/editor.md`), and the runtime with the one of
+`--seed`. A game starts another with `startRun(newSeed())`. `runNumber()` tells whether what a game kept from a scene to the
+next is of the run going on.
 
 ## Inheritance
 

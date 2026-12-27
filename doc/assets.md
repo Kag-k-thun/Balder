@@ -153,6 +153,10 @@ A game adds an instance to its scene while it is played:
 let dmut foe = alias Assets::prefab("res:/prefabs/foe.scene").instantiate("foe", alias parent);
 ```
 
+From an actor, `Scene::instantiateLater` adds it once every actor ticked (see `doc/actors.md`). `Assets::preload(path)` loads
+the meshes, the materials, the clips and the data assets of the nodes of a prefab, and those of the prefabs they name, once:
+its meshes keep their vertices (`MeshAsset::keep`), so that no file is read again for the instances created later.
+
 The materials local to the file of a prefab are those of its instances. The export of a game follows the prefabs its scenes
 name, with the files they name in turn.
 
