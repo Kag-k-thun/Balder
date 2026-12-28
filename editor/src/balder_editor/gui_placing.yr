@@ -1,0 +1,510 @@
+in gui_placing;
+
+use balder::core::application::signal;
+use balder::interface;
+use balder::interface::loader::{gui_source, parser};
+use balder::interface::loader::registry::behaviors;
+use balder::interface::widget;
+use balder::interface::widget::button::dropdown;
+use balder::interface::widget::layout::linear;
+use balder::interface::widget::layout::floating;
+use balder::interface::widget::layout::floating::axis;
+use balder::math::vector;
+
+use balder_editor::{gui_document, gui_grip, gui_stage, gui_structure, gui_styles};
+
+// The preview, and the sides the widget selected is held by, in the editor of the .gui files (see gui.gui)
+def STAGE      = "BODY/GUI/VIEW/STAGE";
+def PLACE      = "BODY/GUI/FIELDS/PLACE";
+def HORIZONTAL = "BODY/GUI/FIELDS/PLACE/HORIZONTAL/VALUE";
+def VERTICAL   = "BODY/GUI/FIELDS/PLACE/VERTICAL/VALUE";
+
+// The class of a widget taking no room (see inspector.style)
+def ABSENT = "absent";
+
+// How far the cursor goes before a click is a drag, in pixels
+def THRESHOLD = 4.0f;
+
+// The thickness of the line showing where a widget goes, in pixels
+def LINE = 3.0f;
+
+/**
+ * The widgets of the .gui file shown (see GuiPanel) selected, moved and resized with the mouse in its preview, mounted under the
+ * behavior 'guiplace'
+ * @info: a widget dragged is only drawn elsewhere; the change is made once it is dropped, in its sheet for its place in a
+ * floating layout or its size (see GuiStyles::place), in the file for its place among the children of a linear one. The sizes
+ * are those of the sheets, in the pixels of the screen the file is made for whatever the size of the preview
+ * */
+#[behavior]
+pub class GuiPlacing over Behavior {
+
+    // The interface holding the preview, and the other parts of the editor of the file
+    let dmut _gui: &WidgetManager;
+    let dmut _structure: &GuiStructure;
+    let dmut _styles: &GuiStyles;
+
+    // Shows a message in the status bar
+    let _status: dg ([c8])-> void;
+
+    // The document shown, the version of it the preview shows, none for an older one, and the path of the widget marked in it
+    let dmut _document: (&GuiDocument)? = none;
+    let mut _source: (&GuiSource)?      = none;
+    let mut _marked: [usize]            = [];
+
+    // Where the left button was pressed, none while it is not held; the handle it was on, none to move the widget; true for the
+    // widget under the cursor to be selected once it is released, and once the cursor went far enough
+    let mut _from: (vec2)?    = none;
+    let mut _grip: (GuiGrip)? = none;
+    let mut _selects: bool    = false;
+    let mut _drags: bool      = false;
+
+    // The places of the widget dragged on each axis as the drag started, the position of its margin box in layout pixels, the
+    // scale of the preview, and what the status bar tells
+    let mut _fromX: FloatingAxis = FloatingAxis(none, none, none, 0.0f, 0.0f, 0.0f);
+    let mut _fromY: FloatingAxis = FloatingAxis(none, none, none, 0.0f, 0.0f, 0.0f);
+    let mut _fromPos: vec2       = vec2();
+    let mut _scale: f32          = 1.0f;
+    let mut _told: [c8]          = "";
+
+    // What the drag changes: the places of the widget on each axis, or its place among the children of its parent
+    let mut _changes: [([c8], [c8])] = [];
+    let mut _index: (usize)?         = none;
+
+    /**
+     * @params:
+     *    - gui: the interface holding the preview
+     *    - status: shows a message in the status bar
+     *    - structure: selects the widgets, and moves them in the file
+     *    - styles: writes their places in the sheets
+     * */
+    pub self (
+        dmut gui: &WidgetManager,
+        status: dg ([c8])-> void,
+        dmut structure: &GuiStructure,
+        dmut styles: &GuiStyles,
+    )
+        with _gui = alias gui
+        , _structure = alias structure
+        , _styles = alias styles
+        , _status = status
+    {}
+
+    /**
+     * Follow the mouse over the preview, once the interface is loaded
+     * @params:
+     *    - box: the mailbox the slots are emitted in
+     * */
+    pub fn bind(mut self, dmut box: &SlotEmitter) {
+        if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) {
+            s:.hovered():.connect(alias box, &self:.onHovered);
+            s:.pointed():.connect(alias box, &self:.onPointed);
+            s:.moved():.connect(alias box, &self:.onMoved);
+            s:.dropped():.connect(alias box, &self:.onDropped);
+            s:.left():.connect(alias box, &self:.onLeft);
+        }
+
+        if let Ok(dmut d: &Dropdown) = self._gui:.find(HORIZONTAL) {
+            d:.setItems(copy ["Left", "Right", "Both sides"]);
+        }
+        if let Ok(dmut d: &Dropdown) = self._gui:.find(VERTICAL) { d:.setItems(copy ["Top", "Bottom", "Both sides"]); }
+    }
+
+    /**
+     * Follow a document, or another widget selected in it, once it is marked in the preview
+     * @params:
+     *    - document: the document shown, none for no document
+     *    - source: the version the preview shows, none when it is not the last one
+     * */
+    pub fn follow(mut self, dmut document: (&GuiDocument)?, source: (&GuiSource)?) {
+        self:.forget();
+        self._document = alias document;
+        self._source = source;
+        self._marked = if let Ok(d) = self._document && source.hasValue { d.selection } else { [] };
+
+        let mut grips  = GuiGrips::NONE;
+        let mut floats = false;
+        if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) {
+            if let Ok(w) = s:.marked() && self._marked.len > 1us {
+                floats = GuiPlacing::isFloating(w);
+                grips = if floats { GuiGrips::ALL } else { GuiGrips::TRAILING };
+                if floats {
+                    self:.writeAnchor(HORIZONTAL, GuiPlacing::axisOf(w, 1.0f, true).anchor());
+                    self:.writeAnchor(VERTICAL, GuiPlacing::axisOf(w, 1.0f, false).anchor());
+                }
+            }
+
+            s:.setGrips(grips);
+        }
+
+        if let Ok(dmut w) = alias self._gui:.find(PLACE) {
+            if floats != (ABSENT !in w.getClasses()) {
+                w:.setClasses(copy [c for c in w.getClasses() if c != ABSENT]
+                              ~ (if floats { [] } else { copy [ABSENT] }));
+            }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          MOUSE          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * The cursor moves over the preview: the widget it would select is outlined
+     * */
+    fn onHovered(mut self, at: vec2) {
+        if self._from.hasValue { return; }
+        if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) {
+            let mut place: ([c8], usize, usize)? = none;
+            if self._source.hasValue && !s.gripAt(at).hasValue {
+                let dmut view = alias s.view;
+                if let Ok(w) = view:.widgetAt(at, &self.isOwn) {
+                    let written = w.getWritten();
+                    place = ((written.file, written.line, written.col))?;
+                }
+            }
+
+            s:.hint(place);
+        }
+    }
+
+    /**
+     * The left button is pressed: on a handle of the widget selected, or on the widget itself, it is ready to be dragged;
+     * elsewhere the widget there is selected first, to be dragged as well
+     * */
+    fn onPointed(mut self, at: vec2) {
+        self:.forget();
+        if !self._source.hasValue { return; }
+        if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) {
+            s:.hint(none);
+            self._from = (at)?;
+            self._grip = s.gripAt(at);
+            if self._grip.hasValue { return; }
+
+            // the one selected is dragged by any of the widgets it holds, a click selecting the one there
+            if let Ok(w) = s:.marked() && self._marked.len > 1us {
+                self._selects = GuiPlacing::isMovable(w) && GuiPlacing::holds(w, at);
+            }
+        }
+
+        if !self._selects { self:.selectAt(at); }
+    }
+
+    /**
+     * Select the innermost widget of the file at a point, an instance of a component as a whole, none when there is none
+     * */
+    fn selectAt(mut self, at: vec2) {
+        let source = if let Ok(s) = self._source { s } else { return; };
+        if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) {
+            let mut path: [usize] = [];
+            let dmut view         = alias s.view;
+            if let Ok(w) = view:.widgetAt(at, &self.isOwn) {
+                let written = w.getWritten();
+                path = source.pathAt(written.line, written.col) ?? [];
+            }
+
+            self._structure:.select(path);
+        }
+    }
+
+    /**
+     * The cursor moves while the button is held: the widget selected follows it, or its handle does
+     * */
+    fn onMoved(mut self, at: vec2) {
+        let from = if let Ok(f) = self._from { f } else { return; };
+        let d    = if let Ok(d) = self._document { d } else { return; };
+        if !self._drags && (at - from).length() < THRESHOLD { return; }
+
+        // the widget just selected may not be the one marked yet
+        if self._marked.len < 2us || self._marked != d.selection { return; }
+
+        if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) {
+            let w = if let Ok(w) = s:.marked() { w } else { return; };
+            if self._grip.hasValue || GuiPlacing::isFloating(w) {
+                self:.dragBox(alias s, at - from);
+            } else if let Ok(p: &LinearLayout) = w.getParent() {
+                self:.dragAmong(alias s, p, at);
+            }
+        }
+    }
+
+    /**
+     * Draw the widget selected moved, or resized by the handle held
+     * @params:
+     *    - by: how far the cursor went, in layout pixels
+     * */
+    fn dragBox(mut self, dmut s: &GuiStage, by: vec2) {
+        let w      = if let Ok(w) = s:.marked() { w } else { return; };
+        let parent = if let Ok(p) = w.getParent() { p } else { return; };
+
+        // the places it was at when the button was pressed, the widget being drawn elsewhere since
+        if !self._drags {
+            self._scale = (alias s.view).scale;
+            self._fromX = GuiPlacing::axisOf(w, self._scale, true);
+            self._fromY = GuiPlacing::axisOf(w, self._scale, false);
+            self._fromPos = w.getAbsolutePosition();
+            self._drags = true;
+        }
+
+        let away = by / self._scale;
+        let mut x = self._fromX, mut y = self._fromY;
+        if let Ok(g) = self._grip {
+            if g.x != 0 { x = x.resized(away.x, g.x < 0); }
+            if g.y != 0 { y = y.resized(away.y, g.y < 0); }
+        } else {
+            x = x.moved(away.x);
+            y = y.moved(away.y);
+        }
+
+        self._changes = x.changes(self._fromX, true) ~ y.changes(self._fromY, false);
+
+        let moved = makeVec2(x.position() - self._fromX.position(), y.position() - self._fromY.position());
+        let size  = makeVec2(x.extent + x.margins, y.extent + y.margins);
+        s:.dragTo(self._fromPos + moved * self._scale, size * self._scale, parent.getAbsoluteInnerSize());
+
+        let mut told = "";
+        for c in self._changes { told = told ~ (if told.len == 0us { "" } else { ", " }) ~ f"${c._0} ${c._1}"; }
+        if told != self._told {
+            self._told = told;
+            self._status(told);
+        }
+    }
+
+    /**
+     * Show where the widget selected goes among the children of a linear layout
+     * */
+    fn dragAmong(mut self, dmut s: &GuiStage, parent: &LinearLayout, at: vec2) {
+        let source = if let Ok(x) = self._source { x } else { return; };
+        let row    = parent.isRow();
+        let under  = self._marked[0us .. $ - 1us];
+        self._drags = true;
+        self._index = none;
+
+        let mut edge = 0.0f;
+        for i in 0u32 .. parent.getNbChilds() {
+            let c       = parent.getChild(i);
+            let written = c.getWritten();
+            let path    = source.pathAt(written.line, written.col) ?? [];
+            if path.len != self._marked.len || path[0us .. $ - 1us] != under { continue; }
+
+            let from  = GuiPlacing::along(row, c.getAbsolutePosition());
+            let size  = GuiPlacing::along(row, c.getAbsoluteSize());
+            let place = path[$ - 1us];
+            if GuiPlacing::along(row, at) < from + size / 2.0f {
+                self._index = (place)?;
+                edge = from;
+                break;
+            }
+
+            self._index = (place + 1us)?;
+            edge = from + size;
+        }
+
+        if self._index.hasValue {
+            let pos = parent.getAbsoluteInnerPosition(), size = parent.getAbsoluteInnerSize();
+            let start = edge - LINE / 2.0f;
+            if row {
+                s:.lineTo(makeVec2(start, pos.y), makeVec2(LINE, size.y));
+            } else {
+                s:.lineTo(makeVec2(pos.x, start), makeVec2(size.x, LINE));
+            }
+        }
+    }
+
+    /**
+     * The button is released: the change is made, or the widget clicked is selected
+     * */
+    fn onDropped(mut self) {
+        let from = if let Ok(f) = self._from { f } else { return; };
+        let changes = self._changes, index = self._index, path = self._marked;
+        let drags = self._drags, selects = self._selects, resizes = self._grip.hasValue;
+        self:.forget();
+        if !drags {
+            if selects { self:.selectAt(from); }
+            return;
+        }
+
+        if let Ok(i) = index {
+            // before or after itself, it stays where it is
+            if i != path[$ - 1us] && i != path[$ - 1us] + 1us {
+                self._structure:.moveTo(copy [path], path[0us .. $ - 1us], i);
+            }
+        } else {
+            self:.place(changes, if resizes { "Resized" } else { "Moved" });
+        }
+    }
+
+    /**
+     * The drag is given up, or the cursor leaves the preview
+     * */
+    fn onLeft(mut self) {
+        if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) { s:.hint(none); }
+        self:.forget();
+    }
+
+    /**
+     * Forget the drag, the widgets being drawn where their layouts place them again
+     * */
+    fn forget(mut self) {
+        if self._drags {
+            if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) { s:.release(); }
+        }
+
+        self._from = none;
+        self._grip = none;
+        self._selects = false;
+        self._drags = false;
+        self._changes = [];
+        self._index = none;
+        self._told = "";
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          SIDES          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * The widget selected is held by the left, the right or both sides of its layout, staying where it is
+     * */
+    #[slot(name-> "horizontal")]
+    fn onHorizontal(mut self, index: usize) {
+        self:.anchor(index, true);
+    }
+
+    /**
+     * The widget selected is held by the top, the bottom or both sides of its layout, staying where it is
+     * */
+    #[slot(name-> "vertical")]
+    fn onVertical(mut self, index: usize) {
+        self:.anchor(index, false);
+    }
+
+    fn anchor(mut self, index: usize, row: bool) {
+        if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) {
+            let w = if let Ok(w) = s:.marked() { w } else { return; };
+            if self._marked.len < 2us || !GuiPlacing::isFloating(w) { return; }
+
+            let from = GuiPlacing::axisOf(w, (alias s.view).scale, row);
+            let to = from.anchored(
+                if index == 0us {
+                    FloatingAnchor::START
+                } else if index == 1us {
+                    FloatingAnchor::END
+                } else {
+                    FloatingAnchor::BOTH
+                },
+            );
+
+            if !self:.place(to.changes(from, row), "Anchored") {
+                self:.writeAnchor(if row { HORIZONTAL } else { VERTICAL }, from.anchor());
+            }
+        }
+    }
+
+    fn writeAnchor(mut self, path: [c8], anchor: FloatingAnchor) {
+        if let Ok(dmut d: &Dropdown) = self._gui:.find(path) { d:.setSelected(cast!usize(anchor)); }
+    }
+
+    /**
+     * Write the place of the widget selected in its sheet, in a single change
+     * @params:
+     *    - change: what was done to it, in a word
+     * */
+    fn place(mut self, values: [([c8], [c8])], change: [c8])-> bool {
+        let mut name = "a widget";
+        if let Ok(s) = self._source {
+            if let Ok(n) = s.nodeAt(self._marked) { name = if n.id.len != 0us { "#" ~ n.id } else { n.typeName }; }
+        }
+
+        self._styles:.place(values, f"${change} ${name}")
+    }
+
+    /**
+     * @returns: true iif a widget of the preview is written in the tree of the widgets of the file, neither in one of its
+     * components nor in another file
+     * */
+    fn isOwn(self, w: &Widget)-> bool {
+        let written = w.getWritten();
+        if let Ok(d) = self._document && written.file == d.path {
+            if let Ok(s) = self._source {
+                if let Ok(p) = s.pathAt(written.line, written.col) { return !s.isInComponent(p); }
+            }
+        }
+
+        false
+    }
+}
+
+/**
+ * The places of the widgets of the preview
+ * */
+@companion
+mod GuiPlacing {
+
+    /**
+     * @returns: true iif a widget is a child of a floating layout
+     * */
+    pub fn isFloating(w: &Widget)-> bool {
+        if let Ok(_: &FloatingLayout) = w.getParent() { true } else { false }
+    }
+
+    /**
+     * @returns: true iif a widget can be moved in its layout
+     * */
+    pub fn isMovable(w: &Widget)-> bool {
+        if let Ok(_: &LinearLayout) = w.getParent() { return true; }
+        isFloating(w)
+    }
+
+    /**
+     * @returns: true iif a point of the window is over a widget
+     * */
+    pub fn holds(w: &Widget, at: vec2)-> bool {
+        let from = w.getAbsolutePosition(), to = from + w.getAbsoluteSize();
+        at.x >= from.x && at.y >= from.y && at.x < to.x && at.y < to.y
+    }
+
+    /**
+     * @returns: the place of a widget in its layout on an axis, in the pixels of the sheets
+     * @params:
+     *    - scale: the number of layout pixels a pixel of the sheets takes
+     *    - row: true for the horizontal axis
+     * */
+    pub fn axisOf(w: &Widget, scale: f32, row: bool)-> FloatingAxis {
+        let style = w.getStyle();
+        let inner = if let Ok(p) = w.getParent() { p.getAbsoluteInnerSize() } else { w.getAbsoluteSize() };
+        let (start, end, size) = if row {
+            (style.left, style.right, style.width._1)
+        } else {
+            (style.top, style.bottom, style.height._1)
+        };
+
+        let margins = along(row, w.getMarginSize(inner)) / scale;
+        let extent  = along(row, w.getAbsoluteSize()) / scale - margins;
+        FloatingAxis(
+            if start._0 { ((start._1).scaled(1.0f / scale))? } else { none },
+            if end._0 { ((end._1).scaled(1.0f / scale))? } else { none },
+            if size.isAuto() {
+                none
+            } else if size.isLength() {
+                (size.length.scaled(1.0f / scale))?
+            } else {
+                (Length(extent))?
+            },
+            along(row, inner) / scale,
+            margins,
+            extent,
+        )
+    }
+
+    pub fn along(row: bool, v: vec2)-> f32 {
+        if row { v.x } else { v.y }
+    }
+}
