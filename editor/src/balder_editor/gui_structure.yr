@@ -1,0 +1,668 @@
+in gui_structure;
+
+use balder::core::application::signal;
+use balder::core::error;
+use balder::game::scene_names;
+use balder::interface;
+use balder::interface::loader::{gui_source, parser};
+use balder::interface::loader::registry::behaviors;
+use balder::interface::widget;
+use balder::interface::widget::button::dropdown;
+use balder::interface::widget::layout::linear;
+use balder::interface::widget::text::{input, label};
+use balder::interface::widget::tree::{drop, view};
+use balder::utils::{log, path};
+
+use balder_editor::{editor, gui_document, gui_field, gui_fields, gui_tree};
+
+use std::{fs, syntax};
+
+use ::sdl3::{keycode, mouse};
+
+// The path of the tree of the widgets and of the fields of the one selected, in the editor of the .gui files (see gui.gui)
+def TREE   = "BODY/GUI/STRUCTURE/TREE";
+def TYPE   = "BODY/GUI/STRUCTURE/ADD/TYPE";
+def FIELDS = "BODY/GUI/FIELDS";
+def ROWS   = "BODY/GUI/FIELDS/ROWS";
+def ORIGIN = "BODY/GUI/FIELDS/ORIGIN";
+
+// The class of a widget taking no room (see inspector.style)
+def ABSENT = "absent";
+
+/**
+ * The structure of the .gui file shown (see GuiPanel), mounted under the behavior 'guitree': the tree of its widgets, added,
+ * moved and removed, and the fields of the one selected (see GuiFields), each change being one of the text of the file (see
+ * GuiDocument)
+ * @info: the widgets of a component of another file are not in the tree: the component is changed in its own tab
+ * */
+#[behavior]
+pub class GuiStructure over Behavior {
+
+    // The interface holding the tree and the fields
+    let dmut _gui: &WidgetManager;
+
+    // Shows a message in the status bar
+    let _status: dg ([c8])-> void;
+
+    // The editor of the scenes, once bound, whose scene has the screens a button opens
+    let dmut _editor: (&SceneEditor)? = none;
+
+    // The document shown, none while another one is
+    let dmut _document: (&GuiDocument)? = none;
+
+    // The widgets of the file, and what they can be, none while it or a file it imports cannot be read
+    let dmut _tree: &GuiTree       = copy GuiTree();
+    let mut _fields: (&GuiFields)? = none;
+
+    // The fields shown, a row each, and the widget they are of
+    let mut _rows: [GuiField] = [];
+    let mut _shown: [usize]   = [];
+
+    // The types a widget can be added of, as the dropdown lists them
+    let mut _types: [[c8]] = [];
+
+    // Emitted when the text of the document changed, when another widget is selected, and with the path of a file to open
+    let dmut _edited: &Signal!{()}      = copy Signal!{()} ();
+    let dmut _picked: &Signal!{()}      = copy Signal!{()} ();
+    let dmut _fileAsked: &Signal!{[c8]} = copy Signal!{[c8]} ();
+
+    /**
+     * @params:
+     *    - gui: the interface holding the tree and the fields
+     *    - status: shows a message in the status bar
+     * */
+    pub self (dmut gui: &WidgetManager, status: dg ([c8])-> void)
+        with _gui = alias gui
+        , _status = status
+    {}
+
+    /**
+     * Show the widgets in the tree, once the interface is loaded
+     * @params:
+     *    - editor: the editor of the scenes
+     *    - box: the mailbox the slots are emitted in
+     * */
+    pub fn bind(mut self, dmut editor: &SceneEditor, dmut box: &SlotEmitter) {
+        self._editor = (alias editor)?;
+        if let Ok(dmut t: &TreeView) = self._gui:.find(TREE) {
+            t:.setModel(alias self._tree);
+            t:.keyPressed():.connect(alias box, &self:.onKey);
+        }
+    }
+
+    /**
+     * @returns: the signal emitted when the text of the document changed
+     * */
+    pub fn edited(mut self)-> dmut &Signal!{()} {
+        alias self._edited
+    }
+
+    /**
+     * @returns: the signal emitted when another widget is selected in the tree
+     * */
+    pub fn picked(mut self)-> dmut &Signal!{()} {
+        alias self._picked
+    }
+
+    /**
+     * @returns: the signal emitted with the path of a .gui file to open, the one of a component
+     * */
+    pub fn fileAsked(mut self)-> dmut &Signal!{[c8]} {
+        alias self._fileAsked
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          SHOWING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Show the widgets of a document, those of the document shown before forgotten
+     * @params:
+     *    - document: the document, none for no document
+     * */
+    pub fn show(mut self, dmut document: (&GuiDocument)?) {
+        self._document = alias document;
+        self._rows = [];
+        self._shown = [];
+        if let Ok(dmut r: &LinearLayout) = self._gui:.find(ROWS) { r:.removeChilds(); }
+
+        // the rows of the document shown before are not those of this one
+        if let Ok(dmut t: &TreeView) = self._gui:.find(TREE) { t:.setModel(alias self._tree); }
+        self:.refresh();
+        self:.expandAll();
+    }
+
+    /**
+     * Read the document again, after its text changed
+     * */
+    pub fn refresh(mut self) {
+        let d = if let Ok(d) = self._document { d } else {
+            self._fields = none;
+            self._tree:.show(none);
+            return;
+        };
+
+        self._fields = none;
+        if let Ok(s) = d.source {
+            // none when a file it imports cannot be read, told by the preview
+            self._fields = (copy GuiFields(d.path, s.document, self:.screenNames(), sceneNames()))?;
+        }
+
+        self._tree:.show(d.source);
+        self:.listTypes();
+        self:.showSelection();
+    }
+
+    /**
+     * Select a widget of the document
+     * @params:
+     *    - path: its path, empty for none
+     * */
+    pub fn select(mut self, path: [usize]) {
+        if let Ok(dmut d) = alias self._document { d:.select(path); }
+        self:.showSelection();
+        self._picked:.emit();
+    }
+
+    /**
+     * Select the row of the widget selected, and write its fields
+     * */
+    fn showSelection(mut self) {
+        let d = if let Ok(d) = self._document { d } else { return; };
+        self._gui:.holdLayout();
+        if let Ok(dmut t: &TreeView) = self._gui:.find(TREE) {
+            if d.selection.len > 1us { t:.expandNode(d.selection[0us .. $ - 1us]); }
+            t:.setSelected(if d.selection.len == 0us { [] } else { copy [d.selection] });
+        }
+
+        self:.writeFields();
+        self._gui:.releaseLayout();
+    }
+
+    /**
+     * Expand every row, a file being small
+     * */
+    fn expandAll(mut self) {
+        if let Ok(dmut t: &TreeView) = self._gui:.find(TREE) {
+            let mut pending: [[usize]] = copy [[]];
+            while pending.len != 0us {
+                let node = pending[$ - 1us];
+                pending = pending[0us .. $ - 1us];
+                let count = self._tree.len(node);
+                if node.len != 0us && count != 0us { t:.expandNode(node); }
+                for i in 0us .. count { pending ~= [node ~ [i]]; }
+            }
+        }
+    }
+
+    /**
+     * List the types a widget can be added of, the one chosen staying chosen
+     * */
+    fn listTypes(mut self) {
+        let types = if let Ok(f) = self._fields { f.types() } else { [] };
+        if types == self._types { return; }
+
+        let chosen = self:.chosenType();
+        self._types = types;
+        if let Ok(dmut c: &Dropdown) = self._gui:.find(TYPE) {
+            c:.setItems(types);
+            for i, t in types if t == chosen || (chosen.len == 0us && t == "PushButton") { c:.setSelected(i); }
+        }
+    }
+
+    /**
+     * @returns: the type chosen in the dropdown, empty for none
+     * */
+    fn chosenType(mut self)-> [c8] {
+        if let Ok(c: &Dropdown) = self._gui:.find(TYPE) {
+            if let Ok(i) = c.getSelected() && i < self._types.len { return self._types[i]; }
+        }
+
+        ""
+    }
+
+    /**
+     * @returns: the names of the screens of the scene edited
+     * */
+    fn screenNames(mut self)-> [[c8]] {
+        let mut result: [[c8]] = [];
+        if let Ok(dmut e) = alias self._editor {
+            let dmut scene = alias e.scene;
+            for s in scene:.getScreens():.all() { result ~= [s.name.file()]; }
+        }
+
+        Behavior::sorted(result)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          FIELDS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Write the fields of the widget selected, the rows being built again when they are not those shown
+     * */
+    fn writeFields(mut self) {
+        let d                      = if let Ok(d) = self._document { d } else { return; };
+        let mut fields: [GuiField] = [];
+        let mut name               = "";
+        let mut origin             = "";
+        if let Ok(s) = d.source {
+            if let Ok(n) = s.nodeAt(d.selection) { name = n.typeName; }
+            if let Ok(f) = self._fields {
+                fields = f.fieldsOf(s, d.selection);
+                if let Ok(c) = f.definitionOf(s, d.selection) { origin = c.file; }
+            }
+        }
+
+        if let Ok(dmut l: &Label) = self._gui:.find(FIELDS ~ "/NAME") {
+            l:.setText(if name.len == 0us { "No widget selected" } else { name });
+        }
+
+        self:.setPresent(ORIGIN, origin.len != 0us);
+        if let Ok(dmut l: &Label) = self._gui:.find(ORIGIN ~ "/TEXT") {
+            l:.setText(
+                if origin == d.path { "A component of this file" } else { f"A component of ${Path(origin).file()}" },
+            );
+        }
+
+        if !GuiStructure::sameRows(fields, self._rows) || d.selection != self._shown { self:.buildRows(fields); }
+        self._rows = fields;
+        self._shown = d.selection;
+        for i, f in fields {
+            let path = f"${ROWS}/${GuiStructure::sectionId(f.section)}/F${i}/VALUE";
+            if f.kind == GuiFieldKind::CHOICE {
+                if let Ok(dmut c: &Dropdown) = self._gui:.find(path) {
+                    c:.setItems(f.items);
+                    for j, v in f.values if v == f.value { c:.setSelected(j); }
+                }
+            } else if let Ok(dmut t: &InputText) = self._gui:.find(path) {
+                if t.getText() != f.value { t:.setText(f.value); }
+            }
+        }
+    }
+
+    /**
+     * Build a row for each field, in the section it is in
+     * */
+    fn buildRows(mut self, fields: [GuiField]) {
+        if let Ok(dmut r: &LinearLayout) = self._gui:.find(ROWS) { r:.removeChilds(); }
+
+        let mut section = "";
+        {
+            for i, f in fields {
+                let id = GuiStructure::sectionId(f.section);
+                if f.section != section {
+                    section = f.section;
+                    self._gui:.instantiate("PropertySection", section, parent-> ROWS, id-> id);
+                }
+
+                let choice = f.kind == GuiFieldKind::CHOICE;
+                self._gui:.instantiate(
+                    if choice { "ChoiceRow" } else { "GuiTextRow" },
+                    f.label,
+                    parent-> ROWS ~ "/" ~ id,
+                    id-> f"F${i}",
+                    attributes-> if choice {
+                        f"items: \"\"; on-change: guitree::choice(${i});"
+                    } else {
+                        f"on-validate: guitree::text(${i});"
+                    },
+                );
+            }
+        } catch {
+            err: &BalderError => { log::error #("Editor", "The fields of the widget could not be shown", err); }
+        }
+    }
+
+    /**
+     * A text is typed in the field of an index
+     * */
+    #[slot(name-> "text")]
+    fn onText(mut self, index: usize, text: [c8]) {
+        if index >= self._rows.len || self._rows[index].kind == GuiFieldKind::CHOICE { return; }
+
+        let f = self._rows[index];
+        if text == f.value { return; }
+        if f.target == GuiFieldTarget::ID || f.target == GuiFieldTarget::CLASSES {
+            self:.writeSelector(f.target, text);
+        } else if f.kind == GuiFieldKind::TEXT && text.len != 0us && !(text[0] == '$' && self.isInComponent()) {
+            self:.write(f, GuiSource::quoted(text));
+        } else {
+            self:.write(f, text);
+        }
+    }
+
+    /**
+     * A choice is made in the field of an index
+     * */
+    #[slot(name-> "choice")]
+    fn onChoice(mut self, index: usize, chosen: usize) {
+        if index >= self._rows.len { return; }
+
+        let f = self._rows[index];
+        if chosen < f.values.len && f.values[chosen] != f.value { self:.write(f, f.values[chosen]); }
+    }
+
+    /**
+     * Give the widget whose fields are shown a value, in the syntax of the .gui files, empty to remove it
+     * */
+    fn write(mut self, f: GuiField, value: [c8]) {
+        let d = if let Ok(d) = self._document { d } else { return; };
+        let s = if let Ok(s) = d.source { s } else { return; };
+        if value.len != 0us {
+            {
+                if let Ok(g) = self._fields { g.check(s, self._shown, f, value); }
+            } catch {
+                e: &SyntaxError => {
+                    self._status(f"${f.label}: ${e.msg}");
+                    self:.writeFields();
+                    return;
+                }
+            }
+        }
+
+        let text = if f.target == GuiFieldTarget::VALUE {
+            s.withValue(self._shown, value)
+        } else {
+            s.withAttribute(self._shown, f.name, value)
+        };
+        self:.edit(text, d.selection, if value.len == 0us { f"Removed ${f.name}" } else { f"Changed ${f.name}" });
+    }
+
+    /**
+     * Give the widget whose fields are shown another id, or other classes, separated by spaces
+     * */
+    fn writeSelector(mut self, target: GuiFieldTarget, text: [c8]) {
+        let d     = if let Ok(d) = self._document { d } else { return; };
+        let s     = if let Ok(s) = d.source { s } else { return; };
+        let node  = if let Ok(n) = s.nodeAt(self._shown) { n } else { return; };
+        let words = GuiStructure::words(text);
+        for w in words if !GuiStructure::isName(w) {
+            self._status(f"'${w}' is not a name: letters, digits, '-' and '_', not starting with a digit");
+            self:.writeFields();
+            return;
+        }
+
+        if target == GuiFieldTarget::ID {
+            if words.len > 1us {
+                self._status("An id is a single name");
+                self:.writeFields();
+                return;
+            }
+
+            self:.edit(
+                s.withSelector(self._shown, if words.len == 0us { "" } else { words[0] }, node.classes),
+                d.selection,
+                "Changed the id",
+            );
+        } else {
+            self:.edit(s.withSelector(self._shown, node.id, words), d.selection, "Changed the classes");
+        }
+    }
+
+    /**
+     * @returns: true iif the fields shown are those of a widget of a component, which can be given its parameters
+     * */
+    fn isInComponent(self)-> bool {
+        if let Ok(d) = self._document {
+            if let Ok(s) = d.source { return s.isInComponent(self._shown); }
+        }
+
+        false
+    }
+
+    /**
+     * Open the file of the component the widget selected is an instance of, or select its root when it is in this file
+     * */
+    #[slot(name-> "origin")]
+    fn onOriginClicked(mut self, b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+        let d = if let Ok(d) = self._document { d } else { return; };
+        let s = if let Ok(s) = d.source { s } else { return; };
+        let f = if let Ok(f) = self._fields { f } else { return; };
+        let c = if let Ok(c) = f.definitionOf(s, d.selection) { c } else { return; };
+        if c.file != d.path {
+            self._fileAsked:.emit(c.file);
+            return;
+        }
+
+        for i, o in (s.document).components if o.name == c.component.name {
+            self:.select(copy [i]);
+            return;
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          TREE          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    #[slot(name-> "picked")]
+    fn onPicked(mut self, paths: [[usize]]) {
+        self:.select(if paths.len == 0us { [] } else { paths[$ - 1us] });
+    }
+
+    fn onKey(mut self, key: SDL_Keycode, mods: SDL_Keymod) {
+        if (key == SDLK_DELETE || key == SDLK_BACKSPACE) && (mods & SDL_KMOD_CTRL) == 0u16 { self:.remove(); }
+    }
+
+    #[slot(name-> "add")]
+    fn onAddClicked(mut self, b: u8) {
+        if b == SDL_BUTTON_LEFT { self:.add(self:.chosenType()); }
+    }
+
+    #[slot(name-> "remove")]
+    fn onRemoveClicked(mut self, b: u8) {
+        if b == SDL_BUTTON_LEFT { self:.remove(); }
+    }
+
+    /**
+     * Add a widget: at the end of the one selected when it takes children, after it otherwise, at the end of the root of the
+     * file without a selection
+     * @params:
+     *    - typeName: its type, or its component
+     * */
+    pub fn add(mut self, typeName: [c8]) {
+        let d = if let Ok(d) = self._document { d } else { return; };
+        let s = if let Ok(s) = d.source { s } else {
+            self._status("The file has to be mended first: it is not a .gui file");
+            return;
+        };
+
+        let f = if let Ok(f) = self._fields { f } else { return; };
+        if typeName.len == 0us { return; }
+
+        let hasRoot    = (s.document).root.hasValue;
+        let mut parent = d.selection;
+        if parent.len == 0us {
+            if !hasRoot {
+                let root = copy [s.roots().len];
+                self:.edit(s.withNode([], 0us, f.newNode(typeName, s, [])), root, f"Added ${typeName}");
+                return;
+            }
+
+            parent = copy [s.roots().len - 1us];
+        }
+
+        let mut index = GuiStructure::childrenOf(s, parent);
+        if index >= f.maxChildren(s, parent) {
+            if parent.len > 1us {
+                index = parent[$ - 1us] + 1us;
+                parent = parent[0us .. $ - 1us];
+            }
+
+            if GuiStructure::childrenOf(s, parent) >= f.maxChildren(s, parent) {
+                let name = if let Ok(n) = s.nodeAt(parent) { n.typeName } else { "The slot" };
+                self._status(f"${name} takes no more widgets");
+                return;
+            }
+        }
+
+        self:.edit(s.withNode(parent, index, f.newNode(typeName, s, parent)), parent ~ [index], f"Added ${typeName}");
+    }
+
+    /**
+     * Remove the widget selected, with those under it, the one before it being selected
+     * */
+    pub fn remove(mut self) {
+        let d    = if let Ok(d) = self._document { d } else { return; };
+        let s    = if let Ok(s) = d.source { s } else { return; };
+        let path = d.selection;
+        if path.len == 0us { return; }
+        if path.len == 1us && s.isInComponent(path) {
+            self._status("The root of a component is not removed");
+            return;
+        }
+
+        let name = if let Ok(n) = s.nodeAt(path) { n.typeName } else { "a slot" };
+        let last = path[$ - 1us];
+        let next = if path.len == 1us {
+            []
+        } else if last != 0us {
+            path[0us .. $ - 1us] ~ [last - 1us]
+        } else {
+            path[0us .. $ - 1us]
+        };
+        self:.edit(s.withoutMember(path), next, f"Removed ${name}");
+    }
+
+    /**
+     * Rows are dropped: their widgets go under the one of the place
+     * */
+    #[slot(name-> "dropped")]
+    fn onDropped(mut self, drop: TreeDrop) {
+        let d = if let Ok(d) = self._document { d } else { return; };
+        let s = if let Ok(s) = d.source { s } else { return; };
+        let f = if let Ok(f) = self._fields { f } else { return; };
+        if drop.nodes.len == 0us { return; }
+
+        let parent     = drop.parent;
+        let mut coming = 0us;
+        for n in drop.nodes if n.len != parent.len + 1us || n[0us .. $ - 1us] != parent { coming += 1us; }
+        if parent.len == 0us || GuiStructure::childrenOf(s, parent) + coming > f.maxChildren(s, parent) {
+            let name = if let Ok(n) = s.nodeAt(parent) { n.typeName } else { "The file" };
+            self._status(f"${name} takes no more widgets");
+            return;
+        }
+
+        {
+            let (text, paths) = s.withMoved(drop.nodes, parent, drop.index);
+            self:.edit(
+                text,
+                paths[$ - 1us],
+                if paths.len == 1us { "Moved a widget" } else { f"Moved ${paths.len} widgets" },
+            );
+        } catch {
+            e: &SyntaxError => { self._status(e.msg); }
+        }
+    }
+
+    /**
+     * Change the text of the document, telling in the status bar why it cannot be
+     * @params:
+     *    - selection: the path of the widget selected in the new text
+     *    - change: the change, in a few words
+     * */
+    fn edit(mut self, text: [c8], selection: [usize], change: [c8]) {
+        let dmut d = if let Ok(dmut d) = alias self._document { alias d } else { return; };
+        let dmut e = if let Ok(dmut e) = alias self._editor { alias e } else { return; };
+        {
+            if d:.edit(alias e.scene, text, selection, change) { self._edited:.emit(); }
+        } catch {
+            err: &BalderError => {
+                self._status(err.msg);
+                self:.writeFields();
+            }
+        }
+    }
+
+    /**
+     * Make a widget present, or absent, taking no room
+     * */
+    fn setPresent(mut self, path: [c8], present: bool) {
+        if let Ok(dmut w) = alias self._gui:.find(path) {
+            let mut classes: [[c8]] = [];
+            for c in w.getClasses() if c != ABSENT { classes ~= [c]; }
+            if !present { classes ~= [ABSENT]; }
+            w:.setClasses(classes);
+        }
+    }
+}
+
+/**
+ * The helpers of the structure
+ * */
+@companion
+mod GuiStructure {
+
+    /**
+     * @returns: the number of widgets and slots under a widget
+     * */
+    pub fn childrenOf(source: &GuiSource, path: [usize])-> usize {
+        if let Ok(n) = source.nodeAt(path) { n.children.len } else { 0us }
+    }
+
+    /**
+     * @returns: the id of the section of a name in the interface of the editor
+     * */
+    pub fn sectionId(section: [c8])-> [c8] {
+        let mut id = "";
+        for c in section { id ~= [if c == ' ' { '_' } else { c }]; }
+        id
+    }
+
+    /**
+     * @returns: true iif two lists of fields are shown by the same rows, their values apart
+     * */
+    pub fn sameRows(a: [GuiField], b: [GuiField])-> bool {
+        if a.len != b.len { return false; }
+        for i in 0us .. a.len {
+            if a[i].target != b[i].target || a[i].name != b[i].name || a[i].section != b[i].section
+               || a[i].kind != b[i].kind {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    /**
+     * @returns: the words of a text, separated by spaces
+     * */
+    pub fn words(text: [c8])-> [[c8]] {
+        let mut result: [[c8]] = [];
+        let mut start          = 0us;
+        for i in 0us .. text.len + 1us {
+            if i == text.len || text[i] == ' ' {
+                if i > start { result ~= [text[start .. i]]; }
+                start = i + 1us;
+            }
+        }
+
+        result
+    }
+
+    /**
+     * @returns: true iif a word can be an id or a class
+     * */
+    pub fn isName(word: [c8])-> bool {
+        for i, c in word {
+            let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+            let other  = (c >= '0' && c <= '9') || c == '-';
+            if !letter && (i == 0us || !other) { return false; }
+        }
+
+        word.len != 0us
+    }
+}

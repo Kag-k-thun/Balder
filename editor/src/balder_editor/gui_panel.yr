@@ -3,18 +3,20 @@ in gui_panel;
 use balder::core::error;
 use balder::core::application::signal;
 use balder::interface;
+use balder::interface::loader::gui_source;
 use balder::interface::loader::registry::behaviors;
+use balder::interface::widget;
 use balder::interface::widget::button::dropdown;
 use balder::interface::widget::text::{label, spin};
 use balder::math::vector;
 
-use balder_editor::{gui_document, gui_stage};
+use balder_editor::{editor, gui_document, gui_stage, gui_structure};
 
 // The path of the preview of the .gui files in the interface of the editor, and what it holds
 def GUI     = "BODY/GUI";
-def STAGE   = "BODY/GUI/STAGE";
-def BAR     = "BODY/GUI/BAR";
-def PROBLEM = "BODY/GUI/PROBLEM";
+def STAGE   = "BODY/GUI/VIEW/STAGE";
+def BAR     = "BODY/GUI/VIEW/BAR";
+def PROBLEM = "BODY/GUI/VIEW/PROBLEM";
 
 // The class of a widget taking no room (see inspector.style)
 def ABSENT = "absent";
@@ -31,11 +33,11 @@ def SCREENS = [
 ];
 
 /**
- * The preview of a .gui file, shown in place of the panels of the scene while one is the document shown (see gui.gui),
+ * The editor of a .gui file, shown in place of the panels of the scene while one is the document shown (see gui.gui),
  * mounted under the behavior 'guifile': the file as a layer or a screen of a game draws it, in an image of the size it is
- * made for or of another one
- * @info: the file is read again when the files of the project change; one that cannot be is told over the preview, which
- * keeps its last version
+ * made for or of another one, between the tree of its widgets and the fields of the one selected (see GuiStructure)
+ * @info: the text edited is previewed, saved or not, and read again when the files of the project change; one that cannot be
+ * is told over the preview, which keeps its last version
  * */
 #[behavior]
 pub class GuiPanel over Behavior {
@@ -46,16 +48,47 @@ pub class GuiPanel over Behavior {
     // The document shown, none while another one is
     let dmut _document: (&GuiDocument)? = none;
 
+    // The tree of its widgets, and the fields of the one selected
+    let dmut _structure: &GuiStructure;
+
+    // The editor of the scenes, once bound
+    let dmut _editor: (&SceneEditor)? = none;
+
+    // The version of the file the preview shows, none while it shows none
+    let mut _previewed: (&GuiSource)? = none;
+
     // Why the file shown could not be read last, empty when it was
     let mut _problem: [c8] = "";
 
     /**
      * @params:
      *    - gui: the interface holding the preview
+     *    - status: shows a message in the status bar
      * */
-    pub self (dmut gui: &WidgetManager)
+    pub self (dmut gui: &WidgetManager, status: dg ([c8])-> void)
         with _gui = alias gui
+        , _structure = copy GuiStructure(alias gui, status)
     {}
+
+    /**
+     * Change the files with the scene of an editor at hand, once the interface is loaded
+     * @params:
+     *    - box: the mailbox the slots are emitted in
+     * */
+    pub fn bind(mut self, dmut editor: &SceneEditor, dmut box: &SlotEmitter) {
+        self._editor = (alias editor)?;
+        self._structure:.bind(alias editor, alias box);
+        self._structure:.picked():.connect(alias box, &self:.mark);
+        if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) { s:.pointed():.connect(alias box, &self:.onPointed); }
+    }
+
+    /**
+     * @returns: the tree of the widgets of the file and the fields of the one selected, a behavior of their own
+     * */
+    @field
+    pub fn structure(mut self)-> dmut &GuiStructure {
+        alias self._structure
+    }
 
     /**
      * Show a file in place of the panels of the scene, or the panels of the scene again
@@ -70,26 +103,115 @@ pub class GuiPanel over Behavior {
 
         // the file shown before is not the last version of this one
         if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) { s:.clear(); }
+        self._previewed = none;
+        self._structure:.show(alias document);
         self:.writeSizes();
         self:.reload();
         self._gui:.releaseLayout();
     }
 
     /**
-     * Read the file shown again, its last version staying when it cannot be
+     * Preview the text of the file shown again, with the files it names, its last version staying when it cannot be
      * */
     pub fn reload(mut self) {
         let d                 = if let Ok(d) = self._document { d } else { return; };
         let dmut s: &GuiStage = if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) { alias s } else { return; };
         self._problem = "";
         {
-            s:.load(d.path);
+            if d.problem.len != 0us { throw copy BalderError(d.problem); }
+            s:.load(d.text, d.path);
+            self._previewed = d.source;
         } catch {
             err: &BalderError => { self._problem = err.msg; }
         }
 
         if let Ok(dmut l: &Label) = self._gui:.find(PROBLEM ~ "/TEXT") { l:.setText(self._problem); }
         self:.setPresent(PROBLEM, self._problem.len != 0us);
+        self:.mark();
+    }
+
+    /**
+     * Read the text of the file shown again, in the tree and in the preview, once it changed
+     * */
+    pub fn refresh(mut self) {
+        self._structure:.refresh();
+        self:.reload();
+    }
+
+    /**
+     * Outline the widget selected in the preview, none while the preview is of an older text
+     * */
+    fn mark(mut self) {
+        let mut place: ([c8], usize, usize)? = none;
+        if let Ok(d) = self._document && self._problem.len == 0us {
+            if let Ok(s) = self._previewed {
+                if let Ok(n) = s.nodeAt(d.selection) { place = (d.path, n.line, n.col)?; }
+            }
+        }
+
+        if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) { s:.mark(place); }
+    }
+
+    /**
+     * The preview is clicked: the innermost widget of the file there is selected, an instance of a component as a whole
+     * */
+    fn onPointed(mut self, at: vec2) {
+        if self._problem.len != 0us { return; }
+        let source = if let Ok(s) = self._previewed { s } else { return; };
+        if let Ok(dmut s: &GuiStage) = self._gui:.find(STAGE) {
+            let dmut view = alias s.view;
+            if let Ok(w) = view:.widgetAt(at, &self.isOwn) {
+                let written = w.getWritten();
+                if let Ok(p) = source.pathAt(written.line, written.col) { self._structure:.select(p); }
+            } else {
+                self._structure:.select([]);
+            }
+        }
+    }
+
+    /**
+     * @returns: true iif a widget of the preview is written in the tree of the widgets of the file, neither in one of its
+     * components nor in another file
+     * */
+    fn isOwn(self, w: &Widget)-> bool {
+        let written = w.getWritten();
+        if let Ok(d) = self._document && written.file == d.path {
+            if let Ok(s) = self._previewed {
+                if let Ok(p) = s.pathAt(written.line, written.col) { return !s.isInComponent(p); }
+            }
+        }
+
+        false
+    }
+
+    /**
+     * Undo the last change of the file shown
+     * @returns: false when there is none
+     * */
+    pub fn undo(mut self)-> bool {
+        let dmut d = if let Ok(dmut d) = alias self._document { alias d } else { return false; };
+        let dmut e = if let Ok(dmut e) = alias self._editor { alias e } else { return false; };
+        if !d:.undo(alias e.scene) { return false; }
+
+        self._structure:.edited():.emit();
+        true
+    }
+
+    /**
+     * Redo the last change undone of the file shown
+     * @returns: false when there is none
+     * */
+    pub fn redo(mut self)-> bool {
+        let dmut d = if let Ok(dmut d) = alias self._document { alias d } else { return false; };
+        let dmut e = if let Ok(dmut e) = alias self._editor { alias e } else { return false; };
+        {
+            if !d:.redo(alias e.scene) { return false; }
+        } catch {
+            _: &BalderError => { return false; } // the text was read before it was undone
+        }
+
+        self._structure:.edited():.emit();
+        true
     }
 
     /**
