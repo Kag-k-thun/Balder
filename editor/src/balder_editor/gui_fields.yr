@@ -1,0 +1,531 @@
+in gui_fields;
+
+use balder::interface::loader::{gui_source, parser, registry};
+use balder::interface::loader::registry::{behaviors, definition, error, library, schema};
+use balder::interface::widget::layout::d3scene::layer_behavior;
+use balder::utils::types;
+
+use balder_editor::gui_field;
+
+use std::syntax;
+
+use ::core::types::info;
+
+// The sections of the fields of a widget
+def WIDGET = "Widget";
+def PLACE  = "In its parent";
+def EVENTS = "Events";
+
+// The slots naming a screen of the scene, and a scene of the project
+def OPEN         = "screen::open";
+def CHANGE_SCENE = "screen::change-scene";
+
+// How deep the use of a parameter is searched in the components instanced by a component
+def MAX_DEPTH = 8us;
+
+/**
+ * What the widgets of a .gui file can be: the types and the components it can use, the attributes, the parameters and the
+ * signals of its widgets, as the fields of the inspector (see GuiStructure), and the slots of the game they can name
+ * */
+pub class GuiFields {
+
+    // The path of the file
+    let _file: [c8];
+
+    // The types of the widgets, and the components of the file and of those it imports
+    let dmut _registry: &WidgetRegistry = copy WidgetRegistry();
+
+    // The slots of the interfaces of a game (see LayerBehavior)
+    let dmut _slots: &Behavior = copy Behavior();
+
+    // The names of the screens of the scene edited, and of the scenes of the project
+    let _screens: [[c8]];
+    let _scenes: [[c8]];
+
+    /**
+     * @params:
+     *    - file: the path of the file
+     *    - document: what it holds
+     *    - screens: the names of the screens of the scene edited
+     *    - scenes: the names of the scenes of the project
+     * @throws: when a file it imports cannot be read
+     * */
+    pub self (file: [c8], document: Document, screens: [[c8]], scenes: [[c8]])
+        with _file = file
+        , _screens = screens
+        , _scenes = scenes
+        throws LoadError
+    {
+        self._slots:.behavior("screen", copy LayerBehavior());
+        let dmut library = copy Library();
+        library:.load(document, file);
+        self._registry:.setLibrary(alias library);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          TYPES          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the names a widget of the file can have: its components, then the types of Balder, each in order
+     * */
+    pub fn types(self)-> [[c8]] {
+        let components = copy [d.component.name for d in self._registry.getLibrary().componentsOf(self._file)];
+        let builtins   = copy [s.typeName for s in self._registry.selectable("")];
+        Behavior::sorted(components) ~ Behavior::sorted(builtins)
+    }
+
+    /**
+     * @returns: the component a widget is an instance of, none for a widget of Balder
+     * @params:
+     *    - path: the path of the widget, the root of a component not being an instance of it
+     * */
+    pub fn definitionOf(self, source: &GuiSource, path: [usize])-> (Definition)? {
+        let node = if let Ok(n) = source.nodeAt(path) { n } else { return none; };
+        if path.len == 1us && source.isInComponent(path)
+           && (source.document).components[path[0]].name == node.typeName {
+            return none;
+        }
+
+        self._registry.getLibrary().find(self._file, node.typeName)
+    }
+
+    /**
+     * @returns: the number of children a widget can have, 0 for a widget taking none
+     * */
+    pub fn maxChildren(self, source: &GuiSource, path: [usize])-> usize {
+        if let Ok(d) = self.definitionOf(source, path) {
+            return if GuiFields::hasSlot(d.component.root) { usize::max } else { 0us };
+        }
+
+        if let Ok(n) = source.nodeAt(path) {
+            if let Ok(s) = self._registry.get(n.typeName) {
+                if let Ok(c) = s.children { return c.max; }
+            }
+        }
+
+        0us
+    }
+
+    /**
+     * @returns: the text of a new widget, with what it needs: the parameters of a component without a default, what the parent
+     * asks of its children, the children it cannot be without
+     * @params:
+     *    - typeName: its type, or its component
+     *    - parent: the path of the widget it goes under, empty for the root of the file
+     * */
+    pub fn newNode(self, typeName: [c8], source: &GuiSource, parent: [usize])-> [c8] {
+        let mut head = typeName;
+        let mut body = "";
+        if let Ok(d) = self._registry.getLibrary().find(self._file, typeName) {
+            for p in d.component.params if !p.value.hasValue {
+                let value = if let Ok(a) = self.attributeOf(d.component.root, d.file, p.name, 0us) {
+                    GuiFields::placeholder(a.kind(), p.name)
+                } else {
+                    "none"
+                };
+                body = body ~ f" ${p.name}: ${value};";
+            }
+        } else if let Ok(s) = self._registry.get(typeName) {
+            if let Ok(a) = s.attribute(s.defaultAttribute) {
+                let takesText = s.defaultAttribute == "text" || s.defaultAttribute == "title"
+                                || s.defaultAttribute == "items";
+                if takesText && typeName != "InputText" {
+                    head = head ~ " " ~ GuiFields::placeholder(a.kind(), typeName);
+                }
+            }
+
+            if let Ok(c) = s.children {
+                let given = GuiFields::requiredBy(s, "Box");
+                for _ in 0us .. c.min {
+                    body = body ~ (if given.len == 0us { " Box;" } else { " Box {" ~ given ~ " }" });
+                }
+            }
+        }
+
+        if let Ok(p) = self.schemaAt(source, parent) {
+            body = GuiFields::requiredBy(p, typeName) ~ body;
+        }
+
+        if body.len == 0us { head ~ ";" } else { head ~ " {" ~ body ~ " }" }
+    }
+
+    /**
+     * @returns: the type of Balder of a widget, the one of the root of its component for an instance, none when there is none
+     * */
+    fn schemaAt(self, source: &GuiSource, path: [usize])-> (&WidgetSchema)? {
+        if let Ok(n) = source.nodeAt(path) { return self._registry.typeOf(n.typeName); }
+        none
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          FIELDS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the fields of a widget, by section, none for a path that names none
+     * */
+    pub fn fieldsOf(self, source: &GuiSource, path: [usize])-> [GuiField] {
+        let node        = if let Ok(n) = source.nodeAt(path) { n } else { return []; };
+        let mut classes = "";
+        for c in node.classes { classes = classes ~ (if classes.len == 0us { "" } else { " " }) ~ c; }
+
+        let mut result: [GuiField] = [];
+        result ~= [GuiField(GuiFieldTarget::ID, "", WIDGET, "Id", GuiFieldKind::TEXT, node.id)];
+        result ~= [GuiField(GuiFieldTarget::CLASSES, "", WIDGET, "Classes", GuiFieldKind::TEXT, classes)];
+
+        if let Ok(d) = self.definitionOf(source, path) {
+            for i, p in d.component.params {
+                let first  = i == 0us && !GuiFields::written(node, p.name).hasValue;
+                let value  = if first { node.value } else { GuiFields::written(node, p.name) };
+                let target = if first { GuiFieldTarget::VALUE } else { GuiFieldTarget::ATTRIBUTE };
+                if let Ok(s) = self.signalOf(d.component.root, d.file, p.name, 0us) {
+                    result ~= [self.slotField(s, p.name, target, value)];
+                } else {
+                    let kind = if let Ok(a) = self.attributeOf(d.component.root, d.file, p.name, 0us) {
+                        a.kind()
+                    } else {
+                        ""
+                    };
+                    result ~= [GuiFields::valueField(target, p.name, WIDGET, kind, value)];
+                }
+            }
+        } else if let Ok(s) = self._registry.get(node.typeName) {
+            if let Ok(a) = s.attribute(s.defaultAttribute) && !GuiFields::written(node, a.name).hasValue {
+                result ~= [GuiFields::valueField(GuiFieldTarget::VALUE, a.name, WIDGET, a.kind(), node.value)];
+            }
+
+            for a in s.attributes {
+                let value = GuiFields::written(node, a.name);
+                if a.name == s.defaultAttribute && !value.hasValue { continue; }
+                result ~= [GuiFields::valueField(GuiFieldTarget::ATTRIBUTE, a.name, WIDGET, a.kind(), value)];
+            }
+        }
+
+        if path.len > 1us {
+            if let Ok(p) = self.schemaAt(source, path[0us .. $ - 1us]) {
+                for s in p.slots {
+                    result ~= [GuiFields::valueField(
+                        GuiFieldTarget::ATTRIBUTE,
+                        s.name,
+                        PLACE,
+                        s.kind(),
+                        GuiFields::written(node, s.name),
+                    )];
+                }
+            }
+        }
+
+        if !self.definitionOf(source, path).hasValue {
+            if let Ok(s) = self._registry.get(node.typeName) {
+                for e in s.signals {
+                    let value = GuiFields::written(node, e.name);
+                    let field = self.slotField(e, e.name, GuiFieldTarget::ATTRIBUTE, value);
+                    if field.items.len > 1us { result ~= [field]; }
+                }
+            }
+        }
+
+        result
+    }
+
+    /**
+     * Check a value typed for a field of a widget
+     * @params:
+     *    - value: the value, in the syntax of the .gui files
+     * @throws: when it is not a value, or not of the kind of the attribute; a parameter of a component is not checked
+     * */
+    pub fn check(self, source: &GuiSource, path: [usize], field: GuiField, value: [c8])
+        throws SyntaxError
+    {
+        let read = GuiSource::valueOf(value);
+        if value.len != 0us && value[0] == '$' && source.isInComponent(path) { return; }
+
+        let node = if let Ok(n) = source.nodeAt(path) { n } else { return; };
+        if field.section == PLACE {
+            if let Ok(p) = self.schemaAt(source, path[0us .. $ - 1us]) {
+                if let Ok(s) = p.slot(field.name) { s.check(read); }
+            }
+
+            return;
+        }
+
+        let attribute = if let Ok(d) = self.definitionOf(source, path) {
+            self.attributeOf(d.component.root, d.file, field.name, 0us)
+        } else if let Ok(s) = self._registry.get(node.typeName) {
+            s.attribute(field.name)
+        } else {
+            none
+        };
+
+        if let Ok(a) = attribute { a.check(read); }
+    }
+
+    /**
+     * @returns: the field of a signal, a choice among the slots taking what it gives
+     * */
+    fn slotField(self, signal: &SignalAttribute, name: [c8], target: GuiFieldTarget, value: (&Value)?)-> GuiField {
+        let mut values: [[c8]] = copy [""];
+        for s in self._slots.slots() if let Ok(bound) = GuiFields::boundOf((s._1).params, signal.payload) {
+            if bound.len == 0us {
+                values ~= [s._0];
+            } else if bound.len == 1us {
+                let names = if s._0 == OPEN { self._screens } else if s._0 == CHANGE_SCENE { self._scenes } else { [] };
+                for n in names { values ~= [f"${s._0}(${GuiSource::quoted(n)})"]; }
+            }
+        }
+
+        let written = if let Ok(v) = value { v.getSource() } else { "" };
+        GuiFields::choice(target, name, EVENTS, if written == "none" { "" } else { written }, values, "nothing")
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          PARAMETERS          ===================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the attribute a parameter of a component is given to, none when it is given to none
+     * @params:
+     *    - node: a widget of the component, searched with those under it
+     *    - file: the file of the component
+     *    - depth: the number of components the search went through
+     * */
+    fn attributeOf(self, node: Node, file: [c8], param: [c8], depth: usize)-> (&Attribute)? {
+        for name in GuiFields::usesOf(node, param) {
+            if let Ok((d, p)) = self.passedTo(node, file, name) && depth < MAX_DEPTH {
+                if let Ok(a) = self.attributeOf(d.component.root, d.file, p, depth + 1us) { return (a)?; }
+            } else if let Ok(s) = self._registry.get(node.typeName) {
+                if let Ok(a) = s.attribute(if name.len == 0us { s.defaultAttribute } else { name }) { return (a)?; }
+            }
+        }
+
+        for m in node.children {
+            match m {
+                child: Node => {
+                    if let Ok(a) = self.attributeOf(child, file, param, depth) { return (a)?; }
+                }
+                _ => {}
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the signal a parameter of a component is given to, none when it is given to none (see attributeOf)
+     * */
+    fn signalOf(self, node: Node, file: [c8], param: [c8], depth: usize)-> (&SignalAttribute)? {
+        for name in GuiFields::usesOf(node, param) {
+            if let Ok((d, p)) = self.passedTo(node, file, name) && depth < MAX_DEPTH {
+                if let Ok(s) = self.signalOf(d.component.root, d.file, p, depth + 1us) { return (s)?; }
+            } else if let Ok(t) = self._registry.get(node.typeName) {
+                if let Ok(s) = t.signal(name) { return (s)?; }
+            }
+        }
+
+        for m in node.children {
+            match m {
+                child: Node => {
+                    if let Ok(s) = self.signalOf(child, file, param, depth) { return (s)?; }
+                }
+                _ => {}
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the component a widget is an instance of, and its parameter an attribute sets, none for a widget of Balder
+     * @params:
+     *    - file: the file of the widget
+     *    - name: the attribute, empty for the value after the selector
+     * */
+    fn passedTo(self, node: Node, file: [c8], name: [c8])-> (Definition, [c8])? {
+        if let Ok(d) = self._registry.getLibrary().find(file, node.typeName) {
+            for i, p in d.component.params if p.name == name || (name.len == 0us && i == 0us) { return (d, p.name)?; }
+        }
+
+        none
+    }
+}
+
+/**
+ * The fields of the widgets, from what the file writes
+ * */
+@companion
+mod GuiFields {
+
+    /**
+     * @returns: the value of an attribute of a widget, none when it is not written
+     * */
+    pub fn written(node: Node, name: [c8])-> (&Value)? {
+        for a in node.attributes if a.name == name { return (a.value)?; }
+        none
+    }
+
+    /**
+     * @returns: the attributes of a widget a parameter is given to, empty for the value after the selector
+     * */
+    pub fn usesOf(node: Node, param: [c8])-> [[c8]] {
+        let mut result: [[c8]] = [];
+        if let Ok(v) = node.value {
+            if let c: &Constant = v { if c.name == param { result ~= [""]; } }
+        }
+
+        for a in node.attributes {
+            if let c: &Constant = a.value { if c.name == param { result ~= [a.name]; } }
+        }
+
+        result
+    }
+
+    /**
+     * @returns: true iif a component puts the children of its instances somewhere
+     * */
+    pub fn hasSlot(node: Node)-> bool {
+        for m in node.children {
+            match m {
+                child: Node => { if GuiFields::hasSlot(child) { return true; } }
+                _           => { return true; }
+            }
+        }
+
+        false
+    }
+
+    /**
+     * @returns: the types of the arguments the file gives a slot, the signal giving the last one, none when the slot does not
+     * take what the signal gives
+     * */
+    pub fn boundOf(params: [TypeInfo], payload: [TypeInfo])-> ([TypeInfo])? {
+        if payload.len > params.len { return none; }
+        let bound = params.len - payload.len;
+        if !sameTypes(params[bound .. $], payload) { return none; }
+        (params[0us .. bound])?
+    }
+
+    /**
+     * @returns: the attributes a type asks of each of its children, with a value
+     * @params:
+     *    - text: the text of those that are strings
+     * */
+    pub fn requiredBy(parent: &WidgetSchema, text: [c8])-> [c8] {
+        let mut result = "";
+        for s in parent.slots if s.required {
+            result = result ~ f" ${s.name}: ${GuiFields::placeholder(s.kind(), text)};";
+        }
+
+        result
+    }
+
+    /**
+     * @returns: a value of a kind, for an attribute that has to be written
+     * @params:
+     *    - kind: the kind, as the schemas tell it (see Attribute::kind)
+     *    - text: the text of a string
+     * */
+    pub fn placeholder(kind: [c8], text: [c8])-> [c8] {
+        if kind == "a string" { return GuiSource::quoted(text); }
+        if kind == "true or false" { return "false"; }
+        if kind == "strings separated by commas" { return "\"First\", \"Second\""; }
+        "0"
+    }
+
+    /**
+     * @returns: the field of a value of a kind
+     * */
+    pub fn valueField(target: GuiFieldTarget, name: [c8], section: [c8], kind: [c8], value: (&Value)?)-> GuiField {
+        let written = if let Ok(v) = value { v.getSource() } else { "" };
+        if kind == "true or false" {
+            return GuiFields::choice(target, name, section, written, copy ["", "true", "false"], "default");
+        }
+
+        let label = GuiFields::labelOf(name);
+        if kind == "a string" {
+            if written.len == 0us { return GuiField(target, name, section, label, GuiFieldKind::TEXT, ""); }
+            if let Ok(v) = value {
+                if let t: &Text = v {
+                    let text = t.toText();
+
+                    // a text of several lines is typed as it is written
+                    if !GuiFields::hasLines(text) {
+                        return GuiField(target, name, section, label, GuiFieldKind::TEXT, text);
+                    }
+                }
+            }
+        }
+
+        GuiField(target, name, section, label, GuiFieldKind::SOURCE, written)
+    }
+
+    /**
+     * @returns: the field of a choice among some values, the one written being one of them
+     * @params:
+     *    - none_: what the value that is not written is called
+     * */
+    pub fn choice(
+        target: GuiFieldTarget,
+        name: [c8],
+        section: [c8],
+        written: [c8],
+        values: [[c8]],
+        none_: [c8],
+    )-> GuiField {
+        let mut all   = values;
+        let mut known = false;
+        for v in values if v == written { known = true; }
+        if !known { all ~= [written]; }
+
+        let items = copy [if v.len == 0us {none_} else {v} for v in all];
+        GuiField(
+            target,
+            name,
+            section,
+            GuiFields::labelOf(name),
+            GuiFieldKind::CHOICE,
+            written,
+            items-> items,
+            values-> all,
+        )
+    }
+
+    /**
+     * @returns: true iif a text has more than a line
+     * */
+    pub fn hasLines(text: [c8])-> bool {
+        for c in text if c == '\n' { return true; }
+        false
+    }
+
+    /**
+     * @returns: the label of an attribute, `tab-index` being `Tab index`
+     * */
+    pub fn labelOf(name: [c8])-> [c8] {
+        let mut result = "";
+        for i, c in name {
+            let shown = if c == '-' {
+                ' '
+            } else if i == 0us && c >= 'a' && c <= 'z' {
+                cast!c8(cast!u8(c) - 32u8)
+            } else {
+                c
+            };
+            result ~= [shown];
+        }
+
+        result
+    }
+}
