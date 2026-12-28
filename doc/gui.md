@@ -278,6 +278,7 @@ SpinBox #COUNT 3 { min: 1; max: 12; decimals: 0; on-change: count; }
 SpinBox #X 0 { prefix: "X"; decimals: 2; on-change: moved; }            // the letter of an axis before the value
 InputText #FIND { on-edit: search; on-validate: found; }                // fn search (mut self, text: [c8])
 ProgressBar #LEVEL 0.25 { max: 1; }
+ColorPad #HUES "hues" { on-change: hue; }                               // fn hue (mut self, at: vec2), from 0 to 1
 RadialGauge #CHARGE 0.4 { max: 1; start: -135; sweep: 270; }             // a dial open at the bottom, in degrees from the top
 Dropdown #THEME "Dark", "Light" { selected: 0; on-change: theme; }      // fn theme (mut self, index: usize)
 ListView #FILES { multiple: true; on-select: picked; on-activate: open; }  // fn picked (mut self, rows: [usize])
@@ -317,6 +318,11 @@ Image "res:/images/logo.png";
 - **A radio button is only unchecked by another one.** A click checks it, and unchecks the radio buttons of the same
   `group` in the interface, which emit `on-toggle` with `false`. A radio button without a group is never unchecked by
   another one. The last radio button of a group attached checked stays checked.
+- **A colour pad chooses a part of the colours painted in it**, told by `paint`: `shades` those of the hue of its colour,
+  from white on the left to the hue on the right, down to black, `hues` a strip of them, `opacity` a strip of its colour
+  from transparent to opaque, `swatch` its colour alone, which emits `on-click`. Its `::thumb` is dragged over its
+  `::area`, `on-change` giving where it is from the top left corner. `setColor` and `setPoint` set the colour and the
+  thumb, `setThumbColor` what fills it.
 - **A slider, a spin box and a progress bar show a value between `min` and `max`** (0 and 100 by default), a whole
   number of `step` from `min` (any value without one, 1 for a spin box), the value given by any attribute order. A
   slider drags its `::thumb` along its `::track`, the part under the value being its `::fill`; its style property
@@ -474,7 +480,7 @@ LinearLayout #FORM {
 
 - **Tab moves the focus** to the next widget taking it from the keyboard, Shift-Tab to the previous one, wrapping
   around: the input texts and the spin boxes, the push buttons, menu buttons, check boxes, radio buttons and dropdowns,
-  the sliders, the list, tree and table views, and the tab layouts, whose headers come before the content of their
+  the sliders, the colour pads, the list, tree and table views, and the tab layouts, whose headers come before the content of their
   selected tab. The widgets not drawn (`display: none`, the content of a tab not selected) are left out. Without a focused widget, Tab moves on from the
   widget clicked or focused last.
 - **`tab-index` changes the order**, an attribute of every widget: the widgets of a positive index come first, by
@@ -492,6 +498,7 @@ LinearLayout #FORM {
   | `TreeView` | the keys of a list view; Right expands the current node, or moves to its first child when it is expanded, and Left collapses it, or moves to its parent when it is collapsed |
   | `TableView` | the keys of a list view, over the rows in the order they are shown |
   | `Slider` | the arrows move the value by a step, up for Up and Right; Page Up and Page Down by ten steps; Home and End to `min` and `max` |
+  | `ColorPad` | the arrows move the thumb by a hundredth of the colours, by a tenth with Shift |
   | `SpinBox` | Up and Down move the value by a step, Page Up and Page Down by ten steps, from the number typed; Left and Right move the caret |
   | `Timeline` | Left and Right move the cursor by a hundredth of a second, Home and End to the start and the end, emitting `on-seek`; Delete and Backspace emit `on-remove` with the item selected; Escape takes the item dragged back where it was |
   | `BlueprintView` | Delete and Backspace remove the link or the nodes selected; Ctrl-Z undoes, Ctrl-Y and Ctrl-Shift-Z redo; Ctrl-C, Ctrl-X, Ctrl-V and Ctrl-D copy, cut, paste and duplicate the nodes, Ctrl-A selects them all; Home shows the whole blueprint; Escape gives a drag up |
@@ -543,7 +550,7 @@ fn onClearClicked (mut self, button: u8) {
   | `MessageDialog (message, yes-> "Save", no-> "Discard", cancel-> "Cancel")` | a question answered by its yes and no buttons (Yes and No by default), and by a cancelling button when it is given a text: `MessageDialogStatus::YES`, `NO`, or `CANCEL` when cancelled or dismissed |
   | `ConfirmDialog (question, accept-> "Clear", cancel-> "Cancel")` | an action confirmed by the button named after it, Enter accepting it: `true`, or `false` when cancelled |
   | `FileDialog (FileDialogMode::OPEN, directory-> "res", filters-> copy ["png"])` | the absolute path of a file to open, of a file to save (`SAVE`, `name->` proposing one) or of a directory (`DIRECTORY`), or `none` when cancelled |
-  | `ColorDialog (color-> c)` | a colour (`vec4`, its channels from 0 to 1) set by the sliders and the spin boxes of its channels and its opacity, or by its code typed as in a sheet (`#3380e6`, `steelblue / 50%`), or `none` when cancelled |
+  | `ColorDialog (color-> c)` | a colour (`vec4`, its channels from 0 to 1) chosen in the square of the shades of a hue and in the strips of the hues and of the opacities, or by its channels, its hue, saturation and value, or its code typed as in a sheet (`#3380e6`, `steelblue / 50%`), next to the twelve chosen last, or `none` when cancelled |
 
 - **A file dialog browses the directories in a table**, the directories first: a double click or Enter on a directory
   enters it, on a file chooses it; Up goes to the parent, and the path typed above the table goes to that directory.
@@ -1050,6 +1057,17 @@ The attributes of a type are set in the block of a node, `max-length: 64;`, its 
 - **Signals:** `on-click` (u8), `on-focus`, `on-blur`, `on-toggle` (bool)
 - **States:** `hover`, `focus`, `pressed`, `expanded`
 - **Parts:** `header` (states `hover`, `pressed`), `marker` (states `hover`, `pressed`)
+- **Properties:** none
+
+### `ColorPad`
+
+- **Attributes:** `tab-index`: an integer; `tooltip`: a string; `tooltip-shortcut`: a string; `paint`: a string
+- **Default attribute:** `paint`
+- **Children:** none
+- **Attributes of the children:** none
+- **Signals:** `on-click` (u8), `on-focus`, `on-blur`, `on-change` (vec2)
+- **States:** `hover`, `focus`, `pressed`
+- **Parts:** `area`, `thumb`
 - **Properties:** none
 
 ### `DockRail`
