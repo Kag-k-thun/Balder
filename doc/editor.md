@@ -403,6 +403,16 @@ widgets and the fields of the one selected (`GuiStructure`).
   component the file can use, in the widget selected, or after it when it takes no more; what it cannot be without is given a
   value. The rows are dragged to another place, *Remove* or Delete removes one. A click in the preview selects the innermost
   widget of the file there, outlined.
+- **Mouse.** The widget under the cursor is outlined in the preview, and the one selected has handles (`GuiPlacing`, over
+  `GuiStage`). A child of a floating layout is dragged to another place and resized by any of its sides and corners; a child
+  of a linear layout is dragged to another place among the others, a line showing which, and resized on the right and at the
+  bottom, as the children of the other layouts are. A drag starting in the widget selected moves it whatever it holds there,
+  a click selecting the innermost one. The widget is drawn where it goes, the status bar telling its place, and Escape gives
+  the drag up; dropping it makes a single change.
+- **Place.** The sizes are written in the pixels of the screen the file is made for, whatever the size of the preview, a
+  percentage staying one, in the rule of the widget alone (see *New rules*), made when it has none or when another one would
+  override it. *Held by* chooses the sides of the floating layout a child keeps its distance from, left, right or both, top,
+  bottom or both, without moving it: held by both sides it is stretched with the layout.
 - **Fields.** The id, the classes, the attributes and what the parent asks of its children, checked as they are typed; an empty
   field removes the attribute. *Events* chooses the slot of a signal among those of the interfaces of a game: `screen::back`,
   `screen::open` with each screen of the scene edited, `screen::change-scene` with each scene of the project...
