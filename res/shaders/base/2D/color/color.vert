@@ -37,7 +37,7 @@ struct Object {
     vec2 sector;
 
     // The curve the shape is drawn as, between the corners of its box: how far its tangents go along x, and its width, in
-    // CSS pixels, the shape being its box when the width is 0
+    // CSS pixels, the shape being its box when the width is 0, then what the shape is painted with (see ShapePaint)
     vec4 curve;
 };
 
@@ -71,6 +71,9 @@ layout (location = 7) flat out vec2 outSector;
 
 // The curve the shape is drawn as: how far its tangents go along x, and its width, the shape being its box when it is 0
 layout (location = 8) flat out vec2 outCurve;
+
+// What the shape is painted with, 0 for its color (see ShapePaint)
+layout (location = 9) flat out int outPaint;
 
 out gl_PerVertex {
     vec4 gl_Position;
@@ -106,4 +109,5 @@ void main () {
     outBlur = world.blur;
     outSector = world.sector;
     outCurve = world.curve.xy;
+    outPaint = int (world.curve.z);
 }
