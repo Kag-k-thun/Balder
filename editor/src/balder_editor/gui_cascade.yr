@@ -1,0 +1,402 @@
+in gui_cascade;
+
+use balder::core::error;
+use balder::interface::loader::{gui_source, parser};
+use balder::interface::loader::registry;
+use balder::interface::loader::registry::{error, library, schema};
+use balder::interface::style;
+use balder::interface::style::{manager, property, sheet_source, sheets};
+
+use balder_editor::gui_rule;
+
+/**
+ * The style sheets of a .gui file, as edited, and the rules of theirs styling a widget of its preview
+ * @info: the suffix of a rule is what its selector asks of the widget after its type, its id and its classes: its states, or
+ * a part with its states, as the sheets write them (`:hover`, `::prefix`), empty for the widget as it is
+ * */
+pub class GuiCascade {
+
+    // The types of the widgets, and the components of the file
+    let dmut _registry: &WidgetRegistry = copy WidgetRegistry();
+
+    // The common properties
+    let _table: &PropertyTable = copy PropertyTable();
+
+    // The sheets, in the order their rules are applied
+    let mut _sources: [&SheetSource] = [];
+
+    // The tree of the file
+    let _source: &GuiSource;
+
+    /**
+     * @params:
+     *    - file: the path of the file
+     *    - source: its tree
+     *    - texts: the texts of the sheets not saved, by their paths
+     * @throws: when a file it imports or a sheet cannot be read, or a sheet cannot be decoded
+     * */
+    pub self (file: [c8], source: &GuiSource, texts: [[c8] => [c8]])
+        with _source = source
+        throws BalderError
+    {
+        let dmut library = copy Library();
+        library:.load(source.document, file);
+        self._registry:.setLibrary(alias library);
+
+        let mut read: [&SheetSource] = [];
+        for s in library.getStyles() {
+            let dmut loader = SheetLoader(self._registry, texts-> texts);
+            loader:.load(s);
+            read ~= loader.getSources();
+        }
+
+        // a sheet imported twice has its rules applied twice, the last ones winning
+        for i, s in read {
+            let mut again = false;
+            for j in i + 1us .. read.len if read[j].path == s.path { again = true; }
+            if !again { self._sources ~= [s]; }
+        }
+    }
+
+    /**
+     * @returns: the paths of the sheets, in the order their rules are applied
+     * */
+    pub fn files(self)-> [[c8]] {
+        copy [s.path for s in self._sources]
+    }
+
+    /**
+     * @returns: the sheet of a path, none when the file does not use it
+     * */
+    pub fn sheetAt(self, path: [c8])-> (&SheetSource)? {
+        for s in self._sources if s.path == path { return (s)?; }
+        none
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          RULES          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the rules styling a widget, or a part of it, in some states, the one overriding the others first
+     * @params:
+     *    - path: the widget of the preview, then its ancestors up to the root (see Widget::getStylePath)
+     *    - suffix: the states or the part asked
+     * */
+    pub fn rulesOf(self, path: [Element], suffix: [c8])-> [GuiRule] {
+        let (inLayer, _, _)           = StyleManager::layerOf(path);
+        let mut result: [mut GuiRule] = [];
+        for i, s in self._sources {
+            for j, r in s.rules {
+                let mut rank: (u64)? = none;
+                for sel in r.selectors {
+                    if GuiCascade::suffixOf(sel) != suffix || !StyleManager::reaches(sel, inLayer) { continue; }
+
+                    let own = StyleManager::rank(StyleManager::specificity(sel));
+                    if let Ok(k) = rank && k >= own { continue; }
+                    rank = (own)?;
+                }
+
+                let k     = if let Ok(k) = rank { k } else { continue; };
+                let label = GuiCascade::labelOf(r);
+                let free  = !r.condition.hasValue;
+                result ~= [GuiRule(
+                    label-> if free { label } else { label ~ " (@when)" },
+                    sheet-> s.path,
+                    rule-> j,
+                    line-> r.line,
+                    rank-> k,
+                    order-> i,
+                    always-> free,
+                )];
+                for w in 0us .. r.whens.len {
+                    result ~= [GuiRule(
+                        label-> label ~ " " ~ s.headOf(j, w),
+                        sheet-> s.path,
+                        rule-> j,
+                        when-> (w)?,
+                        line-> r.whens[w].line,
+                        rank-> k,
+                        order-> i,
+                        always-> false,
+                    )];
+                }
+            }
+        }
+
+        std::algorithm::sorting::sort(alias result, |x, y| => GuiCascade::overrides(x, y))
+    }
+
+    /**
+     * @returns: true iif a rule styles a widget, in some states
+     * */
+    pub fn styles(self, rule: GuiRule, path: [Element])-> bool {
+        let s               = if let Ok(s) = self.sheetAt(rule.sheet) { s } else { return false; };
+        let (inLayer, _, _) = StyleManager::layerOf(path);
+        for sel in s.rules[rule.rule].selectors if StyleManager::reaches(sel, inLayer) { return true; }
+        false
+    }
+
+    /**
+     * @returns: the suffixes the rules of a widget can have: none, its states, its parts, then those of more states the sheets
+     * write
+     * */
+    pub fn suffixesOf(self, path: [Element])-> [[c8]] {
+        let mut result: [[c8]] = copy [""];
+        if path.len == 0us { return result; }
+        if let Ok(t) = self._registry.get(path[0].typeName) {
+            for s in t.states { result ~= [":" ~ s]; }
+            for p in t.parts {
+                result ~= ["::" ~ p];
+                for s in t.statesOf(p) { result ~= ["::" ~ p ~ ":" ~ s]; }
+            }
+        }
+
+        let (inLayer, _, _) = StyleManager::layerOf(path);
+        for s in self._sources {
+            for r in s.rules {
+                for sel in r.selectors if StyleManager::reaches(sel, inLayer) {
+                    let suffix = GuiCascade::suffixOf(sel);
+                    if suffix !in result { result ~= [suffix]; }
+                }
+            }
+        }
+
+        result
+    }
+
+    /**
+     * @returns: the properties a rule can set: the common ones then those of the type of the widget, without those changing the
+     * layout when it asks for a state, which cannot set them
+     * */
+    pub fn propertiesOf(self, path: [Element], suffix: [c8])-> [&Property] {
+        let mut all = self._table.all();
+        if path.len != 0us {
+            if let Ok(t) = self._registry.get(path[0].typeName) { all = all ~ t.properties; }
+        }
+
+        if !GuiCascade::asksState(suffix) { return all; }
+        copy [p for p in all if !p.affectsLayout]
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          RULES MADE          ===================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Find how a rule styles a widget alone: by its id when it has one of its own and no rule of a state would be hidden by it,
+     * by a class of its own otherwise, new when it has none, the selector being the least specific one overriding the others
+     * @params:
+     *    - at: the path of the widget in the tree of the file (see GuiSource)
+     *    - path: the widget of the preview, then its ancestors up to the root
+     *    - suffix: the states or the part styled
+     *    - sheet: the path of the sheet the rule goes at the end of
+     * @returns:
+     *    - .0: the selector
+     *    - .1: the class to give the widget, empty for none
+     * */
+    pub fn aloneFor(self, at: [usize], path: [Element], suffix: [c8], sheet: [c8])-> ([c8], [c8]) {
+        let node = if let Ok(n) = self._source.nodeAt(at) { n } else { return ("", ""); };
+
+        let mut stateful = false;
+        for s in self.suffixesOf(path) if s != suffix && GuiCascade::asksState(s) {
+            if self.rulesOf(path, s).len != 0us { stateful = true; }
+        }
+
+        let mut ids = 0us;
+        let nodes   = GuiCascade::nodesOf(self._source);
+        for n in nodes if n.id == node.id { ids += 1us; }
+        if node.id.len != 0us && ids == 1us && (suffix.len != 0us || !stateful) { return ("#" ~ node.id ~ suffix, ""); }
+
+        let mut own = "";
+        let stem    = GuiCascade::classStem(node.typeName);
+        for c in node.classes if GuiCascade::isNumbered(c, stem) && GuiCascade::countOf(nodes, c) == 1us { own = c; }
+        let new = own.len == 0us;
+        if new { own = self.freeClass(stem, nodes); }
+
+        // the place of the sheet in the cascade, last when the file does not name it yet
+        let mut order = self._sources.len;
+        for i, s in self._sources if s.path == sheet { order = i; }
+
+        let mut classes = "";
+        for c in node.classes if c != own { classes = classes ~ "." ~ c; }
+        let candidates = copy [
+            "." ~ own,
+            node.typeName ~ "." ~ own,
+            classes ~ "." ~ own,
+            node.typeName ~ classes ~ "." ~ own,
+        ];
+        let counts: [(u32, u32)] = copy [
+            (1u32, 0u32),
+            (1u32, 1u32),
+            (1u32 + GuiCascade::dots(classes), 0u32),
+            (1u32 + GuiCascade::dots(classes), 1u32),
+        ];
+        let (_, asked, _) = GuiCascade::suffixRank(suffix);
+        for i, c in candidates {
+            let rank     = StyleManager::rank((0u32, counts[i]._0 + asked, counts[i]._1));
+            let mut wins = true;
+            for r in self.rulesOf(path, suffix) if r.rank > rank || (r.rank == rank && r.order > order) {
+                wins = false;
+            }
+            if wins { return (c ~ suffix, if new { own } else { "" }); }
+        }
+
+        (candidates[$ - 1us] ~ suffix, if new { own } else { "" })
+    }
+
+    /**
+     * @returns: a class neither the widgets of the file nor its sheets use: `push-button-1`
+     * */
+    fn freeClass(self, stem: [c8], nodes: [Node])-> [c8] {
+        let mut used: [[c8]] = [];
+        for n in nodes { used ~= n.classes; }
+        for s in self._sources {
+            for r in s.rules {
+                for sel in r.selectors {
+                    for c in sel.compounds { used ~= c.classes; }
+                }
+            }
+        }
+
+        let mut i = 1us;
+        while f"${stem}-${i}" in used { i += 1us; }
+        f"${stem}-${i}"
+    }
+}
+
+/**
+ * The helpers of the cascade
+ * */
+@companion
+pub mod GuiCascade {
+
+    /**
+     * @returns: what a selector asks of the widget it styles after its type, its id and its classes (see GuiCascade)
+     * */
+    pub fn suffixOf(sel: Selector)-> [c8] {
+        if sel.compounds.len == 0us { return ""; }
+
+        let last       = sel.compounds[$ - 1us];
+        let mut result = "";
+        for s in last.states { result = result ~ ":" ~ s; }
+        if last.part.len != 0us { result = result ~ "::" ~ last.part; }
+        for s in last.partStates { result = result ~ ":" ~ s; }
+        result
+    }
+
+    /**
+     * @returns: true iif a suffix asks for a state, of the widget or of a part
+     * */
+    pub fn asksState(suffix: [c8])-> bool {
+        for i, c in suffix if c == ':' {
+            let part = (i + 1us < suffix.len && suffix[i + 1us] == ':') || (i > 0us && suffix[i - 1us] == ':');
+            if !part { return true; }
+        }
+
+        false
+    }
+
+    /**
+     * @returns: the specificity a suffix adds to a selector
+     * */
+    pub fn suffixRank(suffix: [c8])-> (u32, u32, u32) {
+        let mut count = 0u32;
+        for i, c in suffix if c == ':' && (i == 0us || suffix[i - 1us] != ':') { count += 1u32; }
+        (0u32, count, 0u32)
+    }
+
+    /**
+     * @returns: the selectors of a rule, as the sheet writes them
+     * */
+    pub fn labelOf(r: Rule)-> [c8] {
+        let mut result = "";
+        for i, s in r.selectors { result = result ~ (if i == 0us { "" } else { ", " }) ~ s.source; }
+        result
+    }
+
+    /**
+     * @returns: true iif a rule is applied after another one, and overrides it
+     * */
+    pub fn overrides(x: GuiRule, y: GuiRule)-> bool {
+        if x.rank != y.rank { return x.rank > y.rank; }
+        if x.order != y.order { return x.order > y.order; }
+        if x.rule != y.rule { return x.rule > y.rule; }
+
+        let i = if let Ok(w) = x.when { w + 1us } else { 0us };
+        let j = if let Ok(w) = y.when { w + 1us } else { 0us };
+        i > j
+    }
+
+    /**
+     * @returns: the nodes of a file, those of its components among them
+     * */
+    pub fn nodesOf(source: &GuiSource)-> [Node] {
+        let mut result = source.roots();
+        let mut i      = 0us;
+        while i < result.len {
+            for m in result[i].children {
+                match m {
+                    n: Node => { result ~= [n]; }
+                    _       => {}
+                }
+            }
+
+            i += 1us;
+        }
+
+        result
+    }
+
+    /**
+     * @returns: the number of nodes having a class
+     * */
+    pub fn countOf(nodes: [Node], class_: [c8])-> usize {
+        let mut count = 0us;
+        for n in nodes if class_ in n.classes { count += 1us; }
+        count
+    }
+
+    /**
+     * @returns: the start of the classes made for the widgets of a type: `push-button` for PushButton
+     * */
+    pub fn classStem(typeName: [c8])-> [c8] {
+        let mut result = "";
+        for i, c in typeName {
+            if c >= 'A' && c <= 'Z' {
+                if i != 0us { result = result ~ "-"; }
+                result = result ~ [cast!c8(cast!u8(c) + 32u8)];
+            } else {
+                result = result ~ [c];
+            }
+        }
+
+        result
+    }
+
+    /**
+     * @returns: true iif a class is one made for a widget: its stem and a number
+     * */
+    pub fn isNumbered(name: [c8], stem: [c8])-> bool {
+        if name.len < stem.len + 2us || name[0us .. stem.len] != stem || name[stem.len] != '-' { return false; }
+        for c in name[stem.len + 1us .. $] if c < '0' || c > '9' { return false; }
+        true
+    }
+
+    /**
+     * @returns: the number of classes of a selector of classes only
+     * */
+    pub fn dots(classes: [c8])-> u32 {
+        let mut count = 0u32;
+        for c in classes if c == '.' { count += 1u32; }
+        count
+    }
+}
