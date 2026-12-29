@@ -1,0 +1,304 @@
+in surface_graphs;
+
+use balder::blueprint::{graph, pin_ref};
+use balder::core::error;
+use balder::core::config::shader;
+use balder::game::{process, resource_set, shader_build};
+use balder::math::vector;
+use balder::scene::asset::{assets, material_asset, surface_asset};
+use balder::scene::node::node3D::visual::material::_;
+use balder::scene::property::value;
+use balder::scene::surface::{library, surface_code, surface_parameter, surface_shader, surface_writer};
+
+use std::fs;
+
+/**
+ * A graph of a material, its surface made with it
+ * */
+class Graph {
+
+    pub let dmut graph: &Blueprint;
+    pub let mut surface: u32 = 0u32;
+
+    pub self ()
+        with graph = copy Blueprint(surfaceLibrary())
+        throws BalderError
+    {
+        self.graph:.seed();
+        for n in self.graph.nodes() if n.kind == SurfaceNodes::SURFACE { self.surface = n.id; }
+    }
+
+    pub fn node(mut self, kind: [c8], values: [([c8], [c8])] = [])-> u32
+        throws BalderError
+    {
+        self.graph:.addNode(kind, vec2(), values-> values)
+    }
+
+    pub fn link(mut self, from: u32, output: [c8], to_: u32, input: [c8])
+        throws AssertError
+    {
+        assert(
+            self.graph:.connect(BlueprintPinRef(from, output, true), BlueprintPinRef(to_, input, false)),
+            f"${output} to ${input}",
+        );
+    }
+}
+
+fn holds(text: [c8], part: [c8])-> bool {
+    for i in 0us .. text.len if i + part.len <= text.len && text[i .. i + part.len] == part { return true; }
+    false
+}
+
+/**
+ * A colour pulsing with the time over an image, the metalness typed
+ * */
+fn pulsing()-> dmut &Graph
+    throws BalderError, AssertError
+{
+    let dmut g = copy Graph();
+    let image  = g:.node("texture", values-> copy [("image", "res:/images/brick.png")]);
+    let time = g:.node("time"), wave = g:.node("function");
+    let mix = g:.node("mix-colours");
+    g:.link(time, "seconds", wave, "x");
+    g:.link(wave, "out", mix, "t");
+    g:.link(image, "rgb", mix, "a");
+    g:.link(mix, "out", g.surface, SurfaceNodes::EMISSION);
+    g.graph:.setValue(g.surface, SurfaceNodes::METALLIC, "0.25");
+    alias g
+}
+
+__test a_graph_gives_the_surface_what_it_is_linked_to_and_leaves_the_rest_to_the_maps {
+    let code = (copy SurfaceWriter(pulsing().graph)).code;
+    assert(code.problems.len == 0us);
+    assert(holds(code.text, "s.emissive = ") && holds(code.text, "s.metallic = float (0.25"));
+    assert(!holds(code.text, "s.baseColor") && !holds(code.text, "s.roughness") && !holds(code.text, "s.normal"));
+    assert(code.animated && code.drivesEmission && code.drivesMetallic);
+    assert(
+        code.textures.len == 1us && code.textures[0us].path == "res:/images/brick.png" && !code.textures[0us].linear,
+    );
+}
+
+__test a_node_the_surface_does_not_read_is_left_out {
+    let dmut g = pulsing(), before = (copy SurfaceWriter(g.graph)).code;
+    g:.node("texture", values-> copy [("image", "res:/images/other.png")]);
+    let after = (copy SurfaceWriter(g.graph)).code;
+    assert(after.text == before.text && after.key == before.key);
+
+    // the maps of a material alone leave nothing to give, and nothing changing with the time
+    let empty = (copy SurfaceWriter((copy Graph()).graph)).code;
+    assert(empty.problems.len == 0us && !empty.animated && !empty.drivesEmission && !empty.drivesMetallic);
+}
+
+__test an_image_read_twice_is_bound_once_and_as_data_apart {
+    let dmut g = copy Graph(), add = g:.node("add-colours"), more = g:.node("add-colours");
+    let a = g:.node("texture", values-> copy [("image", "res:/a.png")]);
+    let b = g:.node("texture", values-> copy [("image", "res:/a.png")]);
+    let c = g:.node("texture", values-> copy [("image", "res:/a.png"), ("holds", "data")]);
+    g:.link(a, "rgb", add, "a");
+    g:.link(b, "rgb", add, "b");
+    g:.link(add, "sum", more, "a");
+    g:.link(c, "rgb", more, "b");
+    g:.link(more, "sum", g.surface, SurfaceNodes::COLOUR);
+    let code = (copy SurfaceWriter(g.graph)).code;
+    assert(code.textures.len == 2us && !code.textures[0us].linear && code.textures[1us].linear);
+}
+
+__test what_cannot_be_written_is_told_at_its_node {
+    let dmut g = copy Graph(), colour = g:.node("rgb", values-> copy [("rgb", "1, 2")]);
+    let image = g:.node("texture"), code = g:.node(SurfaceNodes::CODE, values-> copy [(SurfaceNodes::CODE, "a; } b")]);
+    g:.link(colour, "out", g.surface, SurfaceNodes::COLOUR);
+    g:.link(image, "r", g.surface, SurfaceNodes::ROUGHNESS);
+    g:.link(code, "out", g.surface, SurfaceNodes::EMISSION);
+    g.graph:.setValue(g.surface, SurfaceNodes::METALLIC, "shiny");
+
+    let problems = g.graph.problems();
+    for id in copy [colour, image, code, g.surface] {
+        let mut told = false;
+        for p in problems if p.node == id { told = true; }
+        assert(told, f"nothing told of ${id}");
+    }
+}
+
+/**
+ * Every node of the library is an expression glslc takes
+ * @info: skipped where glslc is not installed
+ * */
+__test every_node_compiles {
+    if !isInstalled("glslc") { return; }
+
+    let dmut g = copy Graph(), mut last = 0u32;
+    for k in surfaceLibrary().kinds() if k.name != SurfaceNodes::SURFACE {
+        let id = g:.node(k.name);
+        for p in k.inputs if p.type == "image" { g.graph:.setValue(id, p.name, "res:/a.png"); }
+
+        // the outputs added one after the other, a vector read by its length
+        for o in k.outputs {
+            let mut from = id, mut pin = o.name;
+            if o.type == "vec2" {
+                let shown = (copy SurfaceWriter(g.graph, shown-> id)).code;
+                assert(shown.problems.len == 0us && holds(shown.text, f"n${id}_${o.name}"));
+                continue;
+            }
+
+            let sum = g:.node("add-colours");
+            g:.link(from, pin, sum, "a");
+            if last != 0u32 { g:.link(last, "sum", sum, "b"); }
+            last = sum;
+        }
+    }
+
+    g:.link(last, "sum", g.surface, SurfaceNodes::EMISSION);
+    let code = (copy SurfaceWriter(g.graph)).code;
+    for p in code.problems { assert(false, p.message); }
+
+    let dir      = tempDirectory(prefix-> "balder_surface_");
+    let problems = SurfaceShader::compile(code, "compiled:/x/", dir.toStr(), release-> true);
+    let written  = isFile(dir.push("surface.toml")) && isFile(dir.push("pbr.frag.spv"));
+    removeDir(dir, recursive-> true);
+    for p in problems { assert(false, p.message); }
+    assert(written);
+}
+
+__test an_error_of_glslc_is_told_at_the_node_of_its_line {
+    if !isInstalled("glslc") { return; }
+
+    let dmut g = pulsing(), id = g:.node(SurfaceNodes::CODE, values-> copy [(SurfaceNodes::CODE, "a * nothing")]);
+    g:.link(id, "out", g.surface, SurfaceNodes::COLOUR);
+    let code = (copy SurfaceWriter(g.graph)).code;
+    assert(code.problems.len == 0us);
+
+    let dir      = tempDirectory(prefix-> "balder_surface_");
+    let problems = SurfaceShader::compile(code, "compiled:/x/", dir.toStr(), release-> false);
+    let written  = isFile(dir.push("surface.toml"));
+    removeDir(dir, recursive-> true);
+    assert(!written && problems.len != 0us && problems[0us].node == id);
+    assert(holds(problems[0us].message, "nothing"), problems[0us].message);
+}
+
+/**
+ * The shader keeps what the one of the materials with maps has: its depth prepass, its skinned variant and its maps
+ * */
+__test a_material_is_drawn_with_the_shader_of_its_graph {
+    if !isInstalled("glslc") { return; }
+
+    let s        = copy SurfaceAsset("test:/pulsing", pulsing().graph, directory-> SurfaceShader::TRIED);
+    let material = copy SurfaceMaterial(s, MaterialMaps(), MaterialConfig());
+    let shader   = material.shaderConfig;
+    assert(shader.animated && shader.prepass.len == 2us && shader.skin.hasValue);
+    assert(shader.name == s.config());
+
+    // what the graph gives takes the place of the factors that are 0 by default, the others multiplying it
+    assert(material.config.emissive == makeVec3(1.0f, 1.0f, 1.0f) && material.config.metallic == 1.0f);
+    let dmut other = material.clone(), mut config = MaterialConfig();
+    config.emissiveStrength = 3.0f;
+    other.config = config;
+    assert(other.config.emissiveStrength == 3.0f && other.config.metallic == 1.0f);
+    assert(other.getBatchKey() == material.getBatchKey() && holds(material.getBatchKey(), "res:/images/brick.png"));
+}
+
+__test a_material_names_its_graph_and_is_drawn_without_one_that_is_not_complete {
+    let dmut g = copy Graph();
+    g.graph:.setValue(g.surface, SurfaceNodes::COLOUR, "red");
+    Assets::registerSurface(alias copy SurfaceAsset("res:/broken.blueprint", g.graph));
+
+    let dmut m = copy MaterialAsset("res:/x.material", "x");
+    assert(m:.setValue("graph", PropertyValue::asset("res:/broken.blueprint")));
+    assert(m.maps.graph == "res:/broken.blueprint" && m.value("graph").text == "res:/broken.blueprint");
+    assert(m.shaderOf(true) == DefaultShaders::CONSTANT_3D);
+    assert(m.instance(true).shaderConfig.name == DefaultShaders::CONSTANT_3D);
+}
+
+__test a_graph_changed_is_told_to_the_materials_drawn_with_it {
+    let dmut m = copy MaterialAsset("res:/told.material", "told");
+    m:.setValue("graph", PropertyValue::asset("res:/told.blueprint"));
+    Assets::register(alias m);
+    let before = m.revision;
+    Assets::registerSurface(alias copy SurfaceAsset("res:/other.blueprint", pulsing().graph));
+    assert(m.revision == before);
+    Assets::registerSurface(alias copy SurfaceAsset("res:/told.blueprint", pulsing().graph));
+    assert(m.revision == before + 1u64);
+    Assets::forget("res:/told.material");
+}
+
+__test the_export_compiles_the_graphs_where_the_game_looks_for_them {
+    if !isInstalled("glslc") { return; }
+
+    let s      = copy SurfaceAsset("res:/pulsing.blueprint", pulsing().graph);
+    let dir    = tempDirectory(prefix-> "balder_surface_");
+    let dmut b = copy ShaderBuild(dir.toStr(), dir.push("shaders.log").toStr());
+    b:.compile(s);
+
+    let at      = dir.push("compiled/materials").push(s.code.key);
+    let shipped = isFile(at.push("surface.toml")) && isFile(at.push("pbr_skin.vert.spv"));
+    let sources = exists(at.push("surface.glsl")) || exists(at.push("glslc.log"));
+    let config  = readFile(at.push("surface.toml"));
+    removeDir(dir, recursive-> true);
+    assert(shipped && !sources && holds(config, f"compiled:/materials/${s.code.key}/pbr.frag.spv"));
+}
+
+/**
+ * A graph whose emission is a colour parameter, and its roughness a number one
+ * */
+fn tinted()-> dmut &Graph
+    throws BalderError, AssertError
+{
+    let dmut g = copy Graph();
+    let heat   = g:.node(SurfaceNodes::PARAMETER, values-> copy [("name", "heat"), ("value", "2")]);
+    let tint   = g:.node(SurfaceNodes::COLOUR_PARAMETER, values-> copy [("name", "tint"), ("value", "1, 0.5, 0.25")]);
+    g:.link(heat, "out", g.surface, SurfaceNodes::ROUGHNESS);
+    g:.link(tint, "out", g.surface, SurfaceNodes::EMISSION);
+    alias g
+}
+
+/**
+ * @returns: the first number a material is drawn with for a parameter
+ * */
+fn numberOf(m: &MaterialAsset, code: &SurfaceCode, name: [c8])-> f32 {
+    for p in code.parameters if p.name == name { return m.drawnConfig.parameters[p.first]; }
+    return -1.0f;
+}
+
+__test the_materials_of_a_graph_give_its_parameters_their_own_values {
+    let dmut g = tinted(), code = (copy SurfaceWriter(g.graph)).code;
+    assert(code.problems.len == 0us && code.parameters.len == 2us);
+
+    // the value of the graph is no part of its shader
+    let key = code.key;
+    for n in g.graph.nodes() if n.kind == SurfaceNodes::PARAMETER { g.graph:.setValue(n.id, "value", "3"); }
+    assert((copy SurfaceWriter(g.graph)).code.key == key);
+
+    Assets::registerSurface(alias copy SurfaceAsset("res:/tinted.blueprint", tinted().graph));
+    let dmut a = copy MaterialAsset("res:/a.material", "a");
+    a:.setValue("graph", PropertyValue::asset("res:/tinted.blueprint"));
+    assert(numberOf(a, code, "heat") == 2.0f && numberOf(a, code, "tint") == 1.0f);
+
+    a:.setParameter("heat", 5.0f);
+    a:.setParameter("tint", makeVec3(0.25f, 0.0f, 0.0f));
+    a:.setParameter("heat", 6.0f);
+    assert(numberOf(a, code, "heat") == 6.0f && numberOf(a, code, "tint") == 0.25f, a.maps.parameters);
+    assert(a.config.parameters[0us] == 0.0f);
+}
+
+__test the_parameters_of_a_material_are_written_in_its_file {
+    let dmut m = copy MaterialAsset("res:/p.material", "p");
+    m:.setParameter("heat", 2.0f);
+    m:.setParameter("tint", makeVec3(1.0f, 0.5f, 0.0f));
+    let dir = tempDirectory(prefix-> "balder_parameters_"), path = dir.push("p.material").toStr();
+    m.save(path);
+    let read = MaterialAsset::read(path);
+    removeDir(dir, recursive-> true);
+    assert(read.maps.parameters == m.maps.parameters && SurfaceParameter::valuesOf(read.maps.parameters).len == 2us);
+}
+
+__test a_parameter_wrongly_named_or_given_two_types_is_told {
+    let dmut g = tinted(), other = g:.node(SurfaceNodes::PARAMETER, values-> copy [("name", "tint")]);
+    let bad = g:.node(SurfaceNodes::PARAMETER, values-> copy [("name", "a;b")]);
+    g:.link(other, "out", g.surface, SurfaceNodes::NORMAL); // read after the colour of the same name
+    g:.link(bad, "out", g.surface, SurfaceNodes::OCCLUSION);
+    let problems = g.graph.problems();
+    for id in copy [other, bad] {
+        let mut told = false;
+        for p in problems if p.node == id { told = true; }
+        assert(told, f"nothing told of ${id}");
+    }
+}

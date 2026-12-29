@@ -21,6 +21,11 @@ layout (location = 6) in vec4 inPrevious;
 layout (location = 7) flat in uvec4 inDebug;
 #endif
 
+#ifdef BALDER_GRAPH
+// The position in world space, for the graph of the material (see SurfaceShader)
+layout (location = 8) in vec3 inPosition;
+#endif
+
 // The normal, folded by octEncode
 layout (location = 0) out vec2 normals;
 
@@ -63,6 +68,9 @@ struct Material {
     // The tiling and the offset of the texture coordinates of the maps
     vec2 tiling;
     vec2 offset;
+
+    // What the material gives the parameters of its graph (see SurfaceParameter)
+    float parameters [16];
 };
 
 // The materials of the scene, by the index the material word of an object holds
@@ -118,14 +126,14 @@ vec2 octEncode (vec3 n) {
 }
 
 /**
- * @returns: the normal of the surface at the fragment, its interpolated normal bent by the normal map, its slopes scaled
- * by a strength
+ * @returns: the normal of the surface at the fragment, its interpolated normal bent by a texel of a normal map, its slopes
+ * scaled by a strength
  * @info: the tangent space is the tangent, along the growing u, the bitangent, along the growing v, which runs down the
  * images (the texture coordinates of the meshes start at the top left), and the normal; the normal maps point their y up
  * the images (as glTF and OpenGL read them), against the bitangent; the handedness flips the bitangent where the
  * texture is mirrored
  */
-vec3 bentNormal (vec2 uv, float strength) {
+vec3 bentNormal (vec3 texel, float strength) {
     vec3 N = normalize (inNormals);
 
     // the tangent made perpendicular to the interpolated normal; none where the texture coordinates are degenerate
@@ -137,7 +145,7 @@ vec3 bentNormal (vec2 uv, float strength) {
     T = normalize (T);
     vec3 B = cross (N, T) * (inTangents.w < 0.0 ? -1.0 : 1.0);
 
-    vec3 m = texture (normalMap, uv).xyz * 2.0 - 1.0;
+    vec3 m = texel * 2.0 - 1.0;
     m.xy *= strength;
     return normalize (T * m.x - B * m.y + N * m.z);
 }
@@ -151,6 +159,88 @@ vec2 motion () {
     vec2 previous = inPrevious.xy / max (inPrevious.w, 1e-6);
     return (current - previous) * 0.5;
 }
+
+// What a material writes in the g-buffer, the factors of the material multiplying it in the composition but its normal
+struct Surface {
+    vec3 baseColor;
+    float occlusion;
+    float metallic;
+    float roughness;
+    vec3 emissive;
+
+    // In world space
+    vec3 normal;
+};
+
+/**
+ * @returns: the surface the maps of the material give
+ */
+Surface mappedSurface (Material mat, vec2 uv) {
+    vec4 metallicRoughness = texture (metallicRoughnessMap, uv);
+
+    Surface s;
+    s.baseColor = texture (baseColorMap, uv).rgb;
+    s.occlusion = texture (occlusionMap, uv).r;
+    s.metallic = metallicRoughness.b;
+    s.roughness = metallicRoughness.g;
+    s.emissive = texture (emissiveMap, uv).rgb;
+    s.normal = bentNormal (texture (normalMap, uv).xyz, mat.normalStrength);
+    return s;
+}
+
+#ifdef BALDER_GRAPH
+// The camera, laid out as the vertex shader reads it
+layout (set = 1, binding = 0) uniform Camera {
+    mat4 proj;
+    mat4 view;
+    mat4 viewProj;
+    vec3 eyePos;
+    float exposure;
+    mat4 prevViewProj;
+    uint debugView;
+
+    // The seconds the scene was ticked for
+    float time;
+} camera;
+
+/**
+ * @returns: a value in [0, 1] picked by the corner of a grid
+ */
+float cornerValue (ivec3 corner) {
+    uvec3 c = uvec3 (corner) * uvec3 (1597334673u, 3812015801u, 2798796415u);
+    uint h = (c.x ^ c.y ^ c.z) * 1597334673u;
+    h ^= h >> 16;
+    return float (h & 0xffffffu) / 16777215.0;
+}
+
+/**
+ * @returns: a smooth noise in [0, 1], a value picked at each corner of a grid of size 1 and blended between them
+ */
+float noise (vec3 p) {
+    ivec3 i = ivec3 (floor (p));
+    vec3 f = fract (p);
+    f = f * f * (3.0 - 2.0 * f);
+
+    vec4 x = mix (vec4 (cornerValue (i), cornerValue (i + ivec3 (0, 1, 0)),
+                        cornerValue (i + ivec3 (0, 0, 1)), cornerValue (i + ivec3 (0, 1, 1))),
+                  vec4 (cornerValue (i + ivec3 (1, 0, 0)), cornerValue (i + ivec3 (1, 1, 0)),
+                        cornerValue (i + ivec3 (1, 0, 1)), cornerValue (i + ivec3 (1, 1, 1))), f.x);
+    vec2 y = mix (x.xz, x.yw, f.y);
+    return mix (y.x, y.y, f.z);
+}
+
+/**
+ * @returns: how much the surface is seen from the side, from 0 facing the eye to 1 at its edges
+ */
+float fresnel (float power) {
+    float facing = dot (normalize (inNormals), normalize (camera.eyePos - inPosition));
+    return pow (1.0 - clamp (facing, 0.0, 1.0), max (power, 1e-3));
+}
+
+// The textures of the graph, and applyGraph (Material mat, vec2 uv, inout Surface s) giving the surface what the graph does,
+// written by SurfaceWriter
+#include "surface.glsl"
+#endif
 
 #ifdef BALDER_DEBUG
 // The cluster of a command drawing a whole level
@@ -206,12 +296,16 @@ void main() {
     Material mat = materials [inMaterial & ~OUTLINED];
     vec2 uv = inUV * mat.tiling + mat.offset;
 
-    normals = octEncode (bentNormal (uv, mat.normalStrength));
-    albedo = vec4 (texture (baseColorMap, uv).rgb, texture (occlusionMap, uv).r);
+    Surface s = mappedSurface (mat, uv);
 
-    vec4 metallicRoughness = texture (metallicRoughnessMap, uv);
-    surface = vec2 (metallicRoughness.b, metallicRoughness.g);
-    emissive = vec4 (texture (emissiveMap, uv).rgb, 1.0);
+#ifdef BALDER_GRAPH
+    applyGraph (mat, uv, s);
+#endif
+
+    normals = octEncode (s.normal);
+    albedo = vec4 (s.baseColor, s.occlusion);
+    surface = vec2 (s.metallic, s.roughness);
+    emissive = vec4 (s.emissive, 1.0);
 
 #ifdef BALDER_DEBUG
     // the debug views of the geometry show a flat colour, the composition lighting it from the eye

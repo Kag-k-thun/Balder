@@ -72,6 +72,11 @@ layout (location = 4) out vec4 outTangents;
 layout (location = 5) out vec4 outCurrent;
 layout (location = 6) out vec4 outPrevious;
 
+#ifdef BALDER_GRAPH
+// The position in world space, for the graph of the material (see SurfaceShader)
+layout (location = 8) out vec3 outPosition;
+#endif
+
 #ifdef BALDER_DEBUG
 // The debug view of the camera (see DebugView), the word of the instance, the slot of the cluster the command draws
 // (NO_CLUSTER when the command draws a whole level, culled on the CPU) and the level of detail of the draw
@@ -110,6 +115,10 @@ void main () {
     outUV = inUV;
     outFade = vec2 (object.fade, float (word & 3u));
     outMaterial = object.material;
+
+#ifdef BALDER_GRAPH
+    outPosition = (object.model * vec4 (inPosition, 1.0)).xyz;
+#endif
 
 #ifdef BALDER_DEBUG
     // the cull pass writes the slot of the cluster after the word of the instance of its commands, marked, as no word of

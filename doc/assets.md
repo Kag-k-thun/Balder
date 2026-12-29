@@ -78,6 +78,8 @@ normal-map = "res:/textures/brick_normal.png"
 | `emissive-strength` | the factor of the emissive colour, above 1 for an HDR glow |
 | `tiling-u`, `tiling-v`, `offset-u`, `offset-v` | the texture coordinates of every map: those of the vertices times the tiling plus the offset |
 | `base-color-map`, `metallic-roughness-map`, `normal-map`, `occlusion-map`, `emissive-map` | the path of a texture, the maps as `MaterialMaps` has them |
+| `graph` | the path of a blueprint of the kind `material`, giving the surface (see *The graph of a material*) |
+| `parameters` | the values given to the parameters of the graph, `"heat = 2; tint = 1, 0.4, 0.1"`, the others having those of the graph |
 
 Each part a node draws takes a `Material` of its own from the asset (`MaterialAsset.instance`): a metallic/roughness
 material when it has maps other than its base colour, a material of its base colour texture when it has only this one,
@@ -90,6 +92,32 @@ A material changes an entry at a time (`setValue`) or all of them (`setValues`, 
 told (`MeshInstance3D.refresh`, `MeshInstance3D::refreshUnder` for the nodes under a root): a part whose maps are the
 same takes the new factors in place (`IndexedMesh3D.setMaterialConfig`, its material word written again), a part whose
 maps changed is drawn again by a new mesh, where the old one was among the children of the node.
+
+The built-in cube, sphere and plane have texture coordinates and tangents: an image is whole on each face of the cube and on
+the plane, and wraps the sphere once.
+
+### The graph of a material
+
+A blueprint of the kind `material` (*New blueprint ▸ Material*, `surfaceLibrary`) computes the surface: textures, coordinates,
+position, time, noise and maths, linked to its *Surface* node. Nothing of it is run: `SurfaceWriter` writes it as GLSL,
+`SurfaceShader` compiles this GLSL in the shader of the materials with maps (`pbr.frag` under `BALDER_GRAPH`), so the skinned
+meshes, the depth prepass, the shadows and the debug views stay those of this shader.
+
+- **What it gives.** An input of *Surface* neither linked nor typed keeps what the maps of the material give. The factors of the
+  material still multiply the graph, but the metalness and the emissive colour, 0 by default, whose place it takes when it gives
+  them (`emissive-strength` still multiplies it).
+- **One shader by graph.** The materials naming the same graph share its shader; each graph adds one multi-draw to a scene. What
+  differs between those materials are their factors, their maps (read by the node *Map of the material*) and the **parameters**
+  of the graph: the nodes *Number parameter* and *Colour parameter* have a name and a default value, and a material gives them
+  its own in its entry `parameters`, or by code: `material:.setParameter("heat", 2.0f)`, then `MeshInstance3D::refreshUnder`.
+  A parameter changed compiles nothing. A material holds 16 numbers of them, a colour taking three.
+- **Its limits.** 8 images besides the maps of the material; the vertices are not moved; a mesh without texture coordinates gives
+  the graph 0 for them.
+- **Where it is compiled.** In `compiled:/materials/<key>/`, `target/compiled` of the project, the key being a hash of what the
+  graph writes and reads; it is compiled again when the sources of the engine change. This needs `glslc`. An exported game ships
+  the shaders compiled for release and compiles nothing.
+- **A graph with a problem**, incomplete or refused by `glslc`, leaves the material drawn with its maps, the log telling why; the
+  export refuses it.
 
 ## Data assets
 

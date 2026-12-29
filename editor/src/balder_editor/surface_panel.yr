@@ -1,0 +1,194 @@
+in surface_panel;
+
+use balder::blueprint::problem;
+use balder::core::error;
+use balder::core::application::signal;
+use balder::interface;
+use balder::interface::loader::registry::behaviors;
+use balder::interface::widget;
+use balder::interface::widget::button::dropdown;
+use balder::interface::widget::text::label;
+use balder::scene::asset::{assets, material_asset, surface_asset};
+use balder::scene::property::value;
+use balder::scene::surface::surface_shader;
+
+use balder_editor::{blueprint_document, blueprint_panel, material_preview, preview_settings};
+
+// The panel of the graph of a material, beside its canvas (see blueprint.gui), and what it holds
+def SURFACE = "BODY/BLUEPRINT/SIDE/SURFACE";
+def ORBIT   = "BODY/BLUEPRINT/SIDE/SURFACE/SURFACE_PREVIEW/SURFACE_ORBIT";
+
+// The paths of the graph and of the material shown, of no file
+def SHOWN    = "preview:/surface.blueprint";
+def MATERIAL = "preview:/surface.material";
+
+// The class of a widget taking no room (see inspector.style)
+def ABSENT = "absent";
+
+/**
+ * The preview of the graph of a material while it is the document shown, mounted under the behavior 'surface': the surface, or
+ * the first output of the node selected alone, compiled again at each change, what glslc refuses being listed with the
+ * problems of the blueprint
+ * @info: the material shown has no map, and a colour and an emission of 1: the maps a graph reads are seen in the tab of a
+ * material drawn with it
+ * */
+#[behavior]
+pub class SurfacePanel over Behavior {
+
+    let dmut _gui: &WidgetManager;
+
+    // The mailbox the slots are emitted in
+    let dmut _box: &SlotEmitter;
+
+    // The blueprint editor, listing the problems
+    let dmut _blueprints: &BlueprintPanel;
+
+    // The document shown, none while it is not the graph of a material, and the node shown alone, 0 for the surface
+    let dmut _document: (&BlueprintDocument)? = none;
+    let mut _node: u32                        = 0u32;
+
+    // The material drawn with the graph, and how it is shown
+    let dmut _material: &MaterialAsset;
+    let mut _settings: PreviewSettings = PreviewSettings();
+
+    /**
+     * @params:
+     *    - gui: the interface of the editor
+     *    - box: the mailbox the slots are emitted in
+     *    - blueprints: the blueprint editor
+     * */
+    pub self (dmut gui: &WidgetManager, dmut box: &SlotEmitter, dmut blueprints: &BlueprintPanel)
+        with _gui = alias gui
+        , _box = alias box
+        , _blueprints = alias blueprints
+        , _material = copy MaterialAsset(MATERIAL, "surface")
+    {
+        self._material:.setValue("graph", PropertyValue::asset(SHOWN));
+        self._settings.background = false;
+    }
+
+    /**
+     * Follow the blueprint shown, once the interface is loaded
+     * */
+    pub fn bind(mut self) {
+        SurfaceShader::forgetTried();
+        Assets::register(alias self._material);
+        self._blueprints:.edited():.connect(alias self._box, &self:.compile);
+        self._blueprints:.shown():.connect(alias self._box, &self:.follow);
+        self:.follow();
+    }
+
+    /**
+     * Tell the shape shown in its dropdown
+     * */
+    fn listShape(mut self) {
+        if let Ok(dmut d: &Dropdown) = self._gui:.find(SURFACE ~ "/SHAPE") {
+            d:.setSelected(cast!usize(cast!u32(self._settings.shape)));
+        }
+    }
+
+    /**
+     * Show the document of the blueprint editor when it is the graph of a material, or nothing
+     * */
+    fn follow(mut self) {
+        let dmut document = alias self._blueprints:.document();
+        let isMaterial    = if let Ok(d) = document { d.isMaterial } else { false };
+        let mut isSame    = false;
+        if let Ok(d) = document { if let Ok(o) = self._document { isSame = d is o; } }
+        self._document = if isMaterial { alias document } else { none };
+        if !isSame { self._node = 0u32; }
+        self:.setPresent(isMaterial);
+        self:.listShape();
+        if let Ok(dmut p) = alias self:.preview() { p.held = !isMaterial; }
+        self:.compile();
+    }
+
+    /**
+     * Draw the graph as it is, the last one that compiled staying while it has a problem
+     * */
+    fn compile(mut self) {
+        let dmut d       = if let Ok(dmut d) = alias self._document { alias d } else { return; };
+        let g            = if let Ok(g) = d:.graph() { g } else { return; };
+        let shown        = if g.nodeOf(self._node).hasValue { self._node } else { 0u32 };
+        let dmut surface = copy SurfaceAsset(SHOWN, g, shown-> shown, directory-> SurfaceShader::TRIED);
+        self:.setText(SURFACE ~ "/SHOWS", if shown == 0u32 { "The surface" } else { g.titleOf(shown) });
+        if surface.problems.len != 0us {
+            self._blueprints:.setFound([]); // told by the blueprint itself
+            return;
+        }
+
+        // what is wrong with the whole graph is told while a node of it is shown alone
+        let refused = {
+            let whole = if shown == 0u32 { [] } else {
+                (copy SurfaceAsset(SHOWN, g, directory-> SurfaceShader::TRIED)).compile()
+            };
+            self._blueprints:.setFound(whole);
+            let alone = surface.compile();
+            if alone.len == 0us { whole } else { alone }
+        } catch {
+            err: &BalderError => { copy [BlueprintProblem(0u32, "", err.msg)] }
+        };
+
+        self._blueprints:.setFound(refused);
+        {
+            if refused.len != 0us && (shown == 0u32 || surface.compile().len != 0us) { return; }
+        } catch {
+            _: &BalderError => { return; }
+        }
+
+        Assets::registerSurface(alias surface);
+        if let Ok(dmut p) = alias self:.preview() {
+            self._settings.orbit = p.settings.orbit;
+            p:.show(self._material, self._settings, "");
+            p:.refresh();
+        }
+    }
+
+    /**
+     * A node is selected: what it gives is shown alone, unless it is the surface or gives nothing
+     * */
+    #[slot(name-> "selected")]
+    fn onSelected(mut self, id: u32) {
+        let mut node = 0u32;
+        if let Ok(dmut d) = alias self._document {
+            if let Ok(g) = d:.graph() {
+                if let Ok(k) = g.kindOf(id) { if k.outputs.len != 0us { node = id; } }
+            }
+        }
+
+        if node == self._node { return; }
+        self._node = node;
+        self:.compile();
+    }
+
+    #[slot(name-> "shape")]
+    fn onShape(mut self, index: usize) {
+        self._settings.shape = match index {
+            1us => { PreviewShape::CUBE }
+            2us => { PreviewShape::PLANE }
+            _   => { PreviewShape::SPHERE }
+        };
+        self:.compile();
+    }
+
+    /**
+     * @returns: the preview, none before the interface is loaded
+     * */
+    fn preview(mut self)-> dmut (&MaterialPreview)? {
+        if let Ok(dmut p: &MaterialPreview) = self._gui:.find(ORBIT) { return (alias p)?; }
+        none
+    }
+
+    fn setText(mut self, path: [c8], text: [c8]) {
+        if let Ok(dmut l: &Label) = self._gui:.find(path) { l:.setText(text); }
+    }
+
+    fn setPresent(mut self, present: bool) {
+        if let Ok(dmut w) = alias self._gui:.find(SURFACE) {
+            let mut classes: [[c8]] = [];
+            for c in w.getClasses() if c != ABSENT { classes ~= [c]; }
+            if !present { classes ~= [ABSENT]; }
+            if classes != w.getClasses() { w:.setClasses(classes); }
+        }
+    }
+}

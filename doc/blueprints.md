@@ -179,3 +179,8 @@ mesh:.playMachine(fade-> 0.1f);                         // back to its first sta
 A blueprint sets them too, by the slots of the mesh: *Call animation-number*, *Call animation-flag* and *Call
 animation-trigger*. A file that is not complete, or names a clip the mesh does not have, is told by the log, the mesh starting
 with its clip (`startClip`).
+
+## The surface of a material
+
+A blueprint of the kind `material` gives the surface of the materials naming it. It has no order of execution, only values, and is
+compiled in a shader rather than run: see *The graph of a material* in `doc/assets.md`.

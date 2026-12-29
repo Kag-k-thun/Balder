@@ -1,0 +1,261 @@
+in surface_shader;
+
+use balder::blueprint::problem;
+use balder::core::error;
+use balder::core::config::shader;
+use balder::game::process;
+use balder::scene::surface::{surface_code, surface_writer};
+use balder::utils::{path, toml_file};
+
+use std::{conv, digest, encoding, fs};
+
+// The sources of the shader, those of the materials with maps, compiled with the graph, and the stages they give
+def SOURCES  = "shaders:/base/3D/pbr/";
+def FRAGMENT = "pbr.frag";
+def STAGES   = ["pbr.vert", "pbr_skin.vert", FRAGMENT];
+
+// The flags of the shaders of the editor, as compile.sh gives them (see ShaderBuild for those of a game exported)
+def DEBUG_FLAG = "-DBALDER_DEBUG";
+
+// The vertex stages every graph shares, compiled once for the sources of the engine
+def SHARED = "compiled:/stages/";
+
+// The files of a shader: the GLSL of the graph, what glslc told, the config, and what it was all compiled from
+def GLSL   = "surface.glsl";
+def LOG    = "glslc.log";
+def CONFIG = "surface.toml";
+def STAMP  = "sources";
+
+/**
+ * The shaders of the graphs of the materials: the shader of the materials with maps (pbr.toml) compiled with the GLSL of the
+ * graph, which gives the surface in place of the maps or from them, so that the skinned meshes, the depth prepass, the shadows
+ * and the debug views stay those of this shader
+ * @info: a shader is a directory named by what it holds (see SurfaceCode.key), in the directory of the files compiled of the
+ * project (compiled:/), written once: an exported game ships it and compiles nothing. glslc has to be installed for the rest.
+ * @example:
+ * ```
+ * let config = SurfaceShader::ensure(code);
+ * let shader = loadRasterShaderConfig(config);
+ * ```
+ * */
+pub mod SurfaceShader {
+
+    /**
+     * The directory of the shaders of the graphs, and the one of those an editor is trying
+     * */
+    pub def DIRECTORY = "compiled:/materials/";
+    pub def TRIED     = "compiled:/tried/";
+
+    /**
+     * @returns: the config of the shader of a graph, compiled unless it was
+     * @params:
+     *    - directory: the directory holding it
+     * @throws: BalderError when the graph has a problem, glslc is not found, or it refuses the GLSL
+     * */
+    pub fn ensure(code: &SurfaceCode, directory: [c8] = DIRECTORY)-> [c8]
+        throws BalderError
+    {
+        let problems = SurfaceShader::prepare(code, directory);
+        if problems.len != 0us { throw copy BalderError(problems[0us].message); }
+        f"${directory}${code.key}/${CONFIG}"
+    }
+
+    /**
+     * Compile the shader of a graph unless it was
+     * @returns: what keeps it from being compiled, those of glslc at the nodes they come from, nothing once it is
+     * @params:
+     *    - directory: the directory holding it
+     * @throws: BalderError when glslc is not found, or a file cannot be written
+     * */
+    pub fn prepare(code: &SurfaceCode, directory: [c8])-> [BlueprintProblem]
+        throws BalderError
+    {
+        if code.problems.len != 0us { return code.problems; }
+
+        // one at a time, a scene read in the background asking for the same as the one shown
+        atomic __COMPILING__ {
+            let folder = f"${directory}${code.key}/";
+            if isReady(folder) { return []; }
+            return SurfaceShader::compile(code, folder, projectPath(folder).toStr(), release-> false);
+        }
+    }
+
+    /**
+     * Compile the shader of a graph
+     * @returns: what glslc refuses, at the nodes it comes from, nothing when the shader is written
+     * @params:
+     *    - folder: the qualified path of the directory of the shader, that its config names
+     *    - target: the directory it is written in, an absolute path
+     *    - release: true for a game exported, optimized, without the debug views
+     * @throws: BalderError when glslc is not found, or a file cannot be written
+     * */
+    pub fn compile(code: &SurfaceCode, folder: [c8], target: [c8], release: bool)-> [BlueprintProblem]
+        throws BalderError
+    {
+        if !isInstalled("glslc") {
+            throw copy BalderError("glslc is not found: a material made as a graph cannot be compiled (install the "
+                                   ~ "Vulkan " ~ "SDK or shaderc)");
+        }
+
+        let at = Path(target);
+        {
+            if !isDir(at) { createDir(at, recursive-> true); }
+            let log = at.push(LOG);
+            if isFile(log) { removeFile(log); }
+            toml_file::writeFile(at.push(GLSL).toStr(), code.text);
+
+            let stamp = if release { "" } else { stampOf() };
+            for s in STAGES {
+                let shared = projectPath(f"${SHARED}${stamp}/${s}.spv"), isShared = !release && s != FRAGMENT;
+                if isShared && isFile(shared) {
+                    copyFile(shared, at.push(s ~ ".spv"));
+                    continue;
+                }
+
+                let source = projectPath(SOURCES ~ s).toStr(), output = at.push(s ~ ".spv").toStr();
+                let flags = if release { copy ["-O"] } else { copy [DEBUG_FLAG] };
+                let args  = flags ~ copy ["-DBALDER_GRAPH", "-I", target, source, "-o", output];
+                if runLogged("glslc", args, log.toStr()) != 0 { return problemsOf(readFile(log), code); }
+                if isShared {
+                    if !isDir(shared.parent()) { createDir(shared.parent(), recursive-> true); }
+                    copyFile(Path(output), shared);
+                }
+            }
+
+            // the config comes last, a shader having one being complete
+            toml_file::writeFile(at.push(CONFIG).toStr(), configOf(code, folder));
+            if release {
+                removeFile(at.push(GLSL));
+                if isFile(log) { removeFile(log); }
+            } else {
+                toml_file::writeFile(at.push(STAMP).toStr(), stamp);
+            }
+        } catch {
+            err: &BalderError => { throw err; }
+            err: &FsError => {
+                throw copy BalderError(f"The shader of a material could not be written in ${target}: ${err.msg}");
+            }
+        }
+
+        []
+    }
+
+    /**
+     * @returns: the name of a texture of a graph in its config, by its index
+     * */
+    pub fn textureName(i: usize)-> [c8] {
+        f"graph_${i}"
+    }
+
+    /**
+     * Drop the shaders an editor tried, those of the materials being kept
+     * */
+    pub fn forgetTried() {
+        let at = projectPath(TRIED);
+        {
+            if isDir(at) { removeDir(at, recursive-> true); }
+        } catch {
+            _ => {} // they are only in the way
+        }
+    }
+}
+
+/**
+ * @returns: true iif a shader is compiled, from the sources of the engine as they are when it has them
+ * */
+fn isReady(folder: [c8])-> bool {
+    let at = projectPath(folder);
+    if !isFile(at.push(CONFIG)) { return false; }
+    if !isFile(projectPath(SOURCES ~ STAGES[0us])) { return true; }
+    {
+        readFile(at.push(STAMP)) == stampOf()
+    } catch {
+        _ => { false }
+    }
+}
+
+/**
+ * @returns: what tells the sources of the engine from those of another version
+ * */
+fn stampOf()-> [c8]
+    throws FsError
+{
+    let mut all = readFile(projectPath(DefaultShaders::PBR_3D));
+    for s in STAGES { all = all ~ readFile(projectPath(SOURCES ~ s)); }
+    hex::encode(sha256(all))
+}
+
+/**
+ * @returns: the config of the shader of a graph: the one of the materials with maps, with its own stages and textures
+ * */
+fn configOf(code: &SurfaceCode, folder: [c8])-> [c8]
+    throws BalderError, FsError
+{
+    let mut res = readFile(projectPath(DefaultShaders::PBR_3D));
+    for s in STAGES { res = swapped(res, f"\"${SOURCES}${s}.spv\"", f"\"${folder}${s}.spv\""); }
+    res = swapped(res, "size = 276", "size = 280");
+    res = swapped(res, "kind = \"raster\"\n", f"kind = \"raster\"\nanimated = ${code.animated}\n");
+    for i, _ in code.textures {
+        res = res ~ f"\n[set.object.texture.${SurfaceShader::textureName(i)}]\nbinding = ${FIRST_BINDING + i}\n"
+              ~ "kind = \"albedo\"\naddressMode = \"repeat\"\nmipmap = \"linear\"\nanisotropy = true\n";
+    }
+
+    res
+}
+
+/**
+ * @returns: a text with a part replaced
+ * @throws: BalderError when it has not the part once, pbr.toml having changed without this module
+ * */
+fn swapped(text: [c8], part: [c8], by: [c8])-> [c8]
+    throws BalderError
+{
+    let mut at = text.len, mut count = 0us;
+    for i in 0us .. text.len if i + part.len <= text.len && text[i .. i + part.len] == part {
+        at = i;
+        count += 1us;
+    }
+
+    if count != 1us { throw copy BalderError(f"The config ${DefaultShaders::PBR_3D} does not hold ${part} once"); }
+    text[0us .. at] ~ by ~ text[at + part.len .. $]
+}
+
+/**
+ * @returns: the errors of glslc, each at the node its line comes from
+ * */
+fn problemsOf(log: [c8], code: &SurfaceCode)-> [BlueprintProblem] {
+    let mut res: [BlueprintProblem] = [], mut start = 0us;
+    for i in 0us .. log.len if log[i] == '\n' {
+        let line = log[start .. i];
+        start = i + 1us;
+
+        // <path>/surface.glsl:12: error: 'x' : undeclared identifier
+        let at = after(line, GLSL ~ ":"), told = after(line, "error: ");
+        if at == 0us || told == 0us { continue; }
+
+        let mut end = at;
+        while end < line.len && line[end] >= '0' && line[end] <= '9' { end += 1us; }
+        let number = if let Ok(n) = (to!{usize} (line[at .. end]))? { n } else { 0us };
+        res ~= [BlueprintProblem(code.nodeAt(number), "", f"GLSL: ${line[told .. $]}")];
+    }
+
+    if res.len == 0us { return copy [BlueprintProblem(0u32, "", f"glslc failed: ${log}")]; }
+    res
+}
+
+/**
+ * @returns: where a text goes on after a part, 0 when it has not the part
+ * */
+fn after(text: [c8], part: [c8])-> usize {
+    for i in 0us .. text.len if i + part.len <= text.len && text[i .. i + part.len] == part { return i + part.len; }
+    0us
+}
+
+/**
+ * Held while a shader is compiled
+ * */
+class CompileLock {
+    pub self () {}
+}
+
+lazy dmut __COMPILING__: &CompileLock = copy CompileLock();
