@@ -1,0 +1,432 @@
+in surface_writer;
+
+use balder::blueprint::{graph, pin, pin_ref, problem};
+use balder::scene::surface::{library, surface_code, surface_node, surface_parameter, surface_texture};
+
+use std::conv;
+
+/**
+ * The first binding of the textures of a graph, after those of the maps and of the materials (see pbr.toml), and the most of
+ * them, a device being sure to sample 16 textures in a stage
+ * */
+pub def FIRST_BINDING = 8us;
+def MOST_TEXTURES     = 8us;
+
+// The largest number a graph can hold
+def LARGEST = 1.0e30f;
+
+/**
+ * Writes the GLSL a graph of a material is: a variable for each output of the nodes the surface reads, each after those it
+ * reads, what is wrong with a node told at it
+ * @example:
+ * ```
+ * let code = (copy SurfaceWriter(graph)).code;
+ * if code.problems.len == 0us { println(code.text); }
+ * ```
+ * */
+@final
+pub class SurfaceWriter {
+
+    let _graph: &Blueprint;
+
+    // The lines written, and the node each comes from
+    let mut _text: [c8]   = "";
+    let mut _nodes: [u32] = [];
+
+    let mut _textures: [SurfaceTexture]     = [];
+    let mut _parameters: [SurfaceParameter] = [];
+    let mut _problems: [BlueprintProblem]   = [];
+    let mut _animated: bool                 = false;
+    let mut _drivesMetallic: bool           = false;
+    let mut _drivesEmission: bool           = false;
+
+    // The nodes the surface reads, each after those it reads
+    let mut _read: [u32] = [];
+
+    /**
+     * @params:
+     *    - graph: the blueprint, of the library surfaceLibrary
+     *    - shown: a node whose first output is shown alone, as light, in place of the surface, 0 for the surface
+     * */
+    pub self (graph: &Blueprint, shown: u32 = 0u32)
+        with _graph = graph
+    {
+        let mut surface = 0u32;
+        for n in graph.nodes() if n.kind == SurfaceNodes::SURFACE { surface = n.id; }
+
+        let end = if shown == 0u32 { surface } else { shown };
+        self._read = self.readBy(end, []);
+
+        self:.line(0u32, "void applyGraph (Material mat, vec2 uv, inout Surface s) {");
+        for id in self._read if id != surface { self:.writeNode(id); }
+        if end == surface { self:.writeSurface(surface); } else { self:.writeShown(shown); }
+        self:.line(0u32, "}");
+    }
+
+    /**
+     * @returns: the GLSL of the graph
+     * */
+    @field
+    pub fn code(self)-> &SurfaceCode {
+        // the samplers come first, on a single line, so that the others are known by theirs
+        let mut samplers = "";
+        for i, _ in self._textures {
+            samplers = samplers ~ f"layout (set = 0, binding = ${FIRST_BINDING + i}) uniform sampler2D graphMap${i}; ";
+        }
+
+        copy SurfaceCode(
+            samplers ~ "\n" ~ self._text,
+            copy [0u32] ~ self._nodes,
+            self._textures,
+            self._parameters,
+            self._problems,
+            drivesMetallic-> self._drivesMetallic,
+            drivesEmission-> self._drivesEmission,
+            animated-> self._animated,
+        )
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          NODES          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Write the variables of the outputs of a node
+     * */
+    fn writeNode(mut self, id: u32) {
+        let kind = if let Ok(n) = self._graph.nodeOf(id) { n.kind } else { return; };
+        let node = if let Ok(n) = SurfaceNodes::find(kind) { n } else { return; };
+        if node.animated { self._animated = true; }
+        if kind == SurfaceNodes::CODE {
+            self:.writeCode(id, node);
+            return;
+        }
+
+        if kind == SurfaceNodes::PARAMETER || kind == SurfaceNodes::COLOUR_PARAMETER {
+            self:.writeParameter(id, node);
+            return;
+        }
+
+        let mut values: [([c8], [c8])] = [];
+        for p in node.kind.inputs if p.type != "image" && p.type != "map" && p.type != "space" {
+            values ~= [(p.name, self:.inputOf(id, p))];
+        }
+
+        if kind == SurfaceNodes::TEXTURE || kind == SurfaceNodes::MAP || kind == SurfaceNodes::NORMAL_MAP {
+            let texel = f"n${id}_texel", sampler = self:.samplerOf(id, kind), at = valueIn(values, "uv");
+            self:.line(id, f"    vec4 ${texel} = texture (${sampler}, ${at});");
+            values ~= [("texel", texel)];
+        }
+
+        for i, p in node.kind.outputs {
+            let mut code = node.code[i];
+            for v in values { code = replaced(code, "{" ~ v._0 ~ "}", v._1); }
+            self:.line(id, f"    ${p.type} ${variable(id, p.name)} = ${code};");
+        }
+    }
+
+    /**
+     * Write the variable of a parameter, read from the material drawn; two nodes of the same name read the same one
+     * */
+    fn writeParameter(mut self, id: u32, node: SurfaceNode) {
+        let name = self._graph.valueOf(id, "name"), out = node.kind.outputs[0us];
+        let value = self._graph.valueOf(id, "value"), size = if out.type == "vec3" { 3us } else { 1us };
+        self:.numbersOf(id, BlueprintPin("value", out.type), value);
+        if !SurfaceParameter::isName(name) {
+            self:.tell(id, "name", "it wants a name, of letters, digits, spaces, - and _");
+        }
+
+        let mut first = 0us, mut found = false;
+        for p in self._parameters if !found {
+            if p.name == name {
+                if p.type != out.type { self:.tell(id, "name", f"'${name}' is a parameter of another type"); }
+                if p.value != value { self:.tell(id, "value", f"'${name}' has another value in another node"); }
+                first = p.first;
+                found = true;
+            } else {
+                first = p.first + (if p.type == "vec3" { 3us } else { 1us });
+            }
+        }
+
+        if first + size > MOST_NUMBERS {
+            self:.tell(
+                id,
+                "name",
+                f"a material holds ${MOST_NUMBERS} numbers of parameters at most, a colour being three",
+            );
+            first = 0us;
+        } else if !found {
+            self._parameters ~= [SurfaceParameter(name, out.type, value, first)];
+        }
+
+        let mut code = f"mat.parameters [${first}]";
+        if size == 3us { code = f"vec3 (${code}, mat.parameters [${first + 1us}], mat.parameters [${first + 2us}])"; }
+        self:.line(id, f"    ${out.type} ${variable(id, out.name)} = ${code};");
+    }
+
+    /**
+     * Write the variable of an expression typed, reading the inputs of its node by their names
+     * */
+    fn writeCode(mut self, id: u32, node: SurfaceNode) {
+        let text = self._graph.valueOf(id, SurfaceNodes::CODE), out = variable(id, "out");
+        if text.len == 0us { self:.tell(id, SurfaceNodes::CODE, "it wants an expression"); }
+        for c in text if c == '#' || c == ';' || c == '{' || c == '}' {
+            self:.tell(id, SurfaceNodes::CODE, "it wants a single expression, without ; # nor braces");
+        }
+
+        self:.line(id, f"    vec3 ${out};");
+        self:.line(id, "    {");
+        for p in node.kind.inputs if p.name != SurfaceNodes::CODE {
+            let value = self:.inputOf(id, p);
+            self:.line(id, f"        ${p.type} ${p.name} = ${value};");
+        }
+
+        // closed on another line, a comment ending with the one of the expression
+        self:.line(id, f"        ${out} = vec3 (${text}");
+        self:.line(id, "        );");
+        self:.line(id, "    }");
+    }
+
+    /**
+     * Give the surface what the graph does, the maps of the material giving the rest
+     * */
+    fn writeSurface(mut self, id: u32) {
+        if id == 0u32 { return; }
+        for o in copy [
+            (SurfaceNodes::COLOUR, "vec3", "s.baseColor"),
+            (SurfaceNodes::METALLIC, "float", "s.metallic"),
+            (SurfaceNodes::ROUGHNESS, "float", "s.roughness"),
+            (SurfaceNodes::EMISSION, "vec3", "s.emissive"),
+            (SurfaceNodes::OCCLUSION, "float", "s.occlusion"),
+            (SurfaceNodes::NORMAL, "vec3", "s.normal"),
+        ] if self.isGiven(id, o._0) {
+            let value = self:.inputOf(id, BlueprintPin(o._0, o._1));
+            self:.line(id, f"    ${o._2} = ${value};");
+            if o._0 == SurfaceNodes::METALLIC { self._drivesMetallic = true; }
+            if o._0 == SurfaceNodes::EMISSION { self._drivesEmission = true; }
+        }
+    }
+
+    /**
+     * Give the surface the first output of a node, as light
+     * */
+    fn writeShown(mut self, id: u32) {
+        if let Ok(k) = self._graph.kindOf(id) && k.outputs.len != 0us {
+            let p = k.outputs[0us], name = variable(id, k.outputs[0us].name);
+            let value = match p.type {
+                "vec3" => { name }
+                "vec2" => { f"vec3 (${name}, 0.0)" }
+                _      => { f"vec3 (${name})" }
+            };
+
+            self:.line(id, "    s.baseColor = vec3 (0.0); s.metallic = 0.0; s.roughness = 1.0;");
+            self:.line(id, f"    s.emissive = ${value};");
+            self._drivesMetallic = true;
+            self._drivesEmission = true;
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          VALUES          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: true iif an input is linked, or has a value
+     * */
+    fn isGiven(self, id: u32, pin: [c8])-> bool {
+        self._graph.linksOf(BlueprintPinRef(id, pin, false)).len != 0us || self._graph.valueOf(id, pin).len != 0us
+    }
+
+    /**
+     * @returns: the GLSL of the value of an input: the variable of the output it is linked to, or the value typed in it
+     * */
+    fn inputOf(mut self, id: u32, pin: BlueprintPin)-> [c8] {
+        for l in self._graph.linksOf(BlueprintPinRef(id, pin.name, false)) {
+            let name = variable(l.from, l.fromPin);
+            if let Ok(p) = self._graph.pinOf(BlueprintPinRef(l.from, l.fromPin, true)) && p.type != pin.type {
+                return f"${pin.type} (${name})";
+            }
+
+            return name;
+        }
+
+        let text = self._graph.valueOf(id, pin.name);
+        if pin.type == "function" { return self:.choiceOf(id, pin, text); }
+        if text.len == 0us && pin.name == "uv" { return "uv"; }
+        if text.len == 0us && pin.name == "at" { return "vec3 (uv, 0.0)"; }
+        self:.numbersOf(id, pin, text)
+    }
+
+    /**
+     * @returns: a choice, only one of those its type has going in the GLSL
+     * */
+    fn choiceOf(mut self, id: u32, pin: BlueprintPin, text: [c8])-> [c8] {
+        if let Ok(t) = self._graph.library().typeOf(pin.type) {
+            if text in t.choices { return text; }
+            self:.tell(id, pin.name, f"${pin.name} cannot be '${text}'");
+            return t.choices[0us];
+        }
+
+        ""
+    }
+
+    /**
+     * @returns: the GLSL of the numbers typed in an input, one given to every component of a vector
+     * */
+    fn numbersOf(mut self, id: u32, pin: BlueprintPin, text: [c8])-> [c8] {
+        let wanted = match pin.type {
+            "vec2" => { 2us }
+            "vec3" => { 3us }
+            _      => { 1us }
+        };
+
+        let mut res = "", mut count = 0us, mut start = 0us, mut isRight = true;
+        for i in 0us .. text.len + 1us if i == text.len || text[i] == ',' {
+            let part = trimmed(text[start .. i]);
+            start = i + 1us;
+            count += 1us;
+            let mut isNumber = false;
+            if part.len != 0us {
+                if let Ok(v) = (to!{f32} (part))? {
+                    if v > -LARGEST && v < LARGEST {
+                        isNumber = true;
+                        res = res ~ (if count == 1us { "" } else { ", " }) ~ to!{[c8]} (v, prec-> 6u32);
+                    }
+                }
+            }
+
+            if !isNumber { isRight = false; }
+        }
+
+        if isRight && (count == 1us || count == wanted) { return f"${pin.type} (${res})"; }
+
+        let what = if wanted == 1us { "is not a number" } else { f"is not ${wanted} numbers" };
+        self:.tell(id, pin.name, f"${pin.name} ${what}: '${text}'");
+        f"${pin.type} (0.0)"
+    }
+
+    /**
+     * @returns: the sampler a node reads, that of its image added to those of the graph once
+     * */
+    fn samplerOf(mut self, id: u32, kind: [c8])-> [c8] {
+        if kind == SurfaceNodes::MAP {
+            return match self._graph.valueOf(id, "map") {
+                "metallic-roughness" => { "metallicRoughnessMap" }
+                "normal"             => { "normalMap" }
+                "occlusion"          => { "occlusionMap" }
+                "emissive"           => { "emissiveMap" }
+                _                    => { "baseColorMap" }
+            };
+        }
+
+        let path = self._graph.valueOf(id, "image"), isNormal = kind == SurfaceNodes::NORMAL_MAP;
+        if path.len == 0us {
+            if isNormal { return "normalMap"; }
+            self:.tell(id, "image", "it has no image");
+            return "baseColorMap";
+        }
+
+        let texture = SurfaceTexture(path, linear-> isNormal || self._graph.valueOf(id, "holds") == "data");
+        for i, t in self._textures if t.path == texture.path && t.linear == texture.linear { return f"graphMap${i}"; }
+        if self._textures.len == MOST_TEXTURES {
+            self:.tell(id, "image", f"a material reads ${MOST_TEXTURES} images at most, besides its maps");
+            return "baseColorMap";
+        }
+
+        self._textures ~= [texture];
+        f"graphMap${self._textures.len - 1us}"
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          UTILS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: a list of nodes with one after it, those it reads before it, those already in the list left where they are
+     * */
+    fn readBy(self, id: u32, before: [u32])-> [u32] {
+        if id == 0u32 || id in before { return before; }
+
+        let mut res = before;
+        if let Ok(k) = self._graph.kindOf(id) {
+            for p in k.inputs {
+                for l in self._graph.linksOf(BlueprintPinRef(id, p.name, false)) { res = self.readBy(l.from, res); }
+            }
+        }
+
+        res ~ [id]
+    }
+
+    /**
+     * Write a line, a text typed on several ones keeping their count
+     * */
+    fn line(mut self, id: u32, text: [c8]) {
+        self._text = self._text ~ text ~ "\n";
+        self._nodes ~= [id];
+        for c in text if c == '\n' { self._nodes ~= [id]; }
+    }
+
+    /**
+     * Tell what is wrong with a node, once
+     * */
+    fn tell(mut self, id: u32, pin: [c8], what: [c8]) {
+        let message = f"${self._graph.titleOf(id)}: ${what}";
+        for p in self._problems if p.node == id && p.message == message { return; }
+        self._problems ~= [BlueprintProblem(id, pin, message)];
+    }
+}
+
+/**
+ * @returns: the name of the variable of an output
+ * */
+fn variable(id: u32, pin: [c8])-> [c8] {
+    f"n${id}_${pin}"
+}
+
+/**
+ * @returns: the value of a name among others, empty when none has it
+ * */
+fn valueIn(values: [([c8], [c8])], name: [c8])-> [c8] {
+    for v in values if v._0 == name { return v._1; }
+    ""
+}
+
+/**
+ * @returns: a text without the spaces around it
+ * */
+fn trimmed(text: [c8])-> [c8] {
+    let mut from = 0us, mut to_ = text.len;
+    while from < to_ && text[from] == ' ' { from += 1us; }
+    while to_ > from && text[to_ - 1us] == ' ' { to_ -= 1us; }
+    text[from .. to_]
+}
+
+/**
+ * @returns: a text with every occurrence of a part replaced
+ * */
+fn replaced(text: [c8], part: [c8], by: [c8])-> [c8] {
+    let mut res = "", mut i = 0us;
+    while i < text.len {
+        if i + part.len <= text.len && text[i .. i + part.len] == part {
+            res = res ~ by;
+            i += part.len;
+        } else {
+            res = res ~ text[i .. i + 1us];
+            i += 1us;
+        }
+    }
+
+    res
+}

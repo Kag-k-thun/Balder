@@ -51,6 +51,9 @@ struct Material {
     // The tiling and the offset of the texture coordinates of the base colour
     vec2 tiling;
     vec2 offset;
+
+    // What the material gives the parameters of its graph (see SurfaceParameter)
+    float parameters [16];
 };
 
 // The materials of the scene, by the index the material word of an object holds
