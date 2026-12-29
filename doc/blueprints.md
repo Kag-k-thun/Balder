@@ -54,6 +54,14 @@ A node that fails, that reads a node which has not run before it, or a loop that
 call) stops the run, not the game: `problem` tells the node, its input when it is about one, and why, and it is logged. A
 run stopped by an error starts nothing any more.
 
+## Watching a run
+
+A run given a `BlueprintTrace` (`run.trace = alias trace`) writes in it what it does: the nodes run and when
+(`ranWithin`), and the last value of each output (`valueOf`); `waiting` tells the nodes that wait. Its `breaks` are the
+nodes having a breakpoint: the run is held before one (`held`), what is started meanwhile waiting its turn, until `goOn`,
+the next update going on from this node. A node that only gives values has no place in the order of the others, and holds
+nothing. A run without a trace, as those of a game exported, keeps nothing.
+
 ## The logic of a node
 
 Any node of a scene takes a blueprint of the kind `actor`: its property *Blueprint*, in the group *Logic* of the inspector,
@@ -81,3 +89,6 @@ actors of the game, without more code:
 A member the node does not have, a value its property refuses or a node gone from the scene stops the blueprint, the log
 telling the node and why. A signal that cannot be listened to is a warning. Nodes missing after a member is renamed in the
 code are told when the file is opened.
+
+In the editor the tab of the blueprint shows what it does while the scene is played, and its breakpoints pause the game
+(`SceneLogic.setTraced`, `setBreaks` and `goOn`, see *The blueprints watched* in `doc/editor.md`).

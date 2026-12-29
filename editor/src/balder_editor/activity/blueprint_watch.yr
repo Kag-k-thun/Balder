@@ -1,0 +1,350 @@
+in blueprint_watch;
+
+use balder_editor::{blueprint_document, blueprint_panel, value_text};
+use balder_editor::activity::{documents, editor_context, play_bar};
+use balder::blueprint::pin_ref;
+use balder::core::application::signal;
+use balder::interface::loader::registry::behaviors;
+use balder::interface::widget::blueprint::marks;
+use balder::interface::widget::button::dropdown;
+use balder::interface::widget::text::label;
+use balder::scene::logic::{actor_logic, scene_logic};
+use balder::scene::node;
+use balder::scene::node::node3D;
+use balder::scene::property::{kind, value};
+use balder::utils::path;
+
+use std::time;
+
+use ::sdl3::mouse;
+
+// What the side of the blueprint editor tells of the game
+def RUN   = "BODY/BLUEPRINT/SIDE/RUN";
+def STATE = "BODY/BLUEPRINT/SIDE/STATE";
+
+// The class of a widget taking no room (see inspector.style)
+def ABSENT = "absent";
+
+// The time between two readings of the game, in milliseconds
+def PERIOD = 100u64;
+
+// How long a node stays lit once it is run, in seconds of the game
+def LIT = 0.4f;
+
+// The most characters of a value written on a link
+def LONGEST = 24us;
+
+/**
+ * The blueprints watched while the scene is played, mounted under the behavior 'watch': the canvas of the blueprint shown
+ * lights the nodes run by one of the nodes of the game having it, chosen on its side, with the values given to its links;
+ * the game coming to a node having a breakpoint is paused, the blueprint shown at this node
+ * @info:
+ * - the time is the one of the game: once it is paused, what is lit stays so
+ * - the breakpoints are those of the documents opened, given to the game at each update (see SceneLogic::setBreaks)
+ * - Play and Step let the blueprint held go on; those held at the same tick are shown one after the other
+ * */
+#[behavior]
+pub class BlueprintWatch over Behavior {
+
+    // What the behaviors of the editor share
+    let dmut _ctx: &EditorContext;
+
+    // The documents opened, the blueprint editor, and the buttons of the game
+    let dmut _docs: &Documents;
+    let dmut _panel: &BlueprintPanel;
+    let dmut _play: &PlayBar;
+
+    // The nodes of the game listed, by their uids, and the one watched
+    let mut _listed: [usize] = [];
+    let mut _watched: usize  = 0us;
+
+    // The node held last, by its uid, and how many times it was, not to show it twice
+    let mut _shown: (usize, u32) = (0us, 0u32);
+
+    // The time since the game was read
+    let mut _sinceRead: u64 = 0u64;
+
+    /**
+     * @params:
+     *    - ctx: what the behaviors of the editor share
+     *    - docs: the documents opened
+     *    - panel: the blueprint editor
+     *    - play: the buttons of the game, paused at a breakpoint
+     * */
+    pub self (dmut ctx: &EditorContext, dmut docs: &Documents, dmut panel: &BlueprintPanel, dmut play: &PlayBar)
+        with _ctx = alias ctx
+        , _docs = alias docs
+        , _panel = alias panel
+        , _play = alias play
+    {}
+
+    /**
+     * Trace the blueprints of the games played, once the interface is loaded
+     * */
+    pub fn bind(mut self) {
+        if let Ok(dmut l) = alias self:.logic() { l:.setTraced(true); }
+        self._docs:.shown():.connect(&self:.onShown);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          SLOTS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Another node of the game is chosen
+     * */
+    #[slot(name-> "run")]
+    fn onRunChosen(mut self, index: usize) {
+        if index < self._listed.len {
+            self._watched = self._listed[index];
+            self:.show();
+        }
+    }
+
+    #[slot(name-> "break")]
+    fn onBreakClicked(mut self, b: u8) {
+        if b == SDL_BUTTON_LEFT { self:.toggleBreaks(); }
+    }
+
+    fn onShown(mut self, _: [c8]) {
+        self:.show();
+    }
+
+    /**
+     * Give a breakpoint to the nodes selected of the blueprint shown, or take theirs away
+     * */
+    pub fn toggleBreaks(mut self) {
+        if let Ok(dmut d) = alias self._ctx.blueprint {
+            if !d:.toggleBreaks(self._panel:.selected()) {
+                self._ctx:.setStatus("Select a node linked by its flow to give it a breakpoint");
+            }
+
+            self:.show();
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          WATCHING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Pause the game a breakpoint holds, and show what it does, ten times a second; called at each update of the editor,
+     * after the ticks of the scene
+     * */
+    pub fn update(mut self, delta: Duration) {
+        if self.isPlayed() {
+            self:.giveBreaks();
+            self:.showHeld();
+        }
+
+        if !self._ctx.blueprint.hasValue { return; }
+
+        self._sinceRead += delta.allMillis;
+        if self._sinceRead < PERIOD { return; }
+        self._sinceRead = 0u64;
+        self:.show();
+    }
+
+    /**
+     * Give the game the breakpoints of the documents opened
+     * */
+    fn giveBreaks(mut self) {
+        let mut breaks: [([c8], [u32])] = [];
+        for d in self._docs:.documents() if let b: &BlueprintDocument = d {
+            let ids = b.breaks();
+            if ids.len != 0us { breaks ~= [(qualifiedPath(b.path), ids)]; }
+        }
+
+        if let Ok(dmut l) = alias self:.logic() { l:.setBreaks(breaks); }
+    }
+
+    /**
+     * Pause the game when a blueprint is held, and show it at the node holding it, once each time it is
+     * */
+    fn showHeld(mut self) {
+        let dmut logic = if let Ok(dmut l) = alias self:.logic() { alias l } else { return; };
+        let dmut held  = if let Ok(dmut h) = alias logic:.held() { alias h } else { return; };
+        let t          = if let Ok(t) = held.trace { t } else { return; };
+        let id         = if let Ok(id) = t.held { id } else { return; };
+        let uid = held:.node().uid, name = held:.node().name.toStr(), path = held:.node().blueprint;
+        if let Ok(e) = self._ctx.editor { if !e.paused { self._play:.pause(); } }
+        if self._shown == (uid, t.holds) { return; }
+
+        self._shown = (uid, t.holds);
+        self._watched = uid;
+        for dmut d in alias self._docs:.documents() if let dmut b: &BlueprintDocument = alias d {
+            if qualifiedPath(b.path) == path {
+                let shown = if let Ok(s) = self._ctx.blueprint { s is b } else { false };
+                if !shown { self._docs:.switchDocument(alias b); }
+                self._panel:.reveal(id);
+                self:.show();
+            }
+        }
+
+        self._ctx:.setStatus(f"${name} is held at a breakpoint: F5 goes on, F6 plays one tick, F8 stops the game");
+    }
+
+    /**
+     * Show the breakpoints of the blueprint shown, and what the node watched does with it
+     * */
+    fn show(mut self) {
+        let dmut d                   = if let Ok(dmut d) = alias self._ctx.blueprint { alias d } else { return; };
+        let dmut runs: [&ActorLogic] = [];
+        if self.isPlayed() {
+            if let Ok(dmut l) = alias self:.logic() { runs = alias l:.running(qualifiedPath(d.path)); }
+        }
+
+        self:.listRuns(alias runs);
+        let dmut watched = if let Ok(dmut w) = alias self:.watchedOf(alias runs) { alias w } else {
+            self._panel:.setMarks(BlueprintMarks(breaks-> d.breaks()));
+            self:.setText(
+                STATE,
+                if self.isPlayed() { "No node of the game runs it" } else { "Play a scene to watch it" },
+            );
+            return;
+        };
+
+        let mut ran: [u32]                        = [];
+        let mut held: (u32)?                      = none;
+        let mut values: [(BlueprintPinRef, [c8])] = [];
+        if let Ok(t) = watched.trace {
+            ran = t.ranWithin(LIT);
+            held = t.held;
+            if let Ok(dmut g) = alias d:.graph() {
+                let mut read: [BlueprintPinRef] = [];
+                for l in g.links() {
+                    let at        = BlueprintPinRef(l.from, l.fromPin, true);
+                    let mut known = false;
+                    for r in read if r.node == at.node && r.pin == at.pin { known = true; }
+                    if known { continue; }
+
+                    read ~= [at];
+                    if let Ok(v) = t.valueOf(at) {
+                        values ~= [(at, shortened(self:.textOf(alias watched:.node(), v)))];
+                    }
+                }
+            }
+        }
+
+        let failed = if let Ok(p) = watched.problem { (p.node)? } else { none };
+        self._panel:.setMarks(
+            BlueprintMarks(
+                ran-> ran,
+                waiting-> watched.waiting(),
+                held-> held,
+                failed-> failed,
+                breaks-> d.breaks(),
+                values-> values,
+            ),
+        );
+
+        let state = if let Ok(p) = watched.problem {
+            f"Stopped: ${p.message}"
+        } else if held.hasValue {
+            "Held at a breakpoint"
+        } else {
+            "Running"
+        };
+        self:.setText(STATE, if d.unsaved { state ~ ". The game plays the file saved" } else { state });
+    }
+
+    /**
+     * List the nodes of the game having the blueprint, the choice absent without any
+     * */
+    fn listRuns(mut self, dmut runs: [&ActorLogic]) {
+        let dmut c = if let Ok(dmut c: &Dropdown) = self._ctx.gui:.find(RUN) { alias c } else { return; };
+        let mut listed: [usize] = [], mut names: [[c8]] = [];
+        for dmut r in alias runs {
+            listed ~= [r:.node().uid];
+            names ~= [r:.node().name.toStr()];
+        }
+
+        let mut selected = 0us;
+        for i, uid in listed if uid == self._watched { selected = i; }
+        if listed != self._listed || c.getItems() != names {
+            self._listed = listed;
+            c:.setItems(names);
+        }
+
+        if listed.len != 0us && c.getSelected() != (selected)? { c:.setSelected(selected); }
+
+        let mut classes: [[c8]] = [];
+        for x in c.getClasses() if x != ABSENT { classes ~= [x]; }
+        if listed.len == 0us { classes ~= [ABSENT]; }
+        if classes != c.getClasses() { c:.setClasses(classes); }
+    }
+
+    /**
+     * @returns: the blueprint watched among those of the game, the first one unless another was chosen, none without any
+     * */
+    fn watchedOf(mut self, dmut runs: [&ActorLogic])-> dmut (&ActorLogic)? {
+        for dmut r in alias runs if r:.node().uid == self._watched { return (alias r)?; }
+        if runs.len != 0us { return (alias runs[0])?; }
+        none
+    }
+
+    /**
+     * @returns: a value as it is written on a link, a node by its name
+     * */
+    fn textOf(mut self, dmut from: &Node3D, v: PropertyValue)-> [c8] {
+        match v.kind {
+            PropertyKind::NUMBER => { return decimal(v.number); }
+            PropertyKind::VECTOR | PropertyKind::COLOR => {
+                return f"${decimal(v.vector.x)}, ${decimal(v.vector.y)}, ${decimal(v.vector.z)}";
+            }
+            PropertyKind::BOOL => { return if v.flag { "true" } else { "false" }; }
+            PropertyKind::NODE => {
+                let dmut all: [&Node] = [];
+                for n in from:.getRoot():.getAllNodes(ref all) if let d: &Node3D = n {
+                    if d.guid.opCmp(v.node) == 0 { return d.name.file(); }
+                }
+
+                return "no node";
+            }
+            PropertyKind::COUNT => { return f"${v.bits}"; }
+            _                   => {}
+        }
+
+        "'" ~ v.text ~ "'"
+    }
+
+    /**
+     * @returns: the blueprints of the scene of the editor
+     * */
+    fn logic(mut self)-> dmut (&SceneLogic)? {
+        if let Ok(dmut e) = alias self._ctx.editor {
+            let dmut scene = alias e.scene;
+            return (alias scene:.getLogic())?;
+        }
+
+        none
+    }
+
+    fn isPlayed(self)-> bool {
+        if let Ok(e) = self._ctx.editor { e.played } else { false }
+    }
+
+    fn setText(mut self, path: [c8], text: [c8]) {
+        if let Ok(dmut l: &Label) = self._ctx.gui:.find(path) { l:.setText(text); }
+    }
+}
+
+/**
+ * @returns: a text cut when it is too long for a link
+ * */
+fn shortened(text: [c8])-> [c8] {
+    if text.len <= LONGEST { return text; }
+
+    // a character of several bytes is not cut
+    let mut end = LONGEST - 3us;
+    while end > 0us && (cast!u8(text[end]) & 0xC0u8) == 0x80u8 { end -= 1us; }
+    text[0us .. end] ~ "..."
+}

@@ -5,7 +5,7 @@ use balder::core::dispose;
 use balder::core::application::signal;
 use balder::interface::loader::registry::schema;
 use balder::interface::widget::{box, layout};
-use balder::interface::widget::blueprint::{frame, geometry, input, palette, shapes, text};
+use balder::interface::widget::blueprint::{frame, geometry, input, marks, palette, shapes, text};
 use balder::math::vector;
 use balder::utils::log;
 
@@ -72,8 +72,12 @@ enum BlueprintField: u8
  * duplicate, Ctrl+A selects every node, Home shows them all and Escape gives a drag up. The code can keep the history itself
  * (see setHistory).
  *
- * The parts are `::grid` (the colour of its lines), `::node`, in the states `:selected` and `:error` (an input that must be
- * linked is not), its `::title`, `::pin` (the name of a pin) and `::field`, `::marquee`, `::hint` (why a link is refused),
+ * While a blueprint is run, the code tells what the run does and the canvas shows it (see setMarks): the nodes run and those
+ * that wait, the links followed, and the last values on their links.
+ *
+ * The parts are `::grid` (the colour of its lines), `::node`, in the states `:selected`, `:error` (an input that must be
+ * linked is not, or the run stopped at it), `:ran`, `:waiting` and `:held`, its `::breakpoint` (a colour), `::value` (the
+ * value of a link), its `::title`, `::pin` (the name of a pin) and `::field`, `::marquee`, `::hint` (why a link is refused),
  * `::palette` and its `::entry`, in the state `:selected`. The fields are input texts of the classes `blueprint-edit` and
  * `blueprint-search`.
  * @example:
@@ -93,6 +97,9 @@ pub class BlueprintView over Layout {
     // True until the blueprint given is moved for its nodes to be shown, once the size of the canvas is known
     let mut _toShow: bool = false;
 
+    // The node to bring in sight then instead (see reveal)
+    let mut _toReveal: (u32)? = none;
+
     // The nodes and the link selected
     let mut _selected: [u32]                = [];
     let mut _selectedLink: (BlueprintLink)? = none;
@@ -103,6 +110,10 @@ pub class BlueprintView over Layout {
 
     // False when the code keeps the history of the changes, the canvas undoing none
     let mut _keepsHistory: bool = true;
+
+    // What it shows of a run, and the nodes that cannot be run as they are
+    let mut _marks: BlueprintMarks = BlueprintMarks();
+    let mut _wrong: [u32]          = [];
 
     // The nodes copied
     let mut _copied: BlueprintState = BlueprintState();
@@ -116,12 +127,16 @@ pub class BlueprintView over Layout {
         let dmut _back: (&BlueprintShapes)?  = none;
         let dmut _front: (&BlueprintShapes)? = none;
 
+        // The values of the links, those left over hidden
+        let dmut _values: [&BlueprintText] = [];
+
         let dmut _marquee: &Box;
         let dmut _hint: &BlueprintText;
         let dmut _palette: &BlueprintPalette;
         let dmut _input: (&BlueprintInput)? = none;
 
-        let mut _gridColor: vec4 = vec4();
+        let mut _gridColor: vec4  = vec4();
+        let mut _breakColor: vec4 = vec4();
     }
 
     prot { // mouse
@@ -212,6 +227,7 @@ pub class BlueprintView over Layout {
         self._selected = [];
         self._selectedLink = none;
         self._toShow = true;
+        self._toReveal = none;
         for dmut f in alias self._frames { f:.dispose(); }
         self._frames = [];
         self:.refresh();
@@ -230,6 +246,7 @@ pub class BlueprintView over Layout {
         self._selectedLink = none;
         self._hovered = none;
         self._copied = BlueprintState();
+        self._toReveal = none;
         for dmut f in alias self._frames { f:.dispose(); }
         self._frames = [];
         self:.refresh();
@@ -309,6 +326,30 @@ pub class BlueprintView over Layout {
             self._manager:.updateWidgets();
             self._manager:.releaseLayout();
         }
+    }
+
+    /**
+     * Show what a run of the blueprint does, and its breakpoints, in place of what was shown
+     * @info: what did not change is not drawn again, so that it can be told several times a second
+     * */
+    pub fn setMarks(mut self, marks: BlueprintMarks) {
+        let sameNodes = marks.ran == self._marks.ran && marks.waiting == self._marks.waiting
+                        && marks.held == self._marks.held && marks.failed == self._marks.failed
+                        && marks.breaks == self._marks.breaks;
+        let sameValues = isWritten(marks.values, self._marks.values);
+        if sameNodes && sameValues { return; }
+
+        self._marks = marks;
+        if !self._attached { return; }
+
+        self._manager:.holdLayout();
+        if !sameNodes {
+            self:.styleStates();
+            self:.drawBack();
+        }
+
+        self:.placeValues();
+        self._manager:.releaseLayout();
     }
 
     /**
@@ -453,9 +494,14 @@ pub class BlueprintView over Layout {
     }
 
     /**
-     * Select a node, the canvas moved for it to be in its middle
+     * Select a node, the canvas moved for it to be in its middle, once it has a size
      * */
     pub fn reveal(mut self, id: u32) {
+        if self._absoluteSize.x <= 0.0f {
+            self._toReveal = (id)?;
+            return;
+        }
+
         let mut middle: (vec2)? = none;
         for f in self._frames if f.node == id {
             if let Ok(g) = self._graph {
@@ -508,6 +554,7 @@ pub class BlueprintView over Layout {
     pub over getChildren(mut self)-> dmut [&Widget] {
         let dmut res: [&Widget] = [];
         for dmut f in alias self._frames { res ~= [alias f]; }
+        for dmut v in alias self._values { res ~= [alias v]; }
         res ~= [alias self._marquee];
         res ~= [alias self._hint];
         res ~= [alias self._palette];
@@ -530,21 +577,30 @@ pub class BlueprintView over Layout {
     over onShow(mut self) {
         for dmut f in alias self._frames { f:.show(); }
         self:.drawBack();
+        self:.placeValues();
     }
 
     over onHide(mut self) {
         self:.stopDrag();
         self:.closeField();
         for dmut f in alias self._frames { f:.hide(); }
+        for dmut v in alias self._values { v:.hide(); }
         if let Ok(dmut b) = alias self._back { b:.hide(); }
         if let Ok(dmut f) = alias self._front { f:.hide(); }
     }
 
     pub over onTick(mut self, delta: Duration) {
         self.__super__:.onTick(delta);
-        if self._toShow && self._attached && self.isDrawn() && self._absoluteSize.x > 0.0f {
+        if !self._attached || !self.isDrawn() || self._absoluteSize.x <= 0.0f { return; }
+
+        if self._toShow {
             self._toShow = false;
             self:.showAll();
+        }
+
+        if let Ok(id) = self._toReveal {
+            self._toReveal = none;
+            self:.reveal(id);
         }
     }
 
@@ -568,15 +624,15 @@ pub class BlueprintView over Layout {
         let manager          = self._manager:.getStyleManager();
         let mut wrong: [u32] = [];
         if let Ok(g) = self._graph { for p in g.problems() { wrong ~= [p.node]; } }
+        self._wrong = wrong;
 
         let title = manager.computePart(path, current, "title").scaled(zoom);
         let pin   = manager.computePart(path, current, "pin").scaled(zoom);
         let field = manager.computePart(path, current, "field").scaled(zoom);
         let plain = manager.computePart(path, current, "node").scaled(zoom);
         for dmut f in alias self._frames {
-            let mut states: [[c8]] = [];
-            if Blueprint::isIn(f.node, wrong) { states ~= ["error"]; }
-            if Blueprint::isIn(f.node, self._selected) { states ~= ["selected"]; }
+            let states = self.statesOf(f.node);
+            f.states = states;
             let node = if states.len == 0us {
                 plain
             } else {
@@ -584,6 +640,11 @@ pub class BlueprintView over Layout {
             };
             f:.setStyles(zoom, node, title, pin, field);
         }
+
+        let value = manager.computePart(path, current, "value").scaled(zoom);
+        for dmut v in alias self._values { v:.setStyle(value); }
+        self._breakColor = manager.computePart(path, current, "breakpoint").getColor(WidgetShapeKind::BACKGROUND);
+        for dmut f in alias self._frames { f:.setBreak(Blueprint::isIn(f.node, self._marks.breaks), self._breakColor); }
 
         self._gridColor = manager.computePart(path, current, "grid").getColor(WidgetShapeKind::BACKGROUND);
         self._marquee:.setStyle(manager.computePart(path, current, "marquee"));
@@ -593,6 +654,40 @@ pub class BlueprintView over Layout {
             manager.computePart(path, current, "entry"),
             manager.computePart(path, current, "entry", states-> copy ["selected"]),
         );
+    }
+
+    /**
+     * Give the nodes whose states changed the style of the new ones, and show the breakpoints
+     * */
+    fn styleStates(mut self) {
+        let path = self.getStylePath(), current = self._currentStyle, zoom = self._zoom;
+        let manager = self._manager:.getStyleManager();
+        for dmut f in alias self._frames {
+            f:.setBreak(Blueprint::isIn(f.node, self._marks.breaks), self._breakColor);
+            let states = self.statesOf(f.node);
+            if states != f.states {
+                f.states = states;
+                f:.setNodeStyle(manager.computePart(path, current, "node", states-> states).scaled(zoom));
+            }
+        }
+    }
+
+    /**
+     * @returns: the states of the style of a node
+     * */
+    fn statesOf(self, id: u32)-> [[c8]] {
+        let mut res: [[c8]] = [];
+        if Blueprint::isIn(id, self._wrong) || self._marks.failed == (id)? { res ~= ["error"]; }
+        if Blueprint::isIn(id, self._selected) { res ~= ["selected"]; }
+        if self._marks.held == (id)? {
+            res ~= ["held"];
+        } else if Blueprint::isIn(id, self._marks.waiting) {
+            res ~= ["waiting"];
+        } else if Blueprint::isIn(id, self._marks.ran) {
+            res ~= ["ran"];
+        }
+
+        res
     }
 
     /*!
@@ -660,6 +755,84 @@ pub class BlueprintView over Layout {
         self:.placeField();
         self:.drawBack();
         self:.drawFront();
+        self:.placeValues();
+    }
+
+    /**
+     * Write the values of the outputs in the middle of their links, over the nodes
+     * */
+    fn placeValues(mut self) {
+        if !self._attached || !self.isDrawn() || self._absoluteSize.x <= 0.0f { return; }
+
+        let mut used = 0us;
+        if self._marks.values.len != 0us {
+            for l in self.linksShown() {
+                let from = BlueprintPinRef(l.from, l.fromPin, true);
+                for v in self._marks.values {
+                    let (at, text) = v;
+                    if at.node != l.from || at.pin != l.fromPin { continue; }
+
+                    let a = self.pinPlace(from), b = self.pinPlace(BlueprintPinRef(l.to, l.toPin, false));
+                    let middle = BlueprintGeometry::curvePoint(
+                        a,
+                        b,
+                        BlueprintGeometry::tangentOf(a, b, self._zoom),
+                        0.5f,
+                    );
+                    self:.placeValue(used, text, middle);
+                    used += 1us;
+                }
+            }
+        }
+
+        for i, dmut v in alias self._values if i >= used { v:.hide(); }
+    }
+
+    /**
+     * Write a value centred on a place, by the text of its index, created when there is none
+     * */
+    fn placeValue(mut self, index: usize, text: [c8], middle: vec2) {
+        if index == self._values.len {
+            let dmut created = copy BlueprintText(alias self._manager, "value");
+            created:.onAttach((self)?);
+            created:.setStyle(
+                self._manager:.getStyleManager()
+                             .computePart(self.getStylePath(), self._currentStyle, "value")
+                             .scaled(
+                                 self._zoom,
+                             ),
+            );
+            self._values ~= [alias created];
+        }
+
+        let dmut v = alias self._values[index];
+        v:.setText(text);
+        v:.show();
+        let size = makeVec2(v.getTextSize().x + 12.0f * self._zoom, 18.0f * self._zoom);
+        self:.placeChild(alias v, middle - size * 0.5f, size, self.topDepth() + 1u32);
+        let (pos, cut) = self.getScissors(v.getAbsolutePosition(), v.getAbsoluteSize());
+        v:.setScissors(pos, makeVec2(max(0.0f, cut.x), max(0.0f, cut.y)), self._scissorPos, self._scissorSize);
+    }
+
+    /**
+     * @returns: the links of the blueprint, none without one
+     * */
+    fn linksShown(self)-> [BlueprintLink] {
+        if let Ok(g) = self._graph { g.links() } else { [] }
+    }
+
+    /**
+     * @returns: true iif a run followed a link a moment ago: a link of flow whose nodes were both run
+     * */
+    fn isFollowed(self, link: BlueprintLink)-> bool {
+        if !Blueprint::isIn(link.from, self._marks.ran) || !Blueprint::isIn(link.to, self._marks.ran) { return false; }
+        if let Ok(g) = self._graph {
+            if let Ok(p) = g.pinOf(BlueprintPinRef(link.from, link.fromPin, true)) {
+                if let Ok(t) = g.library().typeOf(p.type) { return t.flow; }
+            }
+        }
+
+        false
     }
 
     /**
@@ -731,7 +904,7 @@ pub class BlueprintView over Layout {
                 for l in g.links() {
                     let from = BlueprintPinRef(l.from, l.fromPin, true);
                     let a = self.pinPlace(from), b = self.pinPlace(BlueprintPinRef(l.to, l.toPin, false));
-                    let marked = isLink(self._selectedLink, l) || isLink(self._hovered, l);
+                    let marked = isLink(self._selectedLink, l) || isLink(self._hovered, l) || self.isFollowed(l);
                     let color  = self.colorOf(from);
                     shapes:.curve(
                         a,
@@ -1588,10 +1761,39 @@ pub mod BlueprintView {
                 copy Emitter!{&BlueprintView, u32} ("on-select", |dmut v|-> dmut &Signal!{u32} => alias v:.selected()),
             ],
             states-> copy ["hover", "focus"],
-            parts-> copy ["grid", "node", "title", "pin", "field", "marquee", "hint", "palette", "entry"],
-            partStates-> copy ["node" => copy ["selected", "error"], "entry" => copy ["selected"]],
+            parts-> copy [
+                "grid",
+                "node",
+                "title",
+                "pin",
+                "field",
+                "marquee",
+                "hint",
+                "palette",
+                "entry",
+                "value",
+                "breakpoint",
+            ],
+            partStates-> copy [
+                "node" => copy ["selected", "error", "ran", "waiting", "held"],
+                "entry" => copy ["selected"],
+            ],
         )
     }
+}
+
+/**
+ * @returns: true iif two lists of values are the same ones, in the same order
+ * */
+fn isWritten(a: [(BlueprintPinRef, [c8])], b: [(BlueprintPinRef, [c8])])-> bool {
+    if a.len != b.len { return false; }
+    for i in 0us .. a.len {
+        let (pin, text)      = a[i];
+        let (other, written) = b[i];
+        if pin.node != other.node || pin.pin != other.pin || text != written { return false; }
+    }
+
+    true
 }
 
 /**
