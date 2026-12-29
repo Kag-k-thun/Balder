@@ -552,8 +552,8 @@ the signals of the widgets it finds (`button:.clicked():.connect(…)`). A widge
 path, `hud:.find("card-1/title")`. `shown` hides a layer and keeps its widgets. Several layers are drawn in the
 order they enter the scene, the last one over the others, and leave it with the nodes they are under.
 
-The editor previews the file in a tab, in an image of any size, and over the viewport (see *The interfaces* in
-`doc/editor.md`). A file that cannot be read keeps the last version read, `problem` telling why.
+The editor edits the file in a tab, previewed in an image of any size, and shows it over the viewport (see *The
+interfaces* in `doc/editor.md`). A file that cannot be read keeps the last version read, `problem` telling why.
 
 An export ships the file with what it and its sheets name: the files they import, their fonts and their images.
 

@@ -1,7 +1,7 @@
 in gui;
 
-use balder::interface::loader::parser::{document, reader};
-use balder::utils::syntax::scanner;
+use balder::interface::loader::parser::{document, node_span, reader};
+use balder::utils::syntax::{scanner, span};
 
 use std::syntax;
 
@@ -60,8 +60,8 @@ pub record GuiReader {
     pub fn read(mut self)-> Document
         throws SyntaxError
     {
-        let mut imports: [Include] = [];
-        let mut styles: [Include] = [];
+        let mut imports: [Include]      = [];
+        let mut styles: [Include]       = [];
         let mut components: [Component] = [];
         loop {
             let tok = self._scanner:.peek();
@@ -71,7 +71,7 @@ pub record GuiReader {
 
             if tok.kind != TokenKind::DIRECTIVE {
                 let root = self:.readNode();
-                let end = self._scanner:.next();
+                let end  = self._scanner:.next();
                 if end.kind != TokenKind::EOF {
                     throw self._scanner.expected(end, "the end of the file after the root widget");
                 }
@@ -80,13 +80,17 @@ pub record GuiReader {
             }
 
             match tok.text {
-                "import"    => { imports = imports ~ [self:.readInclude()]; }
-                "style"     => { styles = styles ~ [self:.readInclude()]; }
+                "import" => { imports = imports ~ [self:.readInclude()]; }
+                "style"  => { styles = styles ~ [self:.readInclude()]; }
                 "component" => {
                     let component = self:.readComponent();
                     for c in components {
                         if c.name == component.name {
-                            throw copy SyntaxError("component '" ~ c.name ~ "' declared twice", component.line, component.col);
+                            throw copy SyntaxError(
+                                "component '" ~ c.name ~ "' declared twice",
+                                component.line,
+                                component.col,
+                            );
                         }
                     }
 
@@ -115,14 +119,14 @@ pub record GuiReader {
     fn readInclude(mut self)-> Include
         throws SyntaxError
     {
-        let at = self._scanner:.next();
+        let at   = self._scanner:.next();
         let path = self._scanner:.next();
         if path.kind != TokenKind::STRING {
             throw self._scanner.expected(path, "the path of a file");
         }
 
-        self._scanner:.expect(";");
-        Include(path-> path.text, line-> at.line, col-> at.col)
+        let end = self._scanner:.expect(";");
+        Include(path-> path.text, line-> at.line, col-> at.col, span-> Span(at.start, end.end))
     }
 
     /**
@@ -131,7 +135,7 @@ pub record GuiReader {
     fn readComponent(mut self)-> Component
         throws SyntaxError
     {
-        let at = self._scanner:.next();
+        let at   = self._scanner:.next();
         let name = self._scanner:.next();
         if name.kind != TokenKind::IDENT {
             throw self._scanner.expected(name, "the name of the component");
@@ -162,7 +166,14 @@ pub record GuiReader {
             throw self._scanner.expected(end, "'}'");
         }
 
-        Component(name-> name.text, params-> params, root-> root, line-> at.line, col-> at.col)
+        Component(
+            name-> name.text,
+            params-> params,
+            root-> root,
+            line-> at.line,
+            col-> at.col,
+            span-> Span(at.start, end.end),
+        )
     }
 
     /**
@@ -193,7 +204,7 @@ pub record GuiReader {
             let value: (&Value)? = if self._scanner:.isDelim(":") {
                 self._scanner:.next();
                 let dmut values = ValueReader(alias self._scanner);
-                let v = values:.readTuple();
+                let v           = values:.readTuple();
                 self.checkParams(v);
                 (v)?
             } else {
@@ -232,8 +243,8 @@ pub record GuiReader {
         }
 
         self._slots = self._slots ~ [name];
-        self._scanner:.expect(";");
-        SlotMark(name, (at.line, at.col))
+        let end = self._scanner:.expect(";");
+        SlotMark(name, (at.line, at.col), Span(at.start, end.end))
     }
 
     /**
@@ -269,20 +280,31 @@ pub record GuiReader {
             throw self._scanner.expected(head, "a widget");
         }
 
-        let (id, classes) = self:.readSelector();
-        let value = self:.readDefaultValue();
+        let (id, classes, selectorEnd) = self:.readSelector(head.end);
+        let selector                   = Span(head.end, selectorEnd);
+        let (value, written)           = self:.readDefaultValue();
         if self._scanner:.isDelim(";") {
-            self._scanner:.next();
-            return Node(head.text, id, classes, value, [], [], (head.line, head.col));
+            let end = self._scanner:.next();
+            return Node(
+                head.text,
+                id,
+                classes,
+                value,
+                [],
+                [],
+                (head.line, head.col),
+                NodeSpan(whole-> Span(head.start, end.end), selector-> selector, value-> written),
+            );
         }
 
-        self._scanner:.expect("{");
+        let open                          = self._scanner:.expect("{");
+        let mut close                     = open;
         let mut attributes: [Declaration] = [];
-        let mut children: [Member] = [];
+        let mut children: [Member]        = [];
         loop {
             let tok = self._scanner:.peek();
             if tok.kind == TokenKind::DELIM && tok.text == "}" {
-                self._scanner:.next();
+                close = self._scanner:.next();
                 break;
             }
 
@@ -308,18 +330,35 @@ pub record GuiReader {
             }
         }
 
-        Node(head.text, id, classes, value, attributes, children, (head.line, head.col))
+        Node(
+            head.text,
+            id,
+            classes,
+            value,
+            attributes,
+            children,
+            (head.line, head.col),
+            NodeSpan(
+                whole-> Span(head.start, close.end),
+                selector-> selector,
+                value-> written,
+                body-> (Span(open.end, close.start))?,
+            ),
+        )
     }
 
     /**
      * Read the id and the classes following the type of a node, in any order
-     * @returns: the id, "" if there is none, and the classes
+     * @params:
+     *    - from: the offset after the type
+     * @returns: the id, "" if there is none, the classes, and the offset after them, after the type without any
      * */
-    fn readSelector(mut self)-> ([c8], [[c8]])
+    fn readSelector(mut self, from: usize)-> ([c8], [[c8]], usize)
         throws SyntaxError
     {
-        let mut id = "";
+        let mut id              = "";
         let mut classes: [[c8]] = [];
+        let mut end             = from;
         loop {
             let tok = self._scanner:.peek();
             if tok.kind == TokenKind::HASH {
@@ -333,6 +372,7 @@ pub record GuiReader {
                 }
 
                 id = tok.text;
+                end = tok.end;
             } else if tok.kind == TokenKind::DELIM && tok.text == "." {
                 self._scanner:.next();
                 let name = self._scanner:.next();
@@ -341,24 +381,25 @@ pub record GuiReader {
                 }
 
                 classes = classes ~ [name.text];
+                end = name.end;
             } else {
                 break;
             }
         }
 
-        (id, classes)
+        (id, classes, end)
     }
 
     /**
      * Read the values between the selector of a node and the ';' or the '{' that follows them
-     * @returns: the values, none if there are none
+     * @returns: the values, none if there are none, and where they are in the text of the file
      * */
-    fn readDefaultValue(mut self)-> (&Value)?
+    fn readDefaultValue(mut self)-> ((&Value)?, Span)
         throws SyntaxError
     {
         let tok = self._scanner:.peek();
         if tok.kind == TokenKind::DELIM && (tok.text == ";" || tok.text == "{") {
-            return none;
+            return (none, Span(0us, 0us));
         }
 
         if tok.kind == TokenKind::EOF || (tok.kind == TokenKind::DELIM && ValueReader::isEnd(tok.text)) {
@@ -366,9 +407,9 @@ pub record GuiReader {
         }
 
         let dmut values = ValueReader(alias self._scanner);
-        let value = values:.read();
+        let value       = values:.read();
         self.checkParams(value);
-        (value)?
+        ((value)?, Span(tok.start, values.end))
     }
 
     /**
@@ -378,7 +419,7 @@ pub record GuiReader {
         throws SyntaxError
     {
         let dmut values = ValueReader(alias self._scanner);
-        let attr = values:.readDeclaration();
+        let attr        = values:.readDeclaration();
         self.checkParams(attr.value);
         attr
     }

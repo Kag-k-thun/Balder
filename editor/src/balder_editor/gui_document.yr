@@ -1,15 +1,22 @@
 in gui_document;
 
-use balder_editor::document;
+use balder::core::error;
+use balder::interface::loader;
+use balder::interface::loader::gui_source;
 use balder::math::vector;
+use balder::scene::editable;
 use balder::utils::path;
 
-use std::fs;
+use balder_editor::{document, history};
+use balder_editor::command::gui_text;
+
+use std::{fs, syntax};
 
 /**
  * A .gui file opened in the editor, in a tab of its own (see GuiPanel): the size of the screen its sizes are written for,
- * the one of the layer it was opened from, and the size of the image it is previewed in
- * @info: the file is previewed, not edited: the document never has unsaved changes
+ * the one of the layer it was opened from, the size of the image it is previewed in, and its text, edited through the
+ * tree of its widgets (see GuiStructure), with the history of its changes
+ * @info: the text is the model: a change replaces a part of it, and it is read again (see GuiSource)
  * */
 pub class GuiDocument over Document {
 
@@ -19,16 +26,82 @@ pub class GuiDocument over Document {
     // The size of the image it is previewed in, in pixels
     let mut _size: vec2;
 
+    // The text of the file, as edited, and the one it was read or saved with
+    let mut _text: [c8]  = "";
+    let mut _saved: [c8] = "";
+
+    // The tree read from the text, none when it is not a .gui document, told by the problem
+    let mut _source: (&GuiSource)? = none;
+    let mut _problem: [c8]         = "";
+
+    // The path of the widget selected, empty for none (see GuiSource)
+    let mut _selection: [usize] = [];
+
+    // The history of its changes
+    let dmut _history: &EditHistory = copy EditHistory();
+
     /**
      * @params:
      *    - file: the project path of the .gui file
      *    - made: the size of the screen its sizes are written for, in pixels, the image it is previewed in first
+     * @throws: BalderError when the file cannot be read; one that is not a .gui document is opened, telling why
      * */
     pub self (file: [c8], made: vec2)
         with _made = made
         , _size = made
+        throws BalderError
     {
         self._path = file;
+        self:.readFile();
+    }
+
+    /**
+     * @returns: the text of the file, as edited
+     * */
+    @field
+    pub fn text(self)-> [c8] {
+        self._text
+    }
+
+    /**
+     * @returns: the tree read from the text, none when it is not a .gui document
+     * */
+    @field
+    pub fn source(self)-> (&GuiSource)? {
+        self._source
+    }
+
+    /**
+     * @returns: why the text is not a .gui document, empty when it is
+     * */
+    @field
+    pub fn problem(self)-> [c8] {
+        self._problem
+    }
+
+    /**
+     * @returns: the path of the widget selected, empty for none
+     * */
+    @field
+    pub fn selection(self)-> [usize] {
+        self._selection
+    }
+
+    /**
+     * Select a widget
+     * @params:
+     *    - path: its path, empty for none
+     * */
+    pub fn select(mut self, path: [usize]) {
+        self._selection = path;
+    }
+
+    /**
+     * @returns: the history of its changes
+     * */
+    @field
+    pub fn history(self)-> &EditHistory {
+        self._history
     }
 
     /**
@@ -77,7 +150,140 @@ pub class GuiDocument over Document {
 
     @field
     pub over unsaved(self)-> bool {
-        false
+        self._history.unsaved
     }
 
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CHANGES          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Give the document another text, kept in its history
+     * @params:
+     *    - text: the text
+     *    - selection: the path of the widget selected in it
+     *    - change: the change, in a few words
+     * @returns: true iif the text changed
+     * @throws: BalderError when the text is not a .gui document, which stays as it was
+     * */
+    pub fn edit(mut self, dmut scene: &EditableScene, text: [c8], selection: [usize], change: [c8])-> bool
+        throws BalderError
+    {
+        let dmut command = copy GuiTextCommand(alias self, text, selection, change);
+        if !command:.apply(alias scene) { return false; }
+
+        self._history:.push(alias command);
+        self._history:.setChange(change);
+        true
+    }
+
+    /**
+     * Revert the last change of the text
+     * @returns: true iif there was one
+     * */
+    pub fn undo(mut self, dmut scene: &EditableScene)-> bool {
+        let dmut command = if let Ok(dmut c) = alias self._history:.back() { alias c } else { return false; };
+        command:.revert(alias scene);
+        self._history:.setChange("Undone: " ~ command.describe());
+        true
+    }
+
+    /**
+     * Make again the last change of the text that was undone
+     * @returns: true iif there was one
+     * @throws: BalderError if the change cannot be made again
+     * */
+    pub fn redo(mut self, dmut scene: &EditableScene)-> bool
+        throws BalderError
+    {
+        let dmut command = if let Ok(dmut c) = alias self._history:.next() { alias c } else { return false; };
+        if !command:.apply(alias scene) { return false; }
+
+        self._history:.forward();
+        self._history:.setChange("Redone: " ~ command.describe());
+        true
+    }
+
+    /**
+     * Take a text read, out of the history (see GuiTextCommand)
+     * @throws: BalderError when it is not a .gui document, the text staying the one it was
+     * */
+    pub fn take(mut self, text: [c8], selection: [usize])
+        throws BalderError
+    {
+        let source = {
+            copy GuiSource(text)
+        } catch {
+            e: &SyntaxError => { throw copy BalderError(f"${self._path}:${e.line}:${e.col}: ${e.msg}"); }
+        };
+
+        self._text = text;
+        self._source = (source)?;
+        self._problem = "";
+        self._selection = if source.memberAt(selection).hasValue { selection } else { [] };
+    }
+
+    /**
+     * Write the text in the file
+     * @throws: BalderError when the file cannot be written
+     * */
+    pub fn save(mut self)
+        throws BalderError
+    {
+        {
+            fs::writeFile(projectPath(self._path), self._text);
+        } catch {
+            err => { throw copy BalderError(f"Failed to write the interface ${self._path}: ${err}"); }
+        }
+
+        self._saved = self._text;
+        self._history:.markSaved();
+    }
+
+    /**
+     * Read the file again when it was changed by something else, its history starting again; the text is kept while it has
+     * changes not saved
+     * @returns: true iif the text changed
+     * */
+    pub fn readAgain(mut self)-> bool {
+        if self.unsaved { return false; }
+
+        let before = self._saved;
+        {
+            self:.readFile();
+        } catch {
+            _: &BalderError => { return false; } // removed: the text is the last one it had
+        }
+
+        if self._saved == before { return false; }
+        self._history:.restart();
+        true
+    }
+
+    /**
+     * Read the text of the file, the problem telling why when it is not a .gui document
+     * @throws: BalderError when the file cannot be read
+     * */
+    fn readFile(mut self)
+        throws BalderError
+    {
+        let text = loader::readFile(self._path);
+        if text == self._saved && self._source.hasValue { return; }
+
+        self._saved = text;
+        {
+            self:.take(text, self._selection);
+        } catch {
+            err: &BalderError => {
+                self._text = text;
+                self._source = none;
+                self._problem = err.msg;
+                self._selection = [];
+            }
+        }
+    }
 }

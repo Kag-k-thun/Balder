@@ -1,0 +1,460 @@
+in gui_source;
+
+use balder::interface::loader::parser;
+use balder::utils::syntax::{source_text, span};
+
+use std::syntax;
+
+/**
+ * The text of a .gui file and the tree read from it, edited by replacing parts of the text, so that its comments and its
+ * formatting are kept (see SourceText)
+ * @info:
+ * A node is named by its path: the index of its tree, the components of the file first, in order, then the tree of its
+ * widgets, followed by the index of each of its ancestors among the members of the one before, the nodes and the slots,
+ * then its own. The edits return a new text, which is read again before the next one: they do not check that the types and
+ * the attributes exist, which the registry tells.
+ * */
+@final
+pub class GuiSource {
+
+    // The text, and what was read from it
+    let _text: &SourceText;
+    let _document: Document;
+
+    /**
+     * @params:
+     *    - content: the text of the file
+     * @throws: when it is not a .gui document
+     * */
+    pub self (content: [c8])
+        with _text = copy SourceText(content)
+        , _document = GuiSource::read(content)
+        throws SyntaxError
+    {}
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GETTERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the text of the file
+     * */
+    @field
+    pub fn content(self)-> [c8] {
+        self._text.content
+    }
+
+    /**
+     * @returns: what the file holds
+     * */
+    @field
+    pub fn document(self)-> Document {
+        self._document
+    }
+
+    /**
+     * @returns: the roots of the trees of the file, those of its components then the one of its widgets when there is one
+     * */
+    pub fn roots(self)-> [Node] {
+        let mut result = copy [c.root for c in self._document.components];
+        if let Ok(r) = self._document.root { result ~= [r]; }
+        result
+    }
+
+    /**
+     * @returns: the node or the slot of a path, none when there is none
+     * */
+    pub fn memberAt(self, path: [usize])-> (Member)? {
+        let roots = self.roots();
+        if path.len == 0us || path[0] >= roots.len { return none; }
+
+        GuiSource::descend(roots[path[0]], path[1us .. $])
+    }
+
+    /**
+     * @returns: the node of a path, none when there is none, or when it is a slot
+     * */
+    pub fn nodeAt(self, path: [usize])-> (Node)? {
+        if let Ok(m) = self.memberAt(path) {
+            match m {
+                n: Node => { return (n)?; }
+                _       => {}
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the path of the node whose type is at a line and a column, none when there is none
+     * */
+    pub fn pathAt(self, line: usize, col: usize)-> ([usize])? {
+        for i, r in self.roots() {
+            if let Ok(p) = GuiSource::search(r, copy [i], line, col) { return (p)?; }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: true iif the tree of a path is the one of a component, not the one of the widgets of the file
+     * */
+    pub fn isInComponent(self, path: [usize])-> bool {
+        path.len != 0us && path[0] < self._document.components.len
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          HEAD          =======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the text with a node given an id and classes
+     * @params:
+     *    - id: the id, empty for none
+     *    - classes: the classes, in order
+     * */
+    pub fn withSelector(self, path: [usize], id: [c8], classes: [[c8]])-> [c8] {
+        let node         = if let Ok(n) = self.nodeAt(path) { n } else { return self.content; };
+        let mut selector = if id.len == 0us { "" } else { " #" ~ id };
+        for c in classes { selector = selector ~ " ." ~ c; }
+        self._text.replaced((node.span).selector, selector)
+    }
+
+    /**
+     * @returns: the text with a node given a default value
+     * @params:
+     *    - value: the value, in the syntax of the .gui files, empty for none
+     * */
+    pub fn withValue(self, path: [usize], value: [c8])-> [c8] {
+        let node = if let Ok(n) = self.nodeAt(path) { n } else { return self.content; };
+        let selector = (node.span).selector, old = (node.span).value;
+        if old.end == 0us {
+            if value.len == 0us { return self.content; }
+            return self._text.replaced(Span(selector.end, selector.end), " " ~ value);
+        }
+
+        if value.len == 0us { return self._text.replaced(Span(selector.end, old.end), ""); }
+        self._text.replaced(old, value)
+    }
+
+    /**
+     * @returns: the text with an attribute of a node set, added after its others when it has none of the name
+     * @params:
+     *    - name: the name of the attribute
+     *    - value: the value, in the syntax of the .gui files, empty to remove the attribute
+     * */
+    pub fn withAttribute(self, path: [usize], name: [c8], value: [c8])-> [c8] {
+        let node = if let Ok(n) = self.nodeAt(path) { n } else { return self.content; };
+        for a in node.attributes if a.name == name {
+            if value.len != 0us { return self._text.replaced(a.valueSpan, value); }
+            return GuiSource::closed(self._text.removed(Span(a.span.start, self._text.trailingEnd(a.span.end))), path);
+        }
+
+        if value.len == 0us { return self.content; }
+
+        let declaration = name ~ ": " ~ value ~ ";";
+        let body = if let Ok(b) = (node.span).body { b } else {
+            let end = (node.span).whole.end;
+            return self._text.replaced(Span(end - 1us, end), " { " ~ declaration ~ " }");
+        };
+
+        let after: (Span)? = if node.attributes.len == 0us { none } else { (node.attributes[$ - 1us].span)? };
+        self._text.declared(body, GuiSource::partsOf(node), after, declaration)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          TREE          =======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the text with a node more, under another one, on lines of its own
+     * @params:
+     *    - parent: the path of the node it goes under, empty for the root of the widgets of a file without any
+     *    - index: its place among the members of the parent, their number for the last one
+     *    - node: the node, in the syntax of the .gui files, its first line not indented
+     * */
+    pub fn withNode(self, parent: [usize], index: usize, node: [c8])-> [c8] {
+        if parent.len == 0us {
+            if self._document.root.hasValue { return self.content; }
+            let mut end = self.content.len;
+            while end > 0us && self._text.isBlank(end - 1us, end) { end -= 1us; }
+            return self.content[0us .. end] ~ (if end == 0us { "" } else { "\n\n" }) ~ node ~ "\n";
+        }
+
+        let under = if let Ok(n) = self.nodeAt(parent) { n } else { return self.content; };
+        let body = if let Ok(b) = (under.span).body { b } else {
+            let end    = (under.span).whole.end;
+            let outer  = self._text.indentAt((under.span).whole.start);
+            let indent = outer ~ self._text.indentUnit();
+            let added  = copy SourceText(node);
+            return self._text.replaced(
+                Span(end - 1us, end),
+                " {\n" ~ indent ~ added.indented(Span(0us, node.len), indent) ~ "\n" ~ outer ~ "}",
+            );
+        };
+
+        let parts      = GuiSource::partsOf(under);
+        let mut before = parts.len;
+        if index < under.children.len {
+            let next = GuiSource::spanOf(under.children[index]);
+            for i, p in parts if p.start == next.start { before = i; }
+        }
+
+        self._text.inserted(body, parts, before, node)
+    }
+
+    /**
+     * @returns: the text without a node or a slot, nor the comments that are its own, but for those of the root of the file;
+     * the root of a component is not removed
+     * */
+    pub fn withoutMember(self, path: [usize])-> [c8] {
+        if path.len == 1us && self.isInComponent(path) { return self.content; }
+        let part = if let Ok(p) = self.ownSpan(path) { p } else { return self.content; };
+        self._text.removed(part)
+    }
+
+    /**
+     * @returns: the text of a node or of a slot with the comments that are its own, its first line not indented, empty when
+     * there is none
+     * */
+    pub fn textOf(self, path: [usize])-> [c8] {
+        let part = if let Ok(p) = self.ownSpan(path) { p } else { return ""; };
+        self._text.indented(part, "")
+    }
+
+    /**
+     * Move nodes and slots under a node, before the member at an index, the order between them kept
+     * @params:
+     *    - from: the paths of the members, in the order of the file, none under another one
+     *    - parent: the path of the node they go under, neither one of them nor under one of them
+     *    - index: the place they go to among the members of the parent, those moved counted
+     * @returns: the text, and the paths they have in it
+     * @throws: never on a text that was read, the edits giving a text that can be
+     * */
+    pub fn withMoved(self, from: [[usize]], parent: [usize], index: usize)-> ([c8], [[usize]])
+        throws SyntaxError
+    {
+        for f in from {
+            if f.len < 2us || GuiSource::startsWith(parent, f) || !self.memberAt(f).hasValue {
+                return (self.content, from);
+            }
+        }
+
+        let count = if let Ok(n) = self.nodeAt(parent) { n.children.len } else { return (self.content, from); };
+        let place = if index < count { index } else { count };
+
+        // they are written at their place first, those there before them then going further
+        let mut source = self;
+        for i, f in from {
+            source = copy GuiSource(source.withNode(parent, place + i, self.textOf(f)));
+        }
+
+        let mut old: [[usize]] = [];
+        for f in from {
+            let last    = parent.len;
+            let shifted = f.len > last && GuiSource::startsWith(f, parent) && f[last] >= place;
+            old ~= [if shifted { f[0us .. last] ~ [f[last] + from.len] ~ f[last + 1us .. $] } else { f }];
+        }
+
+        let mut moved: [[usize]] = [];
+        for i in 0us .. from.len { moved ~= [parent ~ [place + i]]; }
+
+        // then removed from where they were, the last one first, the offsets of the others staying the same
+        for j in 0us .. old.len {
+            let gone = old[old.len - 1us - j];
+            source = copy GuiSource(source.withoutMember(gone));
+            moved = copy [GuiSource::afterRemoval(m, gone) for m in moved];
+        }
+
+        (source.content, moved)
+    }
+
+    /**
+     * @returns: where a member is with the comments that are its own, none when there is none
+     * */
+    fn ownSpan(self, path: [usize])-> (Span)? {
+        let member = if let Ok(m) = self.memberAt(path) { m } else { return none; };
+        let whole  = GuiSource::spanOf(member);
+        if path.len == 1us { return (whole)?; }
+
+        let parent     = if let Ok(p) = self.nodeAt(path[0us .. path.len - 1us]) { p } else { return none; };
+        let mut before = if let Ok(b) = (parent.span).body { b.start } else { 0us };
+        for p in GuiSource::partsOf(parent) if p.end <= whole.start { before = p.end; }
+        (Span(self._text.leadingStart(whole.start, before), self._text.trailingEnd(whole.end)))?
+    }
+}
+
+/**
+ * The paths and the parts of the sources
+ * */
+@companion
+pub mod GuiSource {
+
+    /**
+     * @returns: the document of a text
+     * */
+    pub fn read(content: [c8])-> Document
+        throws SyntaxError
+    {
+        let dmut reader = GuiReader(content);
+        reader:.read()
+    }
+
+    /**
+     * @returns: the value a text holds, and nothing after it
+     * @throws: when it is not a value, or holds more than one
+     * */
+    pub fn valueOf(content: [c8])-> &Value
+        throws SyntaxError
+    {
+        let dmut scanner = copy Scanner(content);
+        let dmut values  = ValueReader(alias scanner);
+        let value        = values:.read();
+        let end          = scanner:.next();
+        if end.kind != TokenKind::EOF { throw scanner.expected(end, "the end of the value"); }
+        value
+    }
+
+    /**
+     * @returns: a text between quotes, in the syntax of the .gui files
+     * */
+    pub fn quoted(text: [c8])-> [c8] {
+        let mut result = "\"";
+        for c in text {
+            result = result
+                     ~ (match c {
+                         '"'  => { "\\\"" }
+                         '\\' => { "\\\\" }
+                         '\n' => { "\\n" }
+                         '\t' => { "\\t" }
+                         _    => { copy [c] }
+                     });
+        }
+
+        result ~ "\""
+    }
+
+    /**
+     * @returns: true iif a path is another one, or under it
+     * */
+    pub fn startsWith(path: [usize], start: [usize])-> bool {
+        path.len >= start.len && path[0us .. start.len] == start
+    }
+
+    /**
+     * @returns: the path a member has once another one is removed
+     * */
+    pub fn afterRemoval(path: [usize], gone: [usize])-> [usize] {
+        let last = gone.len - 1us;
+        if path.len <= last || path[0us .. last] != gone[0us .. last] || path[last] <= gone[last] { return path; }
+        path[0us .. last] ~ [path[last] - 1us] ~ path[last + 1us .. $]
+    }
+
+    /**
+     * @returns: where a node or a slot is in the text
+     * */
+    pub fn spanOf(m: Member)-> Span {
+        match m {
+            n: Node     => { (n.span).whole }
+            s: SlotMark => { s.span }
+        }
+    }
+
+    /**
+     * @returns: where the attributes and the members of a node are in the text, in the order of the file
+     * */
+    pub fn partsOf(node: Node)-> [Span] {
+        let mut result: [Span] = [];
+        let mut a              = 0us;
+        let mut c              = 0us;
+        while a < node.attributes.len || c < node.children.len {
+            let attribute = if a < node.attributes.len { (node.attributes[a].span)? } else { none };
+            let child     = if c < node.children.len { (GuiSource::spanOf(node.children[c]))? } else { none };
+            let mut first = true;
+            if let Ok(y) = child {
+                first = if let Ok(x) = attribute { x.start < y.start } else { false };
+            }
+
+            if first {
+                result ~= [node.attributes[a].span];
+                a += 1us;
+            } else {
+                result ~= [GuiSource::spanOf(node.children[c])];
+                c += 1us;
+            }
+        }
+
+        result
+    }
+
+    /**
+     * @returns: the node or the slot of a path from a node, none when there is none
+     * */
+    pub fn descend(node: Node, path: [usize])-> (Member)? {
+        if path.len == 0us {
+            let m: Member = node;
+            return (m)?;
+        }
+
+        if path[0] >= node.children.len { return none; }
+        match node.children[path[0]] {
+            child: Node => { GuiSource::descend(child, path[1us .. $]) }
+            mark: SlotMark => {
+                let m: Member = mark;
+                if path.len == 1us { (m)? } else { none }
+            }
+        }
+    }
+
+    /**
+     * @returns: the path of the node whose type is at a line and a column in a tree, none when there is none
+     * @params:
+     *    - path: the path of the root of the tree
+     * */
+    pub fn search(node: Node, path: [usize], line: usize, col: usize)-> ([usize])? {
+        if node.line == line && node.col == col { return (path)?; }
+        for i, m in node.children {
+            match m {
+                child: Node => {
+                    if let Ok(p) = GuiSource::search(child, path ~ [i], line, col) { return (p)?; }
+                }
+                _ => {}
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: a text where the block of a node left with nothing in it, once an attribute is removed, is a ';'
+     * */
+    pub fn closed(content: [c8], path: [usize])-> [c8] {
+        {
+            let source = copy GuiSource(content);
+            if let Ok(n) = source.nodeAt(path) {
+                if let Ok(b) = (n.span).body {
+                    if source._text.isBlank(b.start, b.end) {
+                        let head = if (n.span).value.end != 0us { (n.span).value.end } else { (n.span).selector.end };
+                        return source._text.replaced(Span(head, (n.span).whole.end), ";");
+                    }
+                }
+            }
+        } catch {
+            _: &SyntaxError => {}
+        }
+
+        content
+    }
+}

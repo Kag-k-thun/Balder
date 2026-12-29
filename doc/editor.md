@@ -391,18 +391,31 @@ again; when its class is gone, the tab says so and the text is kept as it was.
 
 ### The interfaces
 
-A `.gui` file is a document too (`GuiDocument`), opened from the Files panel or by the `→` of the *Interface* of a layer or
-a screen (see *The interface over the scene* in `doc/actors.md`): the preview (`GuiPanel`, `editor/ui/gui.gui`) takes the
-place of the panels of the scene. The file is seen, not changed: it is written in a text editor, and there is nothing to
-undo or to save in its tab.
+A `.gui` file is a document too (`GuiDocument`), made by *New interface* in the menu of the Files panel, opened from this
+panel or by the `→` of the *Interface* of a layer or a screen (see *The interface over the scene* in `doc/actors.md`): its
+editor (`GuiPanel`, `editor/ui/gui.gui`) takes the place of the panels of the scene, the preview between the tree of its
+widgets and the fields of the one selected (`GuiStructure`).
 
+- **The text is the model.** A change replaces a part of the text, which is read again (`GuiSource`): the comments and the
+  formatting are kept, a comment glued over a widget moving and going away with it. The changes are in a history of their
+  own, a dot on the tab while they are unsaved, and Ctrl+S writes the file. The preview shows the text edited, saved or not.
+- **Tree.** The components of the file, then its widgets. *Add* puts a widget of the type chosen, one of Balder or a
+  component the file can use, in the widget selected, or after it when it takes no more; what it cannot be without is given a
+  value. The rows are dragged to another place, *Remove* or Delete removes one. A click in the preview selects the innermost
+  widget of the file there, outlined.
+- **Fields.** The id, the classes, the attributes and what the parent asks of its children, checked as they are typed; an empty
+  field removes the attribute. *Events* chooses the slot of a signal among those of the interfaces of a game: `screen::back`,
+  `screen::open` with each screen of the scene edited, `screen::change-scene` with each scene of the project...
+- **Components.** The fields of an instance are its parameters, of the kind of the attributes they are given to. The widgets
+  of a component of another file are not in the tree: *Open* shows its file.
 - **As in the game.** The file is drawn as a layer draws it (`GuiView`, over `LayerView` as `SceneHud` is): its sheets do not
-  reach the editor, nor those of the editor the file. Its buttons have their looks and its slots do nothing.
+  reach the editor, nor those of the editor the file. Its buttons do nothing.
 - **Size.** The image is as large as it fits in the tab. It starts at the size the file is made for, the one of the layer
   showing it in the scene (the layer selected first), 1920 by 1080 without one; the bar has other screens, wide, narrow or
   upright, and *W* and *H* give any size. The conditions of the sheets read this size.
-- **Reload.** The file, those it imports and their sheets are read again as a file of the project changes. One that cannot be
-  read keeps the preview on its last version, the file, the line and the reason written over it.
+- **Reload.** The file, those it imports and their sheets are read again as a file of the project changes, but for a file with
+  changes not saved, which keeps them. One that cannot be read keeps the preview on its last version, the file, the line and
+  the reason written over it.
 
 *Show over the viewport*, in the inspector of a layer or of a screen, draws it over the scene edited, read again the same
 way. It is neither saved nor undone, the clicks go to the scene under it, and it gives way to the game while the scene is
