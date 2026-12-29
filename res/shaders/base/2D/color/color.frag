@@ -27,6 +27,9 @@ layout (location = 7) flat in vec2 inSector;
 // The curve the shape is drawn as: how far its tangents go along x, and its width, the shape being its box when it is 0
 layout (location = 8) flat in vec2 inCurve;
 
+// What the shape is painted with, 0 for its color (see ShapePaint)
+layout (location = 9) flat in int inPaint;
+
 layout (location = 0) out vec4 out_color;
 
 // The colors of the shapes are sRGB values, like those of the style sheets, and the framebuffer encodes linear ones
@@ -203,6 +206,31 @@ float shapeCoverage (vec2 pixel) {
     return coverage;
 }
 
+// The color of a pixel of the shape, painted across its box: the hues from the left to the right; the shades of its color,
+// from white on the left to it on the right, down to black; its opacities from none on the left; or its color with its own
+// opacity, the two last ones over a checkerboard
+vec4 paintedColor (vec2 pixel) {
+    if (inPaint == 0) {
+        return inColor;
+    }
+
+    vec2 inside = (pixel + 0.5) / inRatio - inBox.xy;
+    vec2 at = clamp (inside / max (inBox.zw - inBox.xy, vec2 (1)), 0.0, 1.0);
+    if (inPaint == 1) {
+        vec3 hue = abs (fract (at.x + vec3 (0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0;
+        return vec4 (clamp (hue, 0.0, 1.0), inColor.a);
+    }
+
+    if (inPaint == 2) {
+        return vec4 (mix (vec3 (1), inColor.rgb, at.x) * (1.0 - at.y), inColor.a);
+    }
+
+    const float SQUARE = 6.0;
+    ivec2 square = ivec2 (floor (inside / SQUARE));
+    vec3 board = vec3 (((square.x + square.y) & 1) == 0 ? 0.75 : 0.45);
+    return vec4 (mix (board, inColor.rgb, inPaint == 3 ? at.x : inColor.a), 1.0);
+}
+
 void main () {
     cut ();
 
@@ -212,5 +240,6 @@ void main () {
         discard;
     }
 
-    out_color = vec4 (srgbToLinear (inColor.rgb), inColor.a * coverage);
+    vec4 color = paintedColor (pixel);
+    out_color = vec4 (srgbToLinear (color.rgb), color.a * coverage);
 }

@@ -534,69 +534,181 @@ pub class GuiStyles over Behavior {
      *    - value: the value, in the syntax of the .style files, empty to remove it
      * */
     pub fn write(mut self, property: [c8], value: [c8]) {
-        let dmut d = if let Ok(dmut d) = alias self._document { alias d } else { return; };
-        let dmut e = if let Ok(dmut e) = alias self._editor { alias e } else { return; };
-        let source = if let Ok(s) = d.source { s } else { return; };
-        let c      = if let Ok(c) = self._cascade { c } else { return; };
+        let d = if let Ok(d) = self._document { d } else { return; };
+        let c = if let Ok(c) = self._cascade { c } else { return; };
         if self._chosen >= self._rules.len { return; }
 
-        let r         = self._rules[self._chosen];
-        let mut text  = d.text;
-        let mut sheet = r.sheet;
-        let mut key   = self._key;
-        let mut after = "";
-        if let Ok(s) = c.sheetAt(sheet) {
-            after = s.withProperty(r.rule, r.when, property, value);
-        } else {
-            if value.len == 0us { return; }
+        let r = self._rules[self._chosen];
+        let change = self.overriddenBy(
+            c,
+            r,
+            property,
+            if value.len == 0us { f"Removed ${property}" } else { f"Changed ${property}" },
+        );
+        if let Ok(s) = c.sheetAt(r.sheet) {
+            self:.commit(d.text, r.sheet, s.withProperty(r.rule, r.when, property, value), self._key, change);
+        } else if value.len != 0us {
+            if let Ok((text, sheet, selector)) = self:.ruleToMake(c, r.selector, self._suffix) {
+                let after = SheetSource::ruleAdded(self._sheets.textOf(sheet), selector, property, value);
+                self:.commit(text, sheet, after, (sheet, selector), change);
+            }
+        }
+    }
 
-            let (own, new)   = self:.ownSheet();
-            let mut selector = r.selector;
-            sheet = own;
-            if selector.len == 0us {
-                let (alone, name) = c.aloneFor(d.selection, self._path, self._suffix, own);
-                selector = alone;
-                if name.len != 0us {
-                    if let Ok(n) = source.nodeAt(d.selection) {
-                        text = source.withSelector(d.selection, n.id, n.classes ~ [name]);
-                    }
-                }
+    /**
+     * Set several properties of the widget selected alone, in a single change: in the rule that styles no other widget of the
+     * file, or in one made for it when it has none, or when another rule would override it
+     * @params:
+     *    - values: the names of the properties, with their values in the syntax of the .style files, empty to remove one
+     *    - change: the change, in a few words
+     * @returns: false when nothing changed, the status bar telling why
+     * */
+    pub fn place(mut self, values: [([c8], [c8])], change: [c8])-> bool {
+        let d = if let Ok(d) = self._document { d } else { return false; };
+        let c = if let Ok(c) = self._cascade { c } else { return false; };
+        if self._path.len == 0us || values.len == 0us { return false; }
+
+        let rules                  = c.rulesOf(self._path, "");
+        let mut target: (GuiRule)? = none;
+        let mut hidden             = false;
+        for r in rules if r.always {
+            if !hidden && !target.hasValue && self:.isAlone(c, r) {
+                target = (r)?;
+                continue;
             }
 
-            {
-                if new { text = (copy GuiSource(text)).withStyle(Path(own).file()); }
-            } catch {
-                err: &SyntaxError => {
-                    self._status(err.msg);
-                    return;
+            for v in values if GuiStyles::isSet(c, r, v._0) {
+                hidden = true;
+                if (v._1).len == 0us && !self:.isAlone(c, r) {
+                    self._status(
+                        f"${v._0} is set by ${r.label} for other widgets too, it cannot be removed for this one",
+                    );
+                    return false;
                 }
             }
-
-            after = SheetSource::ruleAdded(self._sheets.textOf(own), selector, property, value);
-            key = (own, selector);
         }
 
+        // the values first, a rule being made by one
+        let ordered = copy [v for v in values if (v._1).len != 0us] ~ copy [v for v in values if (v._1).len == 0us];
+        let mut text = d.text, mut sheet = "", mut after = "", mut index = 0us, mut next = 0us;
+        let mut key = ("", "");
+        if let Ok(r) = target {
+            sheet = r.sheet;
+            after = self._sheets.textOf(sheet);
+            index = r.rule;
+            key = (sheet, r.label);
+        } else {
+            if (ordered[0]._1).len == 0us { return false; }
+            if let Ok((t, own, selector)) = self:.ruleToMake(c, "", "") {
+                text = t;
+                sheet = own;
+                after = SheetSource::ruleAdded(self._sheets.textOf(own), selector, ordered[0]._0, ordered[0]._1);
+                key = (own, selector);
+                next = 1us;
+            } else { return false; }
+        }
+
+        {
+            for i in next .. ordered.len {
+                let read = copy GuiCascade(d.path, copy GuiSource(text), self._sheets.textsWith(sheet, after));
+                if let Ok(s) = read.sheetAt(sheet) {
+                    if !target.hasValue { index = s.rules.len - 1us; }
+                    after = s.withProperty(index, none, ordered[i]._0, ordered[i]._1);
+                }
+            }
+        } catch {
+            err: &BalderError => {
+                self:.refuse(err.msg);
+                return false;
+            }
+            err: &SyntaxError => {
+                self:.refuse(err.msg);
+                return false;
+            }
+        }
+
+        self._suffix = "";
+        self:.commit(text, sheet, after, key, change)
+    }
+
+    /**
+     * @returns: true iif a rule is the one of a widget: by an id or a class, styling no other widget of the file, in a sheet no
+     * other file uses
+     * */
+    fn isAlone(mut self, c: &GuiCascade, r: GuiRule)-> bool {
+        let mut named = false;
+        for x in r.label if x == '#'c8 || x == '.'c8 { named = true; }
+        named && self.reachOf(c, r) == 1us && self:.isOwn(r.sheet)
+    }
+
+    /**
+     * Find where a new rule goes
+     * @returns: the text of the file, naming the sheet and giving the widget the class of the rule when it needs to, the path of
+     * the sheet and the selector, none when the file cannot name the sheet, the status bar telling why
+     * @params:
+     *    - selector: the selector asked, empty for the one of the widget alone
+     *    - suffix: the states or the part styled, for the widget alone
+     * */
+    fn ruleToMake(mut self, c: &GuiCascade, selector: [c8], suffix: [c8])-> ([c8], [c8], [c8])? {
+        let d            = if let Ok(d) = self._document { d } else { return none; };
+        let source       = if let Ok(s) = d.source { s } else { return none; };
+        let (own, new)   = self:.ownSheet();
+        let mut text     = d.text;
+        let mut selected = selector;
+        if selected.len == 0us {
+            let (alone, name) = c.aloneFor(d.selection, self._path, suffix, own);
+            selected = alone;
+            if name.len != 0us {
+                if let Ok(n) = source.nodeAt(d.selection) {
+                    text = source.withSelector(d.selection, n.id, n.classes ~ [name]);
+                }
+            }
+        }
+
+        {
+            if new { text = (copy GuiSource(text)).withStyle(Path(own).file()); }
+        } catch {
+            err: &SyntaxError => {
+                self._status(err.msg);
+                return none;
+            }
+        }
+
+        ((text, own, selected))?
+    }
+
+    /**
+     * Change the text of the file and of a sheet in a single change, once the sheets are known to load with it
+     * @returns: false when nothing changed, a value refused changing nothing
+     * @params:
+     *    - text: the text of the file
+     *    - sheet, after: the path of the sheet, and its text
+     *    - key: the sheet and the label of the rule edited from then on
+     *    - change: the change, in a few words
+     * */
+    fn commit(mut self, text: [c8], sheet: [c8], after: [c8], key: ([c8], [c8]), change: [c8])-> bool {
+        let dmut d = if let Ok(dmut d) = alias self._document { alias d } else { return false; };
+        let dmut e = if let Ok(dmut e) = alias self._editor { alias e } else { return false; };
         let before = self._sheets.textOf(sheet);
         {
-            // the sheets are loaded with the change before it is made, a value refused changing nothing
             copy GuiCascade(d.path, copy GuiSource(text), self._sheets.textsWith(sheet, after));
-
-            let change = if value.len == 0us { f"Removed ${property}" } else { f"Changed ${property}" };
-            let done = d:.edit(
+            if d:.edit(
                 alias e.scene,
                 text,
                 d.selection,
-                self.overriddenBy(c, r, property, change),
+                change,
                 sheets-> copy [GuiSheetChange(sheet, before, after)],
-            );
-            if done {
+            ) {
                 self._key = key;
                 self._edited:.emit();
+                return true;
             }
         } catch {
             err: &BalderError => { self:.refuse(err.msg); }
             err: &SyntaxError => { self:.refuse(err.msg); }
         }
+
+        false
     }
 
     /**
@@ -629,6 +741,14 @@ pub class GuiStyles over Behavior {
  * */
 @companion
 mod GuiStyles {
+
+    /**
+     * @returns: true iif a rule sets a property
+     * */
+    pub fn isSet(c: &GuiCascade, r: GuiRule, property: [c8])-> bool {
+        if let Ok(s) = c.sheetAt(r.sheet) { return s.valueOf(r.rule, r.when, property).len != 0us; }
+        false
+    }
 
     /**
      * @returns: the colour a block sets a property to, its constants substituted, none when it sets it to none

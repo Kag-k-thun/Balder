@@ -8,17 +8,25 @@ use balder::interface::widget;
 use balder::interface::widget::{box, layout};
 use balder::math::vector;
 
-use balder_editor::gui_view;
+use balder_editor::{gui_grip, gui_view};
 
 use std::math;
 
-use ::sdl3::mouse;
+use ::sdl3::{keycode, mouse};
 
 // The class of the image the file is previewed in, under it (see gui.style)
 def FRAME = "gui-frame";
 
 // The class of the outline of the widget selected (see gui.style)
 def OUTLINE = "gui-outline";
+
+// The classes of the outline of the widget under the cursor, of the handles and of the line between two widgets
+def HINT   = "gui-hint";
+def HANDLE = "gui-handle";
+def LINE   = "gui-line";
+
+// The size of a handle, in pixels
+def HANDLE_SIZE = 9.0f;
 
 /**
  * The widget previewing a .gui file in the editor (see GuiPanel): an image of the size asked for, as large as it can be in
@@ -38,25 +46,55 @@ pub class GuiStage over Layout {
     let mut _framePos: vec2  = vec2();
     let mut _frameSize: vec2 = vec2();
 
-    // The outline of the widget selected, over the file, its position and its size relative to the content box
+    // The outline of the widget selected, over the file, and true iif it is shown
     let dmut _outline: &Box;
-    let mut _outlinePos: vec2  = vec2();
-    let mut _outlineSize: vec2 = vec2();
+    let mut _outlined: bool = false;
 
     // Where the widget selected is written, the path of its file, its line and its column, none for no widget
     let mut _marked: ([c8], usize, usize)? = none;
 
-    // Emitted as the preview is clicked, with the point of the window clicked
+    // The outline of the widget under the cursor, none being shown for the one selected, and where it is written
+    let dmut _hint: &Box;
+    let mut _hinted: ([c8], usize, usize)? = none;
+
+    // The handles around the widget selected, those shown, and the line showing where a widget goes among the others
+    let dmut _handles: [&Box] = [];
+    let mut _grips: GuiGrips  = GuiGrips::NONE;
+    let dmut _line: &Box;
+
+    // The margin box the widget selected is dragged to, in layout pixels, and the size of the content box of its parent, none
+    // while it is where its layout places it; then where the line is shown
+    let mut _dragged: (vec2, vec2, vec2)? = none;
+    let mut _lineAt: (vec2, vec2)?        = none;
+
+    // True iif the left button is held since it clicked the preview
+    let mut _grabbed: bool = false;
+
+    // Emitted with a point of the window: the cursor moves over the preview, the left button is pressed, the cursor moves
+    // while it is held; then as it is released, and as the drag is given up or the cursor leaves
+    let dmut _hovered: &Signal!{vec2} = copy Signal!{vec2} ();
     let dmut _pointed: &Signal!{vec2} = copy Signal!{vec2} ();
+    let dmut _moved: &Signal!{vec2}   = copy Signal!{vec2} ();
+    let dmut _dropped: &Signal!{()}   = copy Signal!{()} ();
+    let dmut _left: &Signal!{()}      = copy Signal!{()} ();
 
     pub self (dmut manager: &WidgetManager, id: [c8])
         with super(alias manager, id, "GuiStage")
         , _frame = copy Box(alias manager, "")
         , _view = copy GuiView(alias manager, id)
         , _outline = copy Box(alias manager, "")
+        , _hint = copy Box(alias manager, "")
+        , _line = copy Box(alias manager, "")
     {
         self._frame:.setClasses(copy [FRAME]);
         self._outline:.setClasses(copy [OUTLINE]);
+        self._hint:.setClasses(copy [HINT]);
+        self._line:.setClasses(copy [LINE]);
+        for _ in GuiGrip::all() {
+            let dmut h = copy Box(alias manager, "");
+            h:.setClasses(copy [HANDLE]);
+            self._handles ~= [alias h];
+        }
     }
 
     /**
@@ -74,6 +112,9 @@ pub class GuiStage over Layout {
      * */
     pub fn clear(mut self) {
         self._marked = none;
+        self._hinted = none;
+        self._dragged = none;
+        self._lineAt = none;
         self._view:.clear();
     }
 
@@ -100,10 +141,110 @@ pub class GuiStage over Layout {
     }
 
     /**
-     * @returns: the signal emitted as the preview is clicked, with the point of the window clicked, in layout pixels
+     * Outline the widget under the cursor
+     * @params:
+     *    - place: where it is written, none for no widget
+     * */
+    pub fn hint(mut self, place: ([c8], usize, usize)?) {
+        if place == self._hinted { return; }
+
+        self._hinted = place;
+        self:.placeOutline();
+    }
+
+    /**
+     * Show handles around the widget selected
+     * */
+    pub fn setGrips(mut self, grips: GuiGrips) {
+        self._grips = grips;
+        self:.placeOutline();
+    }
+
+    /**
+     * @returns: the handle under a point of the window, none without one
+     * */
+    pub fn gripAt(self, at: vec2)-> (GuiGrip)? {
+        if !self._outlined { return none; }
+
+        let from = self._outline.getAbsolutePosition(), size = self._outline.getAbsoluteSize();
+        for g in GuiGrip::all() if self.isShown(g) && g.fits(size) {
+            if g.holds(at - (from + g.at() * size), size) { return (g)?; }
+        }
+
+        none
+    }
+
+    /**
+     * Draw the widget selected somewhere else, over the others, the text of the file staying as it is
+     * @params:
+     *    - pos, size: its margin box, in layout pixels
+     *    - container: the size of the content box of its parent
+     * */
+    pub fn dragTo(mut self, pos: vec2, size: vec2, container: vec2) {
+        self._dragged = ((pos, size, container))?;
+        self:.placeOutline();
+    }
+
+    /**
+     * Show a line where the widget dragged goes among the others
+     * */
+    pub fn lineTo(mut self, pos: vec2, size: vec2) {
+        self._lineAt = ((pos, size))?;
+        self:.placeOutline();
+    }
+
+    /**
+     * Draw the widgets where their layouts place them, once nothing is dragged
+     * */
+    pub fn release(mut self) {
+        let moved = self._dragged.hasValue;
+        self._dragged = none;
+        self._lineAt = none;
+        if moved { self._manager:.updateWidgets(); } else { self:.placeOutline(); }
+    }
+
+    /**
+     * @returns: the widget selected, as the preview draws it, none when it does not
+     * */
+    pub fn marked(mut self)-> dmut (&Widget)? {
+        if let Ok(m) = self._marked { return alias self._view:.widgetOf(m._0, m._1, m._2); }
+        none
+    }
+
+    /**
+     * @returns: the signal emitted as the cursor moves over the preview, with the point of the window it is at
+     * */
+    pub fn hovered(mut self)-> dmut &Signal!{vec2} {
+        alias self._hovered
+    }
+
+    /**
+     * @returns: the signal emitted as the left button clicks the preview, with the point of the window clicked, in layout
+     * pixels
      * */
     pub fn pointed(mut self)-> dmut &Signal!{vec2} {
         alias self._pointed
+    }
+
+    /**
+     * @returns: the signal emitted as the cursor moves while the left button is held, with the point of the window it is at
+     * */
+    pub fn moved(mut self)-> dmut &Signal!{vec2} {
+        alias self._moved
+    }
+
+    /**
+     * @returns: the signal emitted as the left button is released
+     * */
+    pub fn dropped(mut self)-> dmut &Signal!{()} {
+        alias self._dropped
+    }
+
+    /**
+     * @returns: the signal emitted as Escape gives a drag up, or as the cursor leaves the preview
+     * */
+    pub fn left(mut self)-> dmut &Signal!{()} {
+        alias self._left
     }
 
     /**
@@ -118,7 +259,10 @@ pub class GuiStage over Layout {
         let dmut res: [&Widget] = [];
         res ~= [alias self._frame];
         res ~= [alias self._view];
+        res ~= [alias self._hint];
+        res ~= [alias self._line];
         res ~= [alias self._outline];
+        for dmut h in alias self._handles { res ~= [alias h]; }
         alias res
     }
 
@@ -147,30 +291,73 @@ pub class GuiStage over Layout {
     }
 
     /**
-     * The outline is over the widget marked, or of no size without one
+     * The outlines are over their widgets, the handles around the one selected and the line where it was asked for, those with
+     * nothing to show being of no size
      * */
     fn placeOutline(mut self) {
-        let mut at = self._absolutePosition, mut size = vec2();
-        if let Ok(m) = self._marked {
-            if let Ok(w) = self._view:.widgetOf(m._0, m._1, m._2) {
-                at = w.getAbsolutePosition();
-                size = w.getAbsoluteSize();
+        if !self._attached || self._manager.isSizing() { return; }
+
+        if let Ok(d) = self._dragged {
+            if let Ok(dmut w) = alias self:.marked() {
+                w:.setSize(d._0, d._1, self._view.getMaxDepth() + 1, d._2);
+                w:.setScissors(self._absolutePosition, self._absoluteSize);
             }
         }
 
-        let (relPos, relSize) = self:.placeChild(alias self._outline, at, size, self._view.getMaxDepth() + 1);
-        self._outlinePos = relPos;
-        self._outlineSize = relSize;
+        // the widget dragged is over the others already, the depth of the view being its own
+        let depth  = self._view.getMaxDepth() + 1;
+        let hinted = if self._hinted == self._marked { none } else { self._hinted };
+        self:.cover(alias self._hint, self:.boxOf(hinted), depth);
+        self:.cover(alias self._line, self._lineAt, depth);
+
+        let box = self:.boxOf(self._marked);
+        self._outlined = box.hasValue;
+        self:.cover(alias self._outline, box, self._hint.getMaxDepth() + 1);
+        for i, g in GuiGrip::all() {
+            let mut at: (vec2, vec2)? = none;
+            if let Ok(b) = box && (self.isShown(g) && g.fits(b._1)) {
+                let size = makeVec2(HANDLE_SIZE, HANDLE_SIZE);
+                at = ((b._0 + g.at() * b._1 - size / 2.0f, size))?;
+            }
+
+            self:.cover(alias self._handles[i], at, self._outline.getMaxDepth() + 1);
+        }
+    }
+
+    /**
+     * @returns: the position and the size of the widget written at a place, in layout pixels, none when it is not drawn
+     * */
+    fn boxOf(mut self, place: ([c8], usize, usize)?)-> (vec2, vec2)? {
+        if let Ok(p) = place {
+            if let Ok(w) = self._view:.widgetOf(p._0, p._1, p._2) {
+                return ((w.getAbsolutePosition(), w.getAbsoluteSize()))?;
+            }
+        }
+
+        none
+    }
+
+    /**
+     * Place a box over a part of the window, or give it no size
+     * */
+    fn cover(mut self, dmut w: &Widget, box: (vec2, vec2)?, depth: u32) {
+        let (pos, size) = box ?? (self._absolutePosition, vec2());
+        self:.placeChild(alias w, pos, size, depth);
+        w:.setScissors(self._absolutePosition, self._absoluteSize);
+    }
+
+    fn isShown(self, g: GuiGrip)-> bool {
+        self._grips == GuiGrips::ALL || (self._grips == GuiGrips::TRAILING && g.isTrailing())
     }
 
     over onUpdateScissors(mut self) {
         self:.clipChild(alias self._frame, self._framePos, self._frameSize);
         self:.clipChild(alias self._view, self._framePos, self._frameSize);
-        self:.clipChild(alias self._outline, self._outlinePos, self._outlineSize);
+        self:.placeOutline();
     }
 
     pub over getMaxDepth(self)-> u32 {
-        self._outline.getMaxDepth()
+        self._outline.getMaxDepth() + 6
     }
 
     /**
@@ -181,10 +368,83 @@ pub class GuiStage over Layout {
         none
     }
 
-    pub over onClick(mut self, pos: vec2, button: u8)-> dmut (&Widget)? {
-        if button == SDL_BUTTON_LEFT { self._pointed:.emit(self._manager.getMousePosition()); }
-        pos;
+    /**
+     * The cursor tells what a drag would do: a handle resizes the widget selected
+     * */
+    pub over onHover(mut self, _: vec2)-> dmut (&Widget)? {
+        if !self._grabbed {
+            let at = self._manager.getMousePosition();
+            self:.point(if let Ok(g) = self.gripAt(at) { g.cursor() } else {
+                SDL_SystemCursor::SDL_SYSTEM_CURSOR_DEFAULT
+            });
+            self._hovered:.emit(at);
+        }
+
         (alias self)?
+    }
+
+    pub over onLoseHoverFocus(mut self) {
+        if self._grabbed { return; }
+
+        self:.point(SDL_SystemCursor::SDL_SYSTEM_CURSOR_DEFAULT);
+        self._left:.emit();
+    }
+
+    /**
+     * Change the cursor of the mouse, when it is another one
+     * */
+    fn point(mut self, cursor: SDL_SystemCursor) {
+        let dmut cursors = alias self._manager:.getCursorManager();
+        if cursors.getCursor() != cursor { cursors:.setCursor(cursor); }
+    }
+
+    pub over onClick(mut self, _: vec2, button: u8)-> dmut (&Widget)? {
+        if button == SDL_BUTTON_LEFT {
+            self._grabbed = true;
+            self._pointed:.emit(self._manager.getMousePosition());
+        }
+
+        (alias self)?
+    }
+
+    pub over onSliding(mut self, _: vec2, _: vec2, _: u8) {
+        if self._grabbed { self._moved:.emit(self._manager.getMousePosition()); }
+    }
+
+    pub over onSlidingEnd(mut self, _: u8) {
+        if self._grabbed {
+            self._grabbed = false;
+            self._dropped:.emit();
+        }
+    }
+
+    pub over isFocusableLeftClick(self)-> bool {
+        true
+    }
+
+    pub over loseFocusOnReleaseLeft(self)-> bool {
+        true
+    }
+
+    pub over onLoseFocus(mut self) {
+        self:.giveUp();
+    }
+
+    /**
+     * Escape gives up the drag, the widget going back where it was
+     * */
+    pub over onKeyPressed(mut self, key: SDL_Keycode, _: SDL_Keymod)-> bool {
+        if key != SDLK_ESCAPE || !self._grabbed { return false; }
+
+        self:.giveUp();
+        true
+    }
+
+    fn giveUp(mut self) {
+        if self._grabbed {
+            self._grabbed = false;
+            self._left:.emit();
+        }
     }
 }
 
