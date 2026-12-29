@@ -1,0 +1,389 @@
+in flow_writer;
+
+use balder::game::flow::{flow_action, flow_reader, flow_state, flow_text, flow_transition};
+use balder::utils::syntax::{source_text, span, token};
+
+use std::syntax;
+
+/**
+ * What a list of a script is
+ * */
+enum Part: u8
+| ENTER       = 0u8 // the actions of `enter`
+| LEAVE       = 1u8 // the actions of `leave`
+| TRANSITIONS = 2u8 // the transitions of a state
+| TAKEN       = 3u8; // the actions of a transition
+
+/**
+ * A list of a script: which one, of which state, and of which of its transitions
+ * */
+@data
+record Place {
+    let part: Part;
+    let state: usize;
+    let transition: usize = 0us;
+}
+
+/**
+ * Makes the text of a script hold other states, leaving what does not change as it is written, its comments and its
+ * formatting with it (see SourceText): a part removed goes with the comments that are its own, one moved takes them
+ * @info: the text is read again after each edit, what it holds meanwhile naming states there may not be
+ * @example:
+ * ```
+ * let text = (copy FlowWriter(content)):.write(known, "title", wanted);
+ * ```
+ * */
+@final
+pub class FlowWriter {
+
+    // The text, and what it holds
+    let mut _text: [c8];
+    let mut _start: Token        = Token();
+    let mut _states: [FlowState] = [];
+
+    /**
+     * @params:
+     *    - content: the text of a script
+     * @throws: SyntaxError when it is not one
+     * */
+    pub self (content: [c8])
+        with _text = content
+        throws SyntaxError
+    {
+        self:.set(content);
+    }
+
+    /**
+     * @returns: the text once it holds other states
+     * @params:
+     *    - known: the states of the text in its order, each part telling its node
+     *    - start: the name of the state to start in
+     *    - wanted: the states to hold, the parts of the text among them being the ones of the same nodes
+     * @throws: SyntaxError when an edit gives a text that cannot be read
+     * */
+    pub fn write(mut self, known: [FlowState], start: [c8], wanted: [FlowState])-> [c8]
+        throws SyntaxError
+    {
+        if self._start.text != start { self:.replace(Span(self._start.start, self._start.end), start); }
+
+        // from the last one, those removed leaving the places of the others
+        for j in 0us .. known.len {
+            let i          = known.len - 1us - j;
+            let mut isKept = false;
+            for w in wanted if w.id == known[i].id {
+                self:.writeState(i, known[i], w);
+                isKept = true;
+            }
+
+            if !isKept {
+                let before = if i == 0us { self._start.end + 1us } else { self._states[i - 1us].span.end };
+                let isLast = i + 1us == self._states.len;
+                self:.set((copy SourceText(self._text)).removed(self.ownSpan(self._states[i].span, before)));
+                if isLast { self:.set(FlowWriter::trimmed(self._text) ~ "\n"); }
+            }
+        }
+
+        for w in wanted {
+            let mut isKnown = false;
+            for k in known if k.id == w.id { isKnown = true; }
+            if !isKnown { self:.append(FlowText::state(w)); }
+        }
+
+        self._text
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          PARTS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    fn writeState(mut self, i: usize, known: FlowState, wanted: FlowState)
+        throws SyntaxError
+    {
+        if self._states[i].name != wanted.name { self:.replace(self._states[i].nameSpan, wanted.name); }
+
+        self:.writeActions(Place(Part::ENTER, i), known.enter, wanted.enter);
+        self:.writeActions(Place(Part::LEAVE, i), known.leave, wanted.leave);
+
+        let place = Place(Part::TRANSITIONS, i);
+        let texts = copy [(t.id, FlowText::transition(t)) for t in wanted.transitions];
+        self:.arrange(place, copy [t.id for t in known.transitions], texts);
+        for j, w in wanted.transitions {
+            for k in known.transitions if k.id == w.id { self:.writeTransition(i, j, k, w); }
+        }
+    }
+
+    /**
+     * Write what changed of a transition staying in its state
+     * */
+    fn writeTransition(mut self, state: usize, i: usize, known: FlowTransition, wanted: FlowTransition)
+        throws SyntaxError
+    {
+        let t = self._states[state].transitions[i];
+        if t.to != wanted.to { self:.replace(t.toSpan, wanted.to); }
+        if FlowText::event(t) != FlowText::event(wanted) { self:.replace(t.eventSpan, FlowText::event(wanted)); }
+        self:.writeActions(Place(Part::TAKEN, state, transition-> i), known.actions, wanted.actions);
+    }
+
+    /**
+     * Write the actions of a block, which comes and goes with them
+     * */
+    fn writeActions(mut self, place: Place, known: [FlowAction], wanted: [FlowAction])
+        throws SyntaxError
+    {
+        if known.len == 0us && wanted.len == 0us { return; }
+        if wanted.len == 0us {
+            self:.removeBlock(place);
+            return;
+        }
+
+        if self.bodyOf(place).end == 0us {
+            self:.addBlock(place, wanted);
+            return;
+        }
+
+        self:.arrange(place, copy [a.id for a in known], copy [(a.id, FlowText::action(a)) for a in wanted]);
+        for i, w in wanted {
+            let a = self.actionsOf(place)[i];
+            if FlowText::action(a) != FlowText::action(w) { self:.replace(a.span, FlowText::action(w)); }
+        }
+    }
+
+    fn removeBlock(mut self, place: Place)
+        throws SyntaxError
+    {
+        let s = self._states[place.state];
+        if place.part == Part::TAKEN {
+            let t = s.transitions[place.transition];
+            self:.replace(Span(t.toSpan.end, t.span.end), ";");
+            return;
+        }
+
+        let whole      = if place.part == Part::ENTER { s.enterSpan } else { s.leaveSpan };
+        let mut before = s.body.start;
+        for p in FlowWriter::partsOf(s) if p.end <= whole.start { before = p.end; }
+        self:.set((copy SourceText(self._text)).removed(self.ownSpan(whole, before)));
+    }
+
+    fn addBlock(mut self, place: Place, actions: [FlowAction])
+        throws SyntaxError
+    {
+        let source = copy SourceText(self._text), s = self._states[place.state];
+        if place.part == Part::TAKEN {
+            let t = s.transitions[place.transition];
+            self:.replace(
+                Span(t.toSpan.end, t.span.end),
+                " " ~ FlowText::block(actions, source.indentAt(t.span.start)),
+            );
+            return;
+        }
+
+        // `enter` comes first, `leave` after it
+        let isEnter = place.part == Part::ENTER;
+        let at      = if isEnter || s.enterSpan.end == 0us { 0us } else { FlowWriter::indexOf(s, s.enterSpan) + 1us };
+        self:.set(
+            source.inserted(
+                s.body,
+                FlowWriter::partsOf(s),
+                at,
+                (if isEnter { "enter " } else { "leave " }) ~ FlowText::block(actions, ""),
+            ),
+        );
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          LISTS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Make a list have the parts of some nodes, in their order, those it has already left as they are written
+     * @params:
+     *    - place: the list
+     *    - known: the nodes of its parts
+     *    - wanted: the nodes it is to have, with the texts of those it does not
+     * */
+    fn arrange(mut self, place: Place, known: [u32], wanted: [(u32, [c8])])
+        throws SyntaxError
+    {
+        let kept     = copy [w._0 for w in wanted];
+        let mut here = known;
+        for j in 0us .. known.len {
+            let i = known.len - 1us - j;
+            if known[i] !in kept {
+                self:.removePart(place, i);
+                here = here[0us .. i] ~ here[i + 1us .. $];
+            }
+        }
+
+        for i, w in wanted {
+            if i < here.len && here[i] == w._0 { continue; }
+
+            let mut text = w._1;
+            for j, id in here if id == w._0 {
+                // written further: it is moved with its comments
+                let source = copy SourceText(self._text);
+                text = source.indented(self.ownPart(place, j), "");
+                self:.removePart(place, j);
+                here = here[0us .. j] ~ here[j + 1us .. $];
+                break;
+            }
+
+            self:.insertPart(place, i, text);
+            here = here[0us .. i] ~ [w._0] ~ here[i .. $];
+        }
+    }
+
+    fn removePart(mut self, place: Place, i: usize)
+        throws SyntaxError
+    {
+        self:.set((copy SourceText(self._text)).removed(self.ownPart(place, i)));
+    }
+
+    /**
+     * Insert a part before the one at an index of a list: a transition on lines of its own, an action on the line of its block
+     * when it is on one
+     * */
+    fn insertPart(mut self, place: Place, i: usize, text: [c8])
+        throws SyntaxError
+    {
+        let source = copy SourceText(self._text), spans = self.spansOf(place), body = self.bodyOf(place);
+        if place.part == Part::TRANSITIONS {
+            let s = self._states[place.state], all = FlowWriter::partsOf(s);
+            let at = if i < spans.len { FlowWriter::indexOf(s, spans[i]) } else { all.len };
+            self:.set(source.inserted(body, all, at, text));
+        } else if source.lineStart(body.start) == source.lineStart(body.end) {
+            self:.set(source.declared(body, spans, if i == 0us { none } else { (spans[i - 1us])? }, text));
+        } else {
+            self:.set(source.inserted(body, spans, i, text));
+        }
+    }
+
+    /**
+     * @returns: a part of a list with the comments that are its own
+     * */
+    fn ownPart(self, place: Place, i: usize)-> Span {
+        let span       = self.spansOf(place)[i];
+        let mut before = self.bodyOf(place).start;
+        let s          = self._states[place.state];
+        for p in (if place.part == Part::TRANSITIONS { FlowWriter::partsOf(s) } else { self.spansOf(place) }) {
+            if p.end <= span.start { before = p.end; }
+        }
+
+        self.ownSpan(span, before)
+    }
+
+    fn ownSpan(self, span: Span, before: usize)-> Span {
+        let source = copy SourceText(self._text);
+        Span(source.leadingStart(span.start, before), source.trailingEnd(span.end))
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          TEXT          =======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    fn actionsOf(self, place: Place)-> [FlowAction] {
+        let s = self._states[place.state];
+        match place.part {
+            Part::ENTER => { s.enter }
+            Part::LEAVE => { s.leave }
+            Part::TAKEN => { s.transitions[place.transition].actions }
+            _           => { [] }
+        }
+    }
+
+    /**
+     * @returns: where the parts of a list are in the text
+     * */
+    fn spansOf(self, place: Place)-> [Span] {
+        if place.part == Part::TRANSITIONS { return copy [t.span for t in self._states[place.state].transitions]; }
+        copy [a.span for a in self.actionsOf(place)]
+    }
+
+    /**
+     * @returns: what is between the braces of a list, empty at 0 when it has none
+     * */
+    fn bodyOf(self, place: Place)-> Span {
+        let s = self._states[place.state];
+        match place.part {
+            Part::ENTER => { s.enterBody }
+            Part::LEAVE => { s.leaveBody }
+            Part::TAKEN => { s.transitions[place.transition].body }
+            _           => { s.body }
+        }
+    }
+
+    /**
+     * Write a state after the others
+     * */
+    fn append(mut self, state: [c8])
+        throws SyntaxError
+    {
+        self:.set(FlowWriter::trimmed(self._text) ~ "\n\n" ~ state ~ "\n");
+    }
+
+    fn replace(mut self, part: Span, text: [c8])
+        throws SyntaxError
+    {
+        self:.set((copy SourceText(self._text)).replaced(part, text));
+    }
+
+    fn set(mut self, text: [c8])
+        throws SyntaxError
+    {
+        let dmut reader     = copy FlowReader(text);
+        let (start, states) = reader:.parts();
+        self._text = text;
+        self._start = start;
+        self._states = states;
+    }
+}
+
+/**
+ * The parts of the states
+ * */
+@companion
+mod FlowWriter {
+
+    /**
+     * @returns: a text without the spaces and the line breaks ending it
+     * */
+    fn trimmed(text: [c8])-> [c8] {
+        let mut end = text.len;
+        while end > 0us && SourceText::isSpace(text[end - 1us]) { end -= 1us; }
+        text[0us .. end]
+    }
+
+    /**
+     * @returns: where the parts of a state are, in the order of the text
+     * */
+    fn partsOf(s: FlowState)-> [Span] {
+        let mut res: [Span] = [];
+        for p in copy [s.enterSpan, s.leaveSpan] ~ copy [t.span for t in s.transitions] if p.end != 0us {
+            let mut at = res.len;
+            while at > 0us && res[at - 1us].start > p.start { at -= 1us; }
+            res = res[0us .. at] ~ [p] ~ res[at .. $];
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the place of a part among those of a state
+     * */
+    fn indexOf(s: FlowState, part: Span)-> usize {
+        let parts = partsOf(s);
+        for i, p in parts if p.start == part.start { return i; }
+        parts.len
+    }
+}
