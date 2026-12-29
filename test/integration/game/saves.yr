@@ -1,0 +1,415 @@
+in saves;
+
+use balder::core::error;
+use balder::core::application::signal;
+use balder::game::{project, run, user_files};
+use balder::game::saves::{game_values, save_slots, saved_game, scene_state, scene_states};
+use balder::math::vector;
+use balder::scene::_;
+use balder::scene::actors::tags;
+use balder::scene::description;
+use balder::scene::description::node_description;
+use balder::scene::node;
+use balder::scene::node::node3D;
+use balder::utils::path;
+
+use integration::utils::root;
+
+use std::{conv, fs, uuid};
+use std::config;
+use std::config::toml;
+
+def CHEST = "9a3c1f20-7b6d-4e58-91a2-0c4d5e6f7081";
+def LID   = "5b0e7d13-2c4f-4a69-b8d1-3e2f1a0b9c8d";
+def FOE   = "11111111-2222-4333-8444-555555555555";
+def LEVER = "c71f0a92-6e3d-4b85-a4f0-7d9e8c1b2a36";
+
+/**
+ * A chest and its lid, a foe holding another chest, and a lever opening the foe
+ * */
+def SCENE = "scene 2;\n\nnode #" ~ CHEST ~ " save-chest \"chest\" {\n    speed: 3;\n}\n\nnode #" ~ LID
+            ~ " save-chest \"lid\" {\n    parent: #" ~ CHEST ~ ";\n    saved: true;\n}\n\nnode #" ~ FOE
+            ~ " save-foe \"foe\" {\n}\n\nnode #" ~ LEVER ~ " test-switch \"lever\" {\n    on-pressed: #" ~ FOE
+            ~ " fall;\n}\n";
+
+pub enum Lock: u32
+| SHUT = 0u32
+| OPEN = 1u32;
+
+#[structure]
+@data
+pub record Coin {
+
+    #[export]
+    pub let mut metal: [c8] = "gold";
+
+    #[export]
+    pub let mut count: u32 = 1u32;
+}
+
+/**
+ * A chest whose state is saved, and whose speed is not
+ * */
+#[actor("save-chest")]
+pub class SaveChest over Node3D {
+
+    #[export]
+    pub let mut speed: f32 = 1.0f;
+
+    #[export(saved-> true)]
+    pub let mut opened: bool = false;
+
+    #[export(saved-> true)]
+    pub let mut rust: f32 = 0.0f;
+
+    #[export(saved-> true)]
+    pub let mut lock: Lock = Lock::SHUT;
+
+    #[export(saved-> true)]
+    pub let mut tint: vec3 = vec3();
+
+    #[export(saved-> true)]
+    pub let mut coins: [Coin] = [];
+
+    #[export(saved-> true)]
+    pub let mut owner: Uuid = Uuid::nil();
+
+    #[export(saved-> true)]
+    pub let mut note: [c8] = "";
+
+    pub self (name: [c8], dmut parent: &Node)
+        with super(name, alias parent)
+    {}
+
+    pub over onEnter(mut self, dmut _: &Scene) {}
+    pub over onExit(mut self, dmut _: &Scene) {}
+}
+
+#[actor("save-foe")]
+pub class SaveFoe over Node3D {
+
+    #[export(saved-> true)]
+    pub let mut health: f32 = 10.0f;
+
+    pub self (name: [c8], dmut parent: &Node)
+        with super(name, alias parent)
+    {}
+
+    pub over onEnter(mut self, dmut _: &Scene) {}
+    pub over onExit(mut self, dmut _: &Scene) {}
+
+    #[slot]
+    pub fn fall(mut self) {
+        self.health = 0.0f;
+    }
+}
+
+/**
+ * @returns: the state of a scene written in a save then read again
+ * */
+fn throughText(state: SceneState)-> SceneState {
+    {
+        SceneState(toml::parse(toml::dump(state.toConfig())))
+    } catch {
+        _ => { panic; }
+    }
+}
+
+/**
+ * @returns: the chest of a name under a node
+ * */
+fn chestIn(dmut under: &Node, name: [c8])-> dmut (&SaveChest)? {
+    if let Ok(dmut c: &SaveChest) = alias under:.getChilds()[name] { return (alias c)?; }
+    none
+}
+
+/**
+ * Change everything a chest saves
+ * */
+fn spoil(dmut c: &SaveChest) {
+    c.speed = 9.0f;
+    c.opened = true;
+    c.rust = 0.1f;
+    c.lock = Lock::OPEN;
+    c.tint = makeVec3(0.0000123f, -12345.678f, 1.0f);
+    let mut coin = Coin();
+    coin.metal = "a \"tin\"\none";
+    coin.count = 7u32;
+    c.coins = copy [Coin(), coin];
+    c.owner = (FOE.to!{Uuid} ()? ?? Uuid::nil());
+    c.note = "opened, at last";
+}
+
+__test a_scene_nobody_changed_has_no_state {
+    let nodes     = (copy SceneDescription(SCENE)).nodes;
+    let dmut root = copy Root();
+    for n in nodes { n.build(alias root); }
+
+    let state = SceneState(alias root, nodes);
+    assert(state.isEmpty && throughText(state).isEmpty);
+}
+
+__test the_values_marked_as_saved_come_back_as_they_were {
+    let nodes     = (copy SceneDescription(SCENE)).nodes;
+    let dmut root = copy Root();
+    for n in nodes { n.build(alias root); }
+    if let Ok(dmut c) = alias chestIn(alias root, "chest") { spoil(alias c); } else { assert(false); }
+
+    let state      = throughText(SceneState(alias root, nodes));
+    let dmut again = copy Root();
+    for n in state.applied(nodes) { n.build(alias again); }
+    if let Ok(dmut c) = alias chestIn(alias again, "chest") {
+        // the speed is how the chest is tuned, the scene tells it
+        assert(c.speed == 3.0f && c.opened && c.rust == 0.1f && c.lock == Lock::OPEN);
+        assert(c.tint.x == 0.0000123f && c.tint.y == -12345.678f && c.tint.z == 1.0f);
+        assert(c.coins.len == 2us && c.coins[0].metal == "gold" && c.coins[1].metal == "a \"tin\"\none"
+               && c.coins[1].count == 7u32);
+        assert(c.owner.to!{[c8]} () == FOE && c.note == "opened, at last");
+    } else {
+        assert(false);
+    }
+
+    // captured again, the scene restored has the same state
+    assert(toml::dump(SceneState(alias again, nodes).toConfig()) == toml::dump(state.toConfig()));
+}
+
+__test the_place_of_a_node_is_kept_when_it_asks_for_it {
+    let nodes     = (copy SceneDescription(SCENE)).nodes;
+    let dmut root = copy Root();
+    for n in nodes { n.build(alias root); }
+    if let Ok(dmut c) = alias chestIn(alias root, "chest") {
+        c.position = makeVec3(1.0f, 2.0f, 3.0f);
+        if let Ok(dmut lid) = alias chestIn(alias c, "lid") { lid.position = makeVec3(4.0f, 5.0f, 6.0f); }
+    }
+
+    let kept = throughText(SceneState(alias root, nodes)).applied(nodes);
+    assert(kept[0].value("position").vector.x == 0.0f);
+    assert(kept[0].children[0].value("position").vector.y == 5.0f);
+}
+
+__test a_node_removed_stays_so_until_its_type_is_forgotten {
+    let nodes     = (copy SceneDescription(SCENE)).nodes;
+    let dmut root = copy Root();
+    for n in nodes { n.build(alias root); }
+    if let Ok(dmut c) = alias chestIn(alias root, "chest") { c.opened = true; }
+    if let Ok(dmut f) = alias root:.getChilds()["foe"] { f:.dispose(); } else { assert(false); }
+
+    let state = throughText(SceneState(alias root, nodes));
+    let left  = state.applied(nodes);
+    assert(left.len == 2us && left[0].name == "chest" && left[1].name == "lever");
+    assert(left[1].connections.len == 0us && nodes[2].connections.len == 1us);
+
+    // the foes back, the chest still open
+    let rested = state.without("save-foe").applied(nodes);
+    assert(rested.len == 3us && rested[0].value("opened").flag && rested[2].connections.len == 1us);
+}
+
+__test a_node_added_is_kept_when_it_asks_for_it {
+    let nodes     = (copy SceneDescription(SCENE)).nodes;
+    let dmut root = copy Root();
+    for n in nodes { n.build(alias root); }
+    let dmut chest = if let Ok(dmut c) = alias chestIn(alias root, "chest") { alias c } else { panic; };
+
+    let dmut dropped = copy SaveChest("dropped", alias chest);
+    dropped.saved = true;
+    dropped.position = makeVec3(0.0f, 1.0f, 0.0f);
+    dropped.note = "found";
+    let dmut _: &Node3D = copy SaveChest("spark", alias chest);
+
+    let state = throughText(SceneState(alias root, nodes));
+    let kept  = state.applied(nodes)[0].children;
+    assert(kept.len == 2us && kept[1].name == "dropped" && kept[1].value("note").text == "found");
+    assert(kept[1].value("position").vector.y == 1.0f && kept[1].id.opCmp(dropped.guid) == 0);
+
+    // built again, it is still one the scene does not have
+    let dmut again = copy Root();
+    for n in state.applied(nodes) { n.build(alias again); }
+    assert(toml::dump(SceneState(alias again, nodes).toConfig()) == toml::dump(state.toConfig()));
+}
+
+/**
+ * A save made before the game changed: nodes, properties, choices and classes it has no more
+ * */
+__test what_a_scene_has_no_more_is_left_out {
+    let old = "[removed]\n\"77777777-2222-4333-8444-555555555555\" = \"save-foe\"\n\n[nodes.\"" ~ CHEST
+              ~ "\"]\ntype = \"save-chest\"\n\n[nodes.\"" ~ CHEST
+              ~ "\".values]\nopened = true\ncolour = 3\nspeed = 50.0\nlock = \"MELTED\"\nrust = \"a lot\"\ntint = "
+              ~ "[1.0, 2.0]\n\n"
+              ~ "[[spawned]]\nid = \"88888888-2222-4333-8444-555555555555\"\nname = \"ghost\"\nclass = \"save-ghost\"\n";
+    let nodes = (copy SceneDescription(SCENE)).nodes;
+    let left  = SceneState(toml::parse(old)).applied(nodes);
+    assert(left.len == 3us && left[0].value("opened").flag && left[0].value("speed").number == 3.0f);
+    assert(left[0].value("rust").number == 0.0f && left[0].value("lock").text == nodes[0].value("lock").text);
+}
+
+/**
+ * A yard with a foe and a player going from a scene to the next, holding a chest, and a cellar with a foe and no player
+ * */
+def PLAYER = "e2d4c6b8-1a3f-4957-8c0d-6b5a49382716";
+def YARD = "scene 2;\n\nnode #" ~ FOE ~ " save-foe \"foe\" {\n}\n\nnode #" ~ PLAYER
+           ~ " save-foe \"player\" {\n    persistent: true;\n    saved: true;\n}\n\nnode #" ~ CHEST
+           ~ " save-chest \"bag\" {\n    parent: #" ~ PLAYER ~ ";\n}\n";
+def CELLAR = "scene 2;\n\nnode #" ~ LID ~ " save-foe \"rat\" {\n}\n";
+
+/**
+ * A project of the two scenes in a temporary directory, the paths res:/ and user:/ naming it until leave is called
+ * */
+fn projectOf(dir: Path)-> &Project
+    throws FsError
+{
+    createDir(dir.push("res"));
+    writeFile(dir.push("res/yard.scene"), YARD);
+    writeFile(dir.push("res/cellar.scene"), CELLAR);
+    let dmut p = copy Project(dir.toStr(), "Test");
+    p:.addScene("res:/yard.scene");
+    p:.addScene("res:/cellar.scene");
+    setProjectPath(dir);
+    setUserPath(dir.push("player"));
+    p
+}
+
+/**
+ * Remove a temporary directory, the paths naming what they did before it
+ * */
+fn leave(dir: Path, before: (Path, Path))
+    throws FsError
+{
+    setProjectPath(before._0);
+    setUserPath(before._1);
+    removeDir(dir, recursive-> true);
+}
+
+/**
+ * Play a scene in place of the one played, as the scene flow does, the persistent nodes staying
+ * */
+fn enter(dmut states: &SceneStates, dmut root: &Root, name: [c8], text: [c8], project: &Project)
+    throws BalderError
+{
+    states:.leaveAll(alias root);
+    for dmut c in alias root:.getChildrenInOrder() {
+        let stays = if let n: &Node3D = c { n.persistent } else { false };
+        if !stays { c:.dispose(); }
+    }
+
+    let nodes = (copy SceneDescription(text)).nodes;
+    for n in states:.enter(name, nodes, project, false) {
+        if !root:.getChilds()[n.name].hasValue { n.build(alias root); }
+    }
+    states:.entered(name, nodes, false);
+}
+
+/**
+ * @returns: the health of a foe under a root, -1 when it is not there
+ * */
+fn healthOf(dmut root: &Root, name: [c8])-> f32 {
+    if let Ok(f: &SaveFoe) = root:.getChilds()[name] { f.health } else { -1.0f }
+}
+
+/**
+ * What a node going from a scene to the next holds is not gone from the scene
+ * */
+__test the_nodes_under_a_persistent_one_are_not_removed_from_the_scene {
+    let nodes     = (copy SceneDescription(YARD)).nodes;
+    let dmut root = copy Root();
+    for n in nodes { n.build(alias root); }
+    if let Ok(dmut p: &SaveFoe) = alias root:.getChilds()["player"] { p.health = 1.0f; }
+    assert(SceneState(alias root, nodes).isEmpty);
+}
+
+__test a_scene_entered_again_is_as_it_was_left_until_another_run_starts {
+    let before      = (getProjectPath(), userPath());
+    let dir         = tempDirectory(prefix-> "balder_saves_");
+    let project     = projectOf(dir);
+    let dmut root   = copy Root();
+    let dmut states = copy SceneStates();
+    enter(alias states, alias root, "yard", YARD, project);
+    if let Ok(dmut f) = alias root:.getChilds()["foe"] { f:.dispose(); }
+
+    enter(alias states, alias root, "cellar", CELLAR, project);
+    if let Ok(dmut f: &SaveFoe) = alias root:.getChilds()["rat"] { f.health = 3.0f; }
+    enter(alias states, alias root, "yard", YARD, project);
+    let gone = healthOf(alias root, "foe");
+    enter(alias states, alias root, "cellar", CELLAR, project);
+    let hurt = healthOf(alias root, "rat");
+
+    // forgotten in the scene played too, once it is left
+    states:.forget("save-foe");
+    enter(alias states, alias root, "yard", YARD, project);
+    let back = healthOf(alias root, "foe");
+    enter(alias states, alias root, "cellar", CELLAR, project);
+    let healed = healthOf(alias root, "rat");
+
+    // the scene left as the run starts again does not come back in it
+    if let Ok(dmut f) = alias root:.getChilds()["rat"] { f:.dispose(); }
+    startRun(5u64);
+    states:.follow();
+    enter(alias states, alias root, "yard", YARD, project);
+    enter(alias states, alias root, "cellar", CELLAR, project);
+    let again = healthOf(alias root, "rat");
+    leave(dir, before);
+    assert(gone == -1.0f && hurt == 3.0f && back == 10.0f && healed == 10.0f && again == 10.0f);
+}
+
+/**
+ * The whole way through a file: the player hurt, moved and holding something, in a scene which does not describe it
+ * */
+__test a_game_saved_is_loaded_as_it_was {
+    let before      = (getProjectPath(), userPath());
+    let dir         = tempDirectory(prefix-> "balder_saves_");
+    let project     = projectOf(dir);
+    let dmut root   = copy Root();
+    let dmut states = copy SceneStates();
+    startRun(0xF123456789ABCDEFu64);
+    states:.follow();
+    setGameValue("boss", "beaten".to!{&Config} ());
+
+    enter(alias states, alias root, "yard", YARD, project);
+    if let Ok(dmut f) = alias root:.getChilds()["foe"] { f:.dispose(); }
+    enter(alias states, alias root, "cellar", CELLAR, project);
+    if let Ok(dmut p: &SaveFoe) = alias root:.getChilds()["player"] {
+        p.health = 4.0f;
+        p.position = makeVec3(1.0f, 0.0f, -2.0f);
+        if let Ok(dmut b) = alias chestIn(alias p, "bag") { b.note = "a key"; }
+    }
+
+    writeUserFile(SaveSlots::fileOf("1"), states.saved(alias root).toConfig());
+    let infos = saveSlots();
+    let has   = hasSave("1") && !hasSave("2") && !hasSave("../1");
+
+    // another program, which knows nothing
+    startRun(9u64);
+    let dmut later = copy SceneStates(), dmut other = copy Root();
+    let game = if let Ok(g) = SaveSlots::read("1") { g } else { SavedGame() };
+    later:.restore(game);
+    enter(alias later, alias other, game.scene, CELLAR, project);
+    let health   = healthOf(alias other, "player");
+    let mut at   = vec3();
+    let mut note = "";
+    if let Ok(dmut p: &Node3D) = alias other:.getChilds()["player"] {
+        at = p.position;
+        if let Ok(b) = chestIn(alias p, "bag") { note = b.note; }
+    }
+
+    let seed = runSeed();
+    let boss = if let Ok(Str(value-> v)) = gameValue("boss") { v } else { "" };
+    enter(alias later, alias other, "yard", YARD, project);
+    let foe     = healthOf(alias other, "foe");
+    let removed = removeSave("1") && !hasSave("1");
+    leave(dir, before);
+
+    assert(has && infos.len == 1us && infos[0].slot == "1" && infos[0].scene == "cellar" && infos[0].date.len > 10us);
+    assert(game.scene == "cellar" && health == 4.0f && at.x == 1.0f && at.z == -2.0f && note == "a key");
+    assert(seed == 0xF123456789ABCDEFu64 && boss == "beaten" && foe == -1.0f && removed);
+}
+
+__test a_save_of_a_later_version_is_refused {
+    let mut why = "";
+    {
+        SavedGame::read(toml::parse("version = 99\nscene = \"yard\""));
+    } catch {
+        err: &BalderError => { why = err.msg; }
+        _                 => {}
+    }
+
+    assert(why.len != 0us);
+}
