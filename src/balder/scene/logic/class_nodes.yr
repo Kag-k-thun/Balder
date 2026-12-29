@@ -1,0 +1,351 @@
+in class_nodes;
+
+use balder::blueprint::{kind, pin, pin_type};
+use balder::blueprint::run::{call, program};
+use balder::math::{utils, vector};
+use balder::scene::actors::{node_classes, signal_info, signal_part, slot_info};
+use balder::scene::logic::owner;
+use balder::scene::property::{kind, node_property, node_schema, value};
+
+// The colours of the events, of the calls and of the properties
+def EVENT_COLOR    = makeVec4(0.52f, 0.16f, 0.16f, 1.0f);
+def CALL_COLOR     = makeVec4(0.14f, 0.30f, 0.50f, 1.0f);
+def PROPERTY_COLOR = makeVec4(0.16f, 0.38f, 0.36f, 1.0f);
+def CHOICE_COLOR   = makeVec4(0.35f, 0.78f, 0.90f, 1.0f);
+
+/**
+ * The nodes of the blueprints made from a class of nodes: an event and a wait for each of its signals, a call for each of
+ * its slots, a node reading and one setting each of its properties
+ * @info: their kinds are named after the class declaring the member, `on:lever.pressed`, `call:door.open`,
+ * `get:door.speed`; the member is found on the class of the node at the time it is run, an actor over the class for one
+ * */
+@final
+pub class ClassNodes {
+
+    // The program the nodes are declared in
+    let dmut _program: &BlueprintProgram;
+
+    // The properties, the signals and the slots of the built-in classes declared already, several of them having the same
+    let dmut _declared: [[c8] => ()] = copy [];
+
+    pub self (dmut program: &BlueprintProgram)
+        with _program = alias program
+    {}
+
+    /**
+     * Declare the nodes of every class, and those of the properties every node has
+     * */
+    pub fn addAll(mut self) {
+        for p in NodeSchema::transform() ~ NodeSchema::scenes() { self:.addProperty("node", "Node", p); }
+        for c in builtinClasses() {
+            for s in c.signals() if self:.isNew(f"signal/${s.name}") { self:.addSignal(c.name, c.label, s); }
+            for s in c.slots() if self:.isNew(f"slot/${s.name}") { self:.addSlot(c.name, c.label, s); }
+            for p in c.schema().properties if !NodeSchema::isShared(p.group) && self:.isNew(p.key()) {
+                self:.addProperty(c.name, c.label, p);
+            }
+        }
+
+        for c in actorClasses() {
+            let own = c.ownMembers();
+            for s in own.signals { self:.addSignal(c.name, c.label, s); }
+            for s in own.slots { self:.addSlot(c.name, c.label, s); }
+            for p in own.properties { self:.addProperty(c.name, c.label, p); }
+        }
+    }
+
+    /**
+     * @returns: true iif a member of a built-in class was not declared yet
+     * */
+    fn isNew(mut self, key: [c8])-> bool {
+        if self._declared[key].hasValue { return false; }
+
+        self._declared[key] = ();
+        true
+    }
+
+    /**
+     * Declare the event of a signal, and the node waiting for it, both naming the node emitting it
+     * */
+    fn addSignal(mut self, class_: [c8], label: [c8], s: SignalInfo) {
+        let from                        = BlueprintPin("from", "path");
+        let mut outputs: [BlueprintPin] = copy [BlueprintPin("then", "flow")];
+        for p in s.parts if ClassNodes::isPinned(p.kind) { outputs ~= [BlueprintPin(copy p.name, typeOfKind(p.kind))]; }
+
+        self._program:.addEvent(BlueprintKind(
+            f"${ClassNodes::ON}${class_}.${s.name}",
+            f"On ${s.name}",
+            category-> copy label,
+            color-> EVENT_COLOR,
+            inputs-> copy [from],
+            outputs-> outputs,
+            width-> 230.0f,
+        ));
+
+        let signal = copy s.name;
+        self._program:.addKind(
+            BlueprintKind(
+                f"${ClassNodes::WAIT}${class_}.${s.name}",
+                f"Wait for ${s.name}",
+                category-> copy label,
+                color-> EVENT_COLOR,
+                inputs-> copy [BlueprintPin("in", "flow"), from],
+                outputs-> outputs,
+            ),
+            copy |dmut call| => {
+                call:.waitFor(ClassNodes::signalKey(call.text("from"), signal));
+                call:.follow("then");
+            },
+        );
+    }
+
+    /**
+     * Declare the call of a slot, but for one taking what a blueprint does not hold
+     * */
+    fn addSlot(mut self, class_: [c8], label: [c8], s: SlotInfo) {
+        let parts                      = if let Ok(p) = s.parts { p } else { return; };
+        let mut inputs: [BlueprintPin] = copy [BlueprintPin("in", "flow"), BlueprintPin("node", "node")];
+        for p in parts {
+            if !ClassNodes::isPinned(p.kind) { return; }
+            inputs ~= [BlueprintPin(copy p.name, typeOfKind(p.kind))];
+        }
+
+        let slot                = copy s.name;
+        let taken: [SignalPart] = copy [SignalPart(name-> copy p.name, kind-> p.kind) for p in parts];
+        self._program:.addKind(
+            BlueprintKind(
+                f"call:${class_}.${s.name}",
+                f"Call ${s.name}",
+                category-> copy label,
+                color-> CALL_COLOR,
+                inputs-> inputs,
+                outputs-> copy [BlueprintPin("then", "flow")],
+            ),
+            copy |dmut call| => { callSlot(alias call, slot, taken); },
+        );
+    }
+
+    /**
+     * Declare the node reading a property, and the one setting it when it can be, but for one a blueprint does not hold
+     * */
+    fn addProperty(mut self, class_: [c8], label: [c8], p: &NodeProperty) {
+        if !ClassNodes::isPinned(p.kind) { return; }
+
+        let name  = copy p.name;
+        let title = if p.label.len == 0us { copy p.name } else { copy p.label };
+        let type  = if p.kind == PropertyKind::CHOICE { self:.choiceType(class_, p) } else { typeOfKind(p.kind) };
+        self._program:.addKind(
+            BlueprintKind(
+                f"get:${class_}.${name}",
+                f"Get ${title}",
+                category-> copy label,
+                color-> PROPERTY_COLOR,
+                inputs-> copy [BlueprintPin("node", "node")],
+                outputs-> copy [BlueprintPin("value", type)],
+            ),
+            copy |dmut call| => { getProperty(alias call, name); },
+        );
+        if !p.settable() { return; }
+
+        self._program:.addKind(
+            BlueprintKind(
+                f"set:${class_}.${name}",
+                f"Set ${title}",
+                category-> copy label,
+                color-> PROPERTY_COLOR,
+                inputs-> copy [
+                    BlueprintPin("in", "flow"),
+                    BlueprintPin("node", "node"),
+                    BlueprintPin("value", type, value-> typedValue(p)),
+                ],
+                outputs-> copy [BlueprintPin("then", "flow")],
+            ),
+            copy |dmut call| => { setProperty(alias call, name); },
+        );
+    }
+
+    /**
+     * Declare the type of a property of choices, a text entering it and it entering a text
+     * @returns: its name
+     * */
+    fn choiceType(mut self, class_: [c8], p: &NodeProperty)-> [c8] {
+        let type  = f"${class_}.${p.name}";
+        let names = copy [copy c.name for c in p.choices];
+        self._program:.addType(
+            BlueprintType(type, CHOICE_COLOR, editable-> true, choices-> names),
+            PropertyValue::text(if names.len != 0us { names[0] } else { "" }),
+            &anyText,
+        );
+        self._program:.convert(type, "text", &same);
+        self._program:.convert("text", type, &same);
+        type
+    }
+}
+
+/**
+ * The names of the nodes of the classes, and the values of their pins
+ * */
+@companion
+pub mod ClassNodes {
+
+    /**
+     * What the names of the kinds of the events and of the waits of a signal start with
+     * */
+    pub def ON   = "on:";
+    pub def WAIT = "wait:";
+
+    /**
+     * @returns: the name a blueprint waits for a signal of a node by
+     * @params:
+     *    - from: the path of the node, empty for the one the blueprint is run for
+     * */
+    pub fn signalKey(from: [c8], signal: [c8])-> [c8] {
+        f"${from}:${signal}"
+    }
+
+    /**
+     * @returns: true iif the pins hold the values of a kind
+     * */
+    pub fn isPinned(kind: PropertyKind)-> bool {
+        match kind {
+            PropertyKind::TEXTS | PropertyKind::ASSETS | PropertyKind::LAYERS | PropertyKind::LIST
+            | PropertyKind::STRUCTURE => { false }
+            _ => { true }
+        }
+    }
+
+    /**
+     * @returns: a value of a property, of a signal or of a slot as the pins hold it: a count is a number, a colour a
+     * vector, a choice and an asset a text
+     * @params:
+     *    - degrees: true for angles in radians, the pins holding degrees
+     * */
+    pub fn toPin(v: PropertyValue, degrees: bool = false)-> PropertyValue {
+        match v.kind {
+            PropertyKind::NUMBER => { PropertyValue::number(if degrees { degree(v.number) } else { v.number }) }
+            PropertyKind::VECTOR => { PropertyValue::vector(if degrees { v.vector * degree(1.0f) } else { v.vector }) }
+            PropertyKind::COLOR                        => { PropertyValue::vector(v.vector) }
+            PropertyKind::COUNT                        => { PropertyValue::number(cast!f32(v.bits)) }
+            PropertyKind::CHOICE | PropertyKind::ASSET => { PropertyValue::text(v.text) }
+            _                                          => { v }
+        }
+    }
+
+    /**
+     * @returns: the value of a kind a pin holds (see toPin)
+     * */
+    pub fn fromPin(v: PropertyValue, kind: PropertyKind, degrees: bool = false)-> PropertyValue {
+        match kind {
+            PropertyKind::NUMBER => { PropertyValue::number(if degrees { radian(v.number) } else { v.number }) }
+            PropertyKind::VECTOR => { PropertyValue::vector(if degrees { v.vector * radian(1.0f) } else { v.vector }) }
+            PropertyKind::COLOR  => { PropertyValue::color(v.vector) }
+            PropertyKind::COUNT => {
+                PropertyValue::count(if v.number > 0.0f { cast!u32(v.number + 0.5f) } else { 0u32 })
+            }
+            PropertyKind::CHOICE => { PropertyValue::choice(v.text) }
+            PropertyKind::ASSET  => { PropertyValue::asset(v.text) }
+            _                    => { v }
+        }
+    }
+}
+
+/**
+ * @returns: the value of a text typed in an input of choices, and a value entering another type as it is
+ * */
+fn anyText(text: [c8])-> (PropertyValue)? {
+    (PropertyValue::text(text))?
+}
+
+fn same(v: PropertyValue)-> PropertyValue {
+    v
+}
+
+/**
+ * @returns: the type of the pins holding the values of a kind
+ * */
+fn typeOfKind(kind: PropertyKind)-> [c8] {
+    match kind {
+        PropertyKind::NUMBER | PropertyKind::COUNT => { "number" }
+        PropertyKind::VECTOR | PropertyKind::COLOR => { "vector" }
+        PropertyKind::BOOL                         => { "flag" }
+        PropertyKind::NODE                         => { "node" }
+        _                                          => { "text" }
+    }
+}
+
+/**
+ * @returns: the default of a property as it is typed in a node, empty for the one of its type
+ * */
+fn typedValue(p: &NodeProperty)-> [c8] {
+    let v = ClassNodes::toPin(p.defaultValue, degrees-> p.degrees);
+    match v.kind {
+        PropertyKind::NUMBER => { f"${v.number}" }
+        PropertyKind::VECTOR => { f"${v.vector.x}, ${v.vector.y}, ${v.vector.z}" }
+        PropertyKind::BOOL   => { if v.flag { "true" } else { "false" } }
+        PropertyKind::STRING => { copy v.text }
+        _                    => { "" }
+    }
+}
+
+/*!
+ * ====================================================================================================
+ * ====================================================================================================
+ * =====================================          NODES          ======================================
+ * ====================================================================================================
+ * ====================================================================================================
+ */
+
+/**
+ * Call a slot of a node
+ * */
+fn callSlot(dmut call: &BlueprintCall, slot: [c8], parts: [SignalPart]) {
+    let dmut o = if let Ok(dmut o) = alias ActorOwner::of_(alias call) { alias o } else { return; };
+    let dmut n = if let Ok(dmut n) = alias ActorOwner::target(alias call) { alias n } else { return; };
+
+    let values = copy [ClassNodes::fromPin(call.value(p.name), p.kind) for p in parts];
+    if let Ok(c) = o:.classOf(n) {
+        if let Ok(s) = c.slotOf(alias n, slot) {
+            if s.call(values) {
+                call:.follow("then");
+                return;
+            }
+        }
+    }
+
+    call:.fail(f"${n.name.toStr()} has no slot '${slot}'");
+}
+
+/**
+ * Give the value of a property of a node
+ * */
+fn getProperty(dmut call: &BlueprintCall, name: [c8]) {
+    let dmut o = if let Ok(dmut o) = alias ActorOwner::of_(alias call) { alias o } else { return; };
+    let dmut n = if let Ok(dmut n) = alias ActorOwner::target(alias call) { alias n } else { return; };
+    if let Ok(p) = o:.propertyOf(n, name) {
+        call:.output("value", ClassNodes::toPin(p.get(alias n), degrees-> p.degrees));
+        return;
+    }
+
+    call:.fail(f"${n.name.toStr()} has no property '${name}'");
+}
+
+/**
+ * Give a value to a property of a node, the node failing when the property refuses it
+ * */
+fn setProperty(dmut call: &BlueprintCall, name: [c8]) {
+    let dmut o = if let Ok(dmut o) = alias ActorOwner::of_(alias call) { alias o } else { return; };
+    let dmut n = if let Ok(dmut n) = alias ActorOwner::target(alias call) { alias n } else { return; };
+    if let Ok(p) = o:.propertyOf(n, name) {
+        let v   = ClassNodes::fromPin(call.value("value"), p.kind, degrees-> p.degrees);
+        let why = p.check(n, v);
+        if why.len != 0us {
+            call:.fail(why);
+            return;
+        }
+
+        p.set(alias n, v);
+        call:.follow("then");
+        return;
+    }
+
+    call:.fail(f"${n.name.toStr()} has no property '${name}'");
+}
