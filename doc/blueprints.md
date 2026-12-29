@@ -57,11 +57,10 @@ run stopped by an error starts nothing any more.
 ## Machines of states
 
 The pins of a kind are the same for all its nodes, and a state has any number of transitions: they are arrows, each holding
-the graph of its condition. `BlueprintStates` gives a library the kinds of a machine:
+the graph of its condition. A program declares the kinds of a machine (`BlueprintStates`) with the names of its types:
 
 ```
-library:.addType(BlueprintStates::nameType());
-for k in BlueprintStates::kinds("flag", "number") { library:.addKind(k); }
+program:.addStates("flow", "flag", "number");
 ```
 
 | Node | What it is |
@@ -82,7 +81,25 @@ the name of the graph its nodes hold (`inner`), and the graphs they can be in (`
 is `single` is put in its graph as it is made, and is missed when it is removed. `problems` tells an entry leading nowhere and
 the states without a name or sharing one.
 
-No kind of blueprints of Balder has states yet, and `BlueprintRun` does not run them.
+A `BlueprintMachine` takes a run from a state to another, the owner advancing it at each tick, between the update of the run
+and the events of the tick:
+
+```
+let dmut machine = copy BlueprintMachine(alias run, plan);   // plan.isMachine
+run:.update(seconds);
+machine:.advance();
+run:.start("tick");
+```
+
+- **The events** started and the signals received are those of the graph of the state it is in. *On enter* and *On leave* are
+  started by the machine. What still waits in a state, a delay for one, is dropped as it is left, *On leave* being run up to
+  the first node that waits.
+- **The conditions** are read at each step, from the one after the state is entered: a transition is taken at most, the one
+  of the lowest `order` among those that are true, then the first made. *Time in the state* gives the seconds since it was
+  entered. A condition only reads values: what a signal says is kept in a variable by the graph of the state.
+- **Any state** does not lead to the state the machine is in, which would be entered again at each step.
+- **The variables** are those of the run, shared by the states and the conditions. One read before it is set stops the
+  machine, so the first state sets them as it is entered.
 
 ## Watching a run
 
@@ -94,7 +111,7 @@ nothing. A run without a trace, as those of a game exported, keeps nothing.
 
 ## The logic of a node
 
-Any node of a scene takes a blueprint of the kind `actor`: its property *Blueprint*, in the group *Logic* of the inspector,
+Any node of a scene takes a blueprint of the kind `actor`, or `behaviour` (below): its property *Blueprint*, in the group *Logic* of the inspector,
 names the `.blueprint` file (`blueprint: "res:/door.blueprint";` in the scene file). The game runs it from the first tick the
 node is played until it leaves the scene, before the nodes are ticked (`SceneLogic`); the nodes sharing a file have a run and
 variables each. In the editor, *New blueprint ▸ Actor logic* makes one, and it is run in Play from its saved file.
@@ -119,6 +136,14 @@ actors of the game, without more code:
 A member the node does not have, a value its property refuses or a node gone from the scene stops the blueprint, the log
 telling the node and why. A signal that cannot be listened to is a warning. Nodes missing after a member is renamed in the
 code are told when the file is opened.
+
+### Behaviours
+
+A blueprint of the kind `behaviour` (*New blueprint ▸ Behaviour*) is a machine of states run for a node, set in the same
+property: what a character does in each state, and what makes it go to another one. It has the same nodes, in the graphs of
+its states, *On enter* taking the place of *On begin* (`behaviourProgram`). *Distance* gives the one between two nodes of the
+scene, the node itself when nothing is linked. At each tick the signals and the actions are received, then the state changes,
+then *On tick* is started in the state it is in. There are no behaviour trees yet.
 
 In the editor the tab of the blueprint shows what it does while the scene is played, and its breakpoints pause the game
 (`SceneLogic.setTraced`, `setBreaks` and `goOn`, see *The blueprints watched* in `doc/editor.md`).
