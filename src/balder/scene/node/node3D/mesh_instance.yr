@@ -2,15 +2,16 @@ in mesh_instance;
 
 use balder::core::error;
 use balder::math::{bounds, matrix, vector};
-use balder::scene::animation::{clip, joint_pose, player, skeleton};
-use balder::scene::asset::{assets, material_asset, mesh_asset};
+use balder::scene::animation::{clip, joint_pose, player, skeleton, state_machine};
+use balder::scene::animation::machine::machine_state;
+use balder::scene::asset::{assets, machine_asset, material_asset, mesh_asset};
 use balder::scene::node::node3D::marker;
 use balder::scene::node::node3D::visual::{indexed_mesh, primitive};
 use balder::scene::node::node3D::visual::material::maps;
 use balder::scene::physics;
 use balder::scene::physics::convex_decomposition;
 use balder::scene::property::{group, kind, name_source, node_schema, range, typed_property};
-use balder::utils::log;
+use balder::utils::{log, path};
 
 use std::time;
 
@@ -35,6 +36,13 @@ use std::time;
  * let dmut knight = copy MeshInstance3D::fromFile("knight", alias root, "res:/models/knight.glb");
  * knight.startClip = "Idle";
  * knight:.play("Attack", looping-> false, fade-> 0.1f);
+ * ```
+ * Or it runs a state machine, a .blueprint file of the kind `animation` (see machine), which goes from a clip to another one
+ * and blends them by the parameters the game sets:
+ * ```
+ * knight.machine = "res:/models/knight/moves.blueprint";
+ * knight:.setNumber("speed", 2.5f);
+ * knight:.setTrigger("jump");
  * ```
  * A mesh whose player was never asked for, without a clip to start with, is not ticked: an actor may pose it by itself
  * (see pose). A class over it overriding onTick calls the one of the mesh for its clips to go on.
@@ -69,6 +77,12 @@ pub class MeshInstance3D over Node3D {
     let mut _clipFiles: [[c8]] = [];
     let mut _startClip: [c8]   = "";
     let mut _clipSpeed: f32    = 1.0f;
+
+    // The project path of the state machine the mesh runs instead of the clip it starts with, empty for none, and what its file
+    // said as it was built last with the clips of the mesh, none when it could not be
+    let mut _machinePath: [c8]                  = "";
+    let mut _machineAsset: (&MachineAsset)?     = none;
+    let mut _machine: (&AnimationStateMachine)? = none;
 
     // The player of the skeleton of a skinned mesh, none until a clip is played or it is asked for
     let dmut _animation: (&AnimationPlayer)? = none;
@@ -132,7 +146,9 @@ pub class MeshInstance3D over Node3D {
         self.forcedLod = other._forcedLod;
         self._clipFiles = other._clipFiles;
         self._clipSpeed = other._clipSpeed;
-        self.startClip = other._startClip;
+        self._startClip = other._startClip;
+        self._machinePath = other._machinePath;
+        self:.start();
     }
 
     /*!
@@ -522,6 +538,103 @@ pub class MeshInstance3D over Node3D {
     }
 
     /**
+     * @returns: the project path of the state machine the mesh runs, empty for none
+     * */
+    @field
+    pub fn machine(self)-> [c8] {
+        self._machinePath
+    }
+
+    /**
+     * Run a state machine from its first state, instead of the clip the mesh starts with; one that cannot be, its file being
+     * incomplete or naming a clip the mesh does not have, is kept and logged, the mesh starting with its clip
+     * @params:
+     *    - path: the project path of the .blueprint file, of the kind `animation`, empty for none
+     * */
+    @field
+    pub fn machine(mut self, path: [c8]) {
+        self._machinePath = path;
+        self:.start();
+    }
+
+    /**
+     * Go back to the state machine of the mesh, from its first state, after a clip played in its place (see play)
+     * @params:
+     *    - fade: the time of the cross-fade, in seconds
+     * @returns: false when the mesh has none that can be run
+     * */
+    pub fn playMachine(mut self, fade: f32 = 0.0f)-> bool {
+        if let Ok(m) = self._machine {
+            if let Ok(dmut a) = alias self:.animation() {
+                a:.playMachine(m, fade-> fade);
+                self:.pose(a.poses);
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /**
+     * @returns: what the file of the state machine of the mesh said as it was read, none when the mesh runs none
+     * */
+    @field
+    pub fn machineAsset(self)-> (&MachineAsset)? {
+        self._machineAsset
+    }
+
+    /**
+     * @returns: the state its state machine is in, none while the mesh does not run it
+     * */
+    @field
+    pub fn machineState(self)-> (MachineState)? {
+        let m = if let Ok(m) = self._machineAsset { m } else { return none; };
+        if let Ok(a) = self._animation { if let Ok(s) = a.layers[0us].state { return m.find(s.name); } }
+        none
+    }
+
+    /**
+     * Read the file of the state machine again, it having changed: the mesh goes on in the state of the same name, or from the
+     * first one, with its parameters
+     * */
+    pub fn reloadMachine(mut self) {
+        let was = self.machineState;
+        self:.start();
+        if let Ok(s) = was {
+            if let Ok(dmut a) = alias self._animation {
+                {
+                    if self.machineState.hasValue { a:.enterState(s.name); }
+                } catch {
+                    _: &BalderError => {} // the state is gone
+                }
+            }
+        }
+
+        self:.poseAnimation();
+    }
+
+    /**
+     * Set a number the animation follows (see AnimationParameters), nothing being done for a rigid mesh
+     * */
+    pub fn setNumber(mut self, name: [c8], value: f32) {
+        if let Ok(dmut a) = alias self:.animation() { a:.parameters():.value(name, value); }
+    }
+
+    /**
+     * Set a flag the animation follows
+     * */
+    pub fn setFlag(mut self, name: [c8], value: bool) {
+        if let Ok(dmut a) = alias self:.animation() { a:.parameters():.flag(name, value); }
+    }
+
+    /**
+     * Set a trigger of the animation, until a transition consumes it
+     * */
+    pub fn setTrigger(mut self, name: [c8]) {
+        if let Ok(dmut a) = alias self:.animation() { a:.parameters():.trigger(name); }
+    }
+
+    /**
      * @returns: how fast the mesh plays its clips, 1 for their own speed
      * */
     @field
@@ -538,10 +651,24 @@ pub class MeshInstance3D over Node3D {
     }
 
     /**
-     * Play the clip the mesh starts with, or stop its first layer when it has none
+     * Run the state machine of the mesh, or play the clip it starts with, or stop its first layer when it has neither
      * */
     fn start(mut self) {
+        self._machine = none;
+        self._machineAsset = none;
         if !self._mesh.skeleton.hasValue { return; }
+        if self._machinePath.len != 0us {
+            {
+                let asset = Assets::machine(self._machinePath);
+                self._machine = (asset.build(self.clips()))?;
+                self._machineAsset = (asset)?;
+            } catch {
+                err => { log::error #("MeshInstance3D", f"${self.name.file()} does not run its state machine:", err); }
+            }
+
+            if self:.playMachine() { return; }
+        }
+
         if self._startClip.len == 0us {
             if let Ok(dmut a) = alias self._animation { a:.stop(); }
             self:.poseAnimation();
@@ -776,7 +903,7 @@ pub mod MeshInstance3D {
     /**
      * @returns: the schema of the meshes: the mesh drawn (required), the materials of its parts, whether the levels of
      * detail of a model file are built, whether the parts cast shadows, then for a skinned mesh the files of its other
-     * clips, the clip it starts with and the speed it plays them at, all changed on a node created
+     * clips, the clip it starts with, the state machine it runs instead and the speed it plays them at, all changed on a node created
      * */
     pub fn schema()-> &NodeSchema {
         copy NodeSchema(
@@ -842,6 +969,18 @@ pub mod MeshInstance3D {
                     label-> "Starts with",
                     group-> ANIMATION,
                     names-> (NameSource())?,
+                    suits-> (|m| => m.skeleton().hasValue)?,
+                ),
+                copy Property!{&MeshInstance3D, [c8]} (
+                    "machine",
+                    "",
+                    |dmut m| => m.machine,
+                    set-> (|dmut m, p| => MeshInstance3D::changeMachine(alias m, p))?,
+                    check-> (|_, p| => MeshInstance3D::machineError(p))?,
+                    kind-> PropertyKind::ASSET,
+                    asset-> "blueprint",
+                    label-> "State machine",
+                    group-> ANIMATION,
                     suits-> (|m| => m.skeleton().hasValue)?,
                 ),
                 copy Property!{&MeshInstance3D, f32} (
@@ -913,6 +1052,48 @@ pub mod MeshInstance3D {
      * */
     pub fn changeStartClip(dmut m: &MeshInstance3D, name: [c8]) {
         if name != m.startClip { m.startClip = name; }
+    }
+
+    /**
+     * Run a state machine, nothing being done when the mesh has it already: it goes on
+     * */
+    pub fn changeMachine(dmut m: &MeshInstance3D, path: [c8]) {
+        if path != m.machine { m.machine = path; }
+    }
+
+    /**
+     * Read again the state machine of a file for the mesh nodes under a node running it, the node itself included (see
+     * MeshInstance3D.reloadMachine)
+     * @params:
+     *    - path: the path of the file, qualified (res:/…), forgotten by the assets first (see Assets::forget)
+     * @returns: the number of nodes running it
+     * */
+    pub fn reloadMachines(dmut node: &Node, path: [c8])-> usize {
+        let mut count = 0us;
+        if let dmut m: &MeshInstance3D = alias node {
+            if m.machine.len != 0us && qualifiedPath(m.machine) == path {
+                m:.reloadMachine();
+                count += 1us;
+            }
+        }
+
+        for dmut c in alias node:.getChildrenInOrder() { count += MeshInstance3D::reloadMachines(alias c, path); }
+        count
+    }
+
+    /**
+     * @returns: why the file of a path is not a state machine, empty when it is one or no path is given; one that is not
+     * complete is one
+     * */
+    pub fn machineError(path: [c8])-> [c8] {
+        if path == "" { return ""; }
+        {
+            Assets::machine(path);
+        } catch {
+            err: &BalderError => { return err.msg; }
+        }
+
+        ""
     }
 
     /**
