@@ -2,7 +2,8 @@ in scene_flow;
 
 use balder::core::error;
 use balder::core::application::window;
-use balder::game::{project, requests, scene_loading};
+use balder::game::{project, requests, scene_loading, user_files};
+use balder::game::saves::{save_slots, saved_game, scene_states};
 use balder::game::scene_flow::{flow_step, scene_building};
 use balder::interface::widget::range::progress;
 use balder::scene;
@@ -30,6 +31,9 @@ pub mod ::scene_building;
  * nodes are built at once.
  *
  * The nodes under the root of the scene marked persistent stay (see SceneBuilding::keep).
+ *
+ * What the actors mark as saved is kept as a scene is left, and given back as it is entered again (see SceneStates); a game
+ * saved holds it for every scene, and a game loaded enters the scene it was saved in (see saveGame, loadGame).
  * @example:
  * ```
  * let dmut flow = copy SceneFlow(alias window, alias scene, project);
@@ -64,6 +68,17 @@ pub class SceneFlow {
 
     // The scenes added, their names being those of the nodes holding them
     let mut _parts: [[c8]] = [];
+
+    // What changed in the scenes played, and the nodes of the scene being built, as its file describes them
+    let dmut _states: &SceneStates        = copy SceneStates();
+    let mut _described: [NodeDescription] = [];
+
+    // The slot the game asked to save in, and when it was saved last
+    let mut _slot: ([c8])?       = none;
+    let mut _savedAt: (Instant)? = none;
+
+    // The game loaded, until its scene is played
+    let mut _loaded: (SavedGame)? = none;
 
     // What the last step has to tell: the scene played or added, or why one is not
     let mut _message: [c8] = "";
@@ -101,7 +116,7 @@ pub class SceneFlow {
      * */
     @field
     pub fn isChanging(self)-> bool {
-        if asksScene() { return true; }
+        if asksScene() || asksLoad() { return true; }
         if let Ok(l) = self._loading && !l.added { return true; }
         if let Ok(b) = self._building && !b.added { return true; }
         for w in self._waiting if !w.added { return true; }
@@ -117,6 +132,17 @@ pub class SceneFlow {
      */
 
     /**
+     * Tell that a scene of the project is played already, its nodes built by something else (the play mode of the editor),
+     * so that what changes in it is kept
+     * @params:
+     *    - name: the name of the scene in the project
+     *    - nodes: its nodes, as they were when it started
+     * */
+    pub fn adopt(mut self, name: [c8], nodes: [NodeDescription]) {
+        self._states:.entered(name, nodes, false);
+    }
+
+    /**
      * Load a scene of the project to play it in place of the one played, the scenes being loaded given up (see changeScene)
      * @returns: false when the project has no scene of that name, the one played staying
      * */
@@ -127,6 +153,7 @@ pub class SceneFlow {
         };
 
         self:.giveUp();
+        self._loaded = none;
         self:.showScreen();
         self:.load(name, path, false);
         true
@@ -164,6 +191,7 @@ pub class SceneFlow {
 
         let dmut root = alias self._scene:.getRootNode();
         if let Ok(dmut n) = alias root:.getChilds()[name] {
+            self._states:.leave(alias root, name);
             self._window:.lockFrame();
             n:.dispose();
             self._window:.unlockFrame();
@@ -183,13 +211,26 @@ pub class SceneFlow {
 
         self._abandoned = alias left;
 
+        self._states:.follow();
+        for t in takeForgetRequests() { self._states:.forget(t); }
+        if let Ok(slot) = takeSaveRequest() { self._slot = slot?; }
+
+        // the scene is saved before another one takes its place
         let mut known = true;
-        if let Ok(name) = takeSceneRequest() { known = self:.change(name); }
+        let asked     = takeSceneRequest();
+        if let Ok(slot) = takeLoadRequest() {
+            self:.save(now-> true);
+            known = self:.open(slot);
+        } else if let Ok(name) = asked {
+            self:.save(now-> true);
+            known = self:.change(name);
+        }
+
         for r in takePartRequests() {
             if r._1 { known = self:.add(r._0) && known; } else { self:.remove(r._0); }
         }
 
-        if !known { return FlowStep::FAILED; }
+        if !known || !self:.save(now-> false) { return FlowStep::FAILED; }
         if self._building.hasValue { return self:.build(); }
         self:.read()
     }
@@ -206,9 +247,12 @@ pub class SceneFlow {
     }
 
     /**
-     * Give up the scenes being loaded, and wait for their threads, the nodes of the scene staying as they are
+     * Give up the scenes being loaded, and wait for their threads, the nodes of the scene staying as they are, the save the
+     * game asked for being made
      * */
     pub fn cancel(mut self) {
+        if let Ok(slot) = takeSaveRequest() { self._slot = slot?; }
+        self:.save(now-> true);
         self:.giveUp();
         self:.hideScreen();
         for dmut a in alias self._abandoned { a:.join(); }
@@ -222,6 +266,76 @@ pub class SceneFlow {
      * ====================================================================================================
      * ====================================================================================================
      */
+
+    /**
+     * Save the game in the slot it asked for, once its scene is played, the saves being a second apart (see saveGame)
+     * @params:
+     *    - now: true to save without waiting for this second, the scene being about to be left
+     * @returns: false when the game cannot be saved, told by message
+     * */
+    fn save(mut self, now: bool)-> bool {
+        let slot = if let Ok(s) = self._slot { s } else { return true; };
+        if let Ok(b) = self._building && !b.added { return true; }
+        if let Ok(at) = self._savedAt && (!now && (Instant::now() - at).allMillis < SceneFlow::SAVES_APART) {
+            return true;
+        }
+
+        self._slot = none;
+        if !SaveSlots::isSlot(slot) {
+            self._message = f"The game is not saved: '${slot}' cannot name a save";
+            return false;
+        }
+
+        if self._states.played.len == 0us {
+            self._message = "The game is not saved: the scene played is none of the project";
+            return false;
+        }
+
+        let mut game = self._states.saved(alias self._scene:.getRootNode());
+        game.added = self._parts;
+        writeUserFile(SaveSlots::fileOf(slot), game.toConfig());
+        self._savedAt = Instant::now()?;
+        true
+    }
+
+    /**
+     * Load the game saved in a slot, the one played going on until its scene is read
+     * @returns: false when it cannot be, told by message, the game played going on
+     * */
+    fn open(mut self, slot: [c8])-> bool {
+        {
+            let game = SaveSlots::read(slot);
+            if let Ok(g) = game {
+                if !self:.change(g.scene) { return false; }
+                self._loaded = g?;
+                return true;
+            }
+
+            self._message = f"There is no save '${slot}'";
+        } catch {
+            err: &BalderError => { self._message = f"The save '${slot}' cannot be loaded: ${err.msg}"; }
+        }
+
+        false
+    }
+
+    /**
+     * Keep what changed in the scenes played, or drop it for what a game loaded holds, the scene about to be replaced
+     * */
+    fn leaveScenes(mut self) {
+        let dmut root = alias self._scene:.getRootNode();
+        let game      = if let Ok(g) = self._loaded { g } else {
+            self._states:.leaveAll(alias root);
+            return;
+        };
+
+        // the nodes kept by the change of scene are those of the save
+        for dmut c in alias root:.getChildrenInOrder() {
+            if let dmut n: &Node3D = alias c { n.persistent = false; }
+        }
+
+        self._states:.restore(game);
+    }
 
     /**
      * Read the files of a scene in the background, once those before it are built
@@ -261,9 +375,20 @@ pub class SceneFlow {
         };
 
         // the scenes added go with the scene played, those asked for since being the ones waiting
-        if !l.added { self._parts = copy [w.name for w in self._waiting]; }
+        if !l.added {
+            self._parts = copy [w.name for w in self._waiting];
+            self:.leaveScenes();
+        }
+
+        self._described = description.nodes;
+        let nodes = self._states:.enter(l.name, description.nodes, self._project, l.added);
         self._window:.lockFrame();
-        let dmut b = copy SceneBuilding(alias self._scene, l.name, description, l.added);
+        let dmut b = copy SceneBuilding(
+            alias self._scene,
+            l.name,
+            copy SceneDescription(nodes, materials-> description.materials),
+            l.added,
+        );
         self._window:.unlockFrame();
         self._building = (alias b)?;
         self:.build()
@@ -298,7 +423,13 @@ pub class SceneFlow {
         }
 
         self._building = none;
-        if !b.added { self:.hideScreen(); }
+        self._states:.entered(b.name, self._described, b.added);
+        if !b.added {
+            if let Ok(g) = self._loaded { for a in g.added { self:.add(a); } }
+            self._loaded = none;
+            self:.hideScreen();
+        }
+
         self._message = if b.added { f"Added the scene '${b.name}'" } else { f"Playing the scene '${b.name}'" };
         self:.next();
         if b.added { FlowStep::ADDED } else { FlowStep::CHANGED }
@@ -404,6 +535,11 @@ pub mod SceneFlow {
      * How long an update builds nodes for, in milliseconds, the node started being finished
      * */
     pub def SLICE = 8u64;
+
+    /**
+     * How long two saves are apart at least, in milliseconds
+     * */
+    pub def SAVES_APART = 1000u64;
 
     /**
      * @returns: the message of a scene the project does not have, naming the scenes it has
