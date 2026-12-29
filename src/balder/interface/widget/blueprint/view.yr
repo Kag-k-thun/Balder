@@ -1,11 +1,11 @@
 in view;
 
-use balder::blueprint::{graph, kind, link, pin, pin_ref, state};
+use balder::blueprint::{change, graph, kind, link, pin, pin_ref, shape, state};
 use balder::core::dispose;
 use balder::core::application::signal;
 use balder::interface::loader::registry::schema;
 use balder::interface::widget::{box, layout};
-use balder::interface::widget::blueprint::{frame, geometry, input, marks, palette, shapes, text};
+use balder::interface::widget::blueprint::{arrow, frame, geometry, input, marks, palette, shapes, text};
 use balder::math::vector;
 use balder::utils::log;
 
@@ -43,7 +43,8 @@ enum BlueprintDrag: u8
 | PAN     = 1
 | NODES   = 2
 | LINK    = 3
-| MARQUEE = 4;
+| MARQUEE = 4
+| ARROW   = 5;
 
 // What the field is over
 enum BlueprintField: u8
@@ -68,6 +69,12 @@ enum BlueprintField: u8
  *   a double click on an empty place
  * - the value of an input that is not linked is typed in its field, or changed by a click when it is a choice
  *
+ * The canvas shows a graph at a time. A double click on a state or on a transition, or Enter, shows the graph it holds, and a
+ * click on the path written at its top left corner, or Page Up, goes back out of it. In a machine of states:
+ *
+ * - a transition is dragged from the handle in the title of a state to another state, or to an empty place to add one
+ * - a transition pressed is selected, and dragged by its closest end to another state
+ *
  * Delete removes what is selected, Ctrl+Z and Ctrl+Y undo and redo, Ctrl+C, Ctrl+X, Ctrl+V and Ctrl+D copy, cut, paste and
  * duplicate, Ctrl+A selects every node, Home shows them all and Escape gives a drag up. The code can keep the history itself
  * (see setHistory).
@@ -78,7 +85,8 @@ enum BlueprintField: u8
  * The parts are `::grid` (the colour of its lines), `::node`, in the states `:selected`, `:error` (an input that must be
  * linked is not, or the run stopped at it), `:ran`, `:waiting` and `:held`, its `::breakpoint` (a colour), `::value` (the
  * value of a link), its `::title`, `::pin` (the name of a pin) and `::field`, `::marquee`, `::hint` (why a link is refused),
- * `::palette` and its `::entry`, in the state `:selected`. The fields are input texts of the classes `blueprint-edit` and
+ * `::palette` and its `::entry`, in the state `:selected`, `::arrow`, a colour, that of the transitions, in the states of the
+ * nodes, and `::path`, the graphs holding the one shown, in the state `:selected` for this one. The fields are input texts of the classes `blueprint-edit` and
  * `blueprint-search`.
  * @example:
  * ```
@@ -89,6 +97,13 @@ pub class BlueprintView over Layout {
 
     // The blueprint edited
     let dmut _graph: (&Blueprint)? = none;
+
+    // The node whose graph is shown, 0 for the main one, and the blueprint as it was last shown
+    let mut _within: u32           = 0u32;
+    let mut _shown: BlueprintState = BlueprintState();
+
+    // Where the canvas was left in the graphs shown before, by the nodes holding them
+    let dmut _views: [u32 => (vec2, f32)] = copy [];
 
     // The place of the origin of the canvas in the widget, in pixels, and the zoom
     let mut _origin: vec2 = makeVec2(40.0f, 40.0f);
@@ -130,6 +145,13 @@ pub class BlueprintView over Layout {
         // The values of the links, those left over hidden
         let dmut _values: [&BlueprintText] = [];
 
+        // The path to the graph shown, and the nodes whose graphs it names
+        let dmut _path: [&BlueprintText] = [];
+        let mut _pathIds: [u32]          = [];
+
+        // The colours of the transitions: none, then in the states of a node
+        let mut _arrowColors: [([c8], vec4)] = [];
+
         let dmut _marquee: &Box;
         let dmut _hint: &BlueprintText;
         let dmut _palette: &BlueprintPalette;
@@ -161,6 +183,14 @@ pub class BlueprintView over Layout {
 
         // The link under the cursor
         let mut _hovered: (BlueprintLink)? = none;
+
+        // The transition dragged, 0 for a new one, the state at its other end, and true when it leaves this state
+        let mut _arrow: u32        = 0u32;
+        let mut _arrowState: u32   = 0u32;
+        let mut _arrowLeaves: bool = true;
+
+        // The transition under the cursor, 0 for none
+        let mut _hoveredArrow: u32 = 0u32;
     }
 
     prot { // field
@@ -172,6 +202,9 @@ pub class BlueprintView over Layout {
         // Where the node chosen is added, and the pin it is linked to
         let mut _addAt: vec2                 = vec2();
         let mut _addFrom: (BlueprintPinRef)? = none;
+
+        // The state a transition goes from to the one chosen, 0 for none
+        let mut _addArrow: u32 = 0u32;
 
         // The rectangles of the field and of the palette, in pixels
         let mut _fieldPos: vec2   = vec2();
@@ -228,6 +261,7 @@ pub class BlueprintView over Layout {
         self._selectedLink = none;
         self._toShow = true;
         self._toReveal = none;
+        self:.forgetGraphs();
         for dmut f in alias self._frames { f:.dispose(); }
         self._frames = [];
         self:.refresh();
@@ -247,6 +281,7 @@ pub class BlueprintView over Layout {
         self._hovered = none;
         self._copied = BlueprintState();
         self._toReveal = none;
+        self:.forgetGraphs();
         for dmut f in alias self._frames { f:.dispose(); }
         self._frames = [];
         self:.refresh();
@@ -280,14 +315,91 @@ pub class BlueprintView over Layout {
     }
 
     /**
-     * Show the blueprint again, changed by the code
+     * Show the main graph next, where the canvas was in the others being forgotten
+     * */
+    fn forgetGraphs(mut self) {
+        self._within = 0u32;
+        self._views = copy [];
+        self._shown = self.state();
+    }
+
+    /**
+     * @returns: the node whose graph is shown, 0 for the main one
+     * */
+    pub fn getWithin(self)-> u32 {
+        self._within
+    }
+
+    /**
+     * Show the graph a node holds, where the canvas was left in it
+     * @params:
+     *    - id: the node, 0 for the main graph; one that holds none changes nothing
+     * */
+    pub fn enter(mut self, id: u32) {
+        if id == self._within || !self.holdsGraph(id) { return; }
+
+        self:.endEdit();
+        self:.showGraph(id);
+        self:.select([]);
+        self:.refresh();
+    }
+
+    /**
+     * Show the graph holding the node whose graph is shown, this node being selected
+     * */
+    pub fn leave(mut self) {
+        let from = self._within;
+        if from == 0u32 { return; }
+
+        if let Ok(g) = self._graph { if let Ok(n) = g.nodeOf(from) { self:.enter(n.within); } }
+        self:.select(copy [from]);
+    }
+
+    /**
+     * Take the graph of a node as the one shown, to be refreshed
+     * */
+    fn showGraph(mut self, id: u32) {
+        self._views[self._within] = (self._origin, self._zoom);
+        self._within = id;
+        self._hoveredArrow = 0u32;
+        if let Ok(v) = self._views[id] {
+            self._toShow = false;
+            self:.setZoom(v._1);
+            self._origin = v._0;
+        } else {
+            self._toShow = true;
+        }
+    }
+
+    /**
+     * @returns: true iif a node holds a graph, 0 standing for the blueprint
+     * */
+    fn holdsGraph(self, id: u32)-> bool {
+        if id == 0u32 { return true; }
+        if let Ok(g) = self._graph { g.innerOf(id) != "" } else { false }
+    }
+
+    /**
+     * Show the blueprint again, changed by the code, in the graph that changed
      * */
     pub fn refresh(mut self) {
+        let now = self.state();
+        if let Ok(place) = placeOfChange(self._shown, now) {
+            let to = if self.holdsGraph(place) { place } else { 0u32 };
+            if to != self._within { self:.showGraph(to); }
+        }
+
+        self._shown = now;
+        if !self.holdsGraph(self._within) { self:.showGraph(0u32); }
         if let Ok(dmut g) = alias self._graph {
             let mut ids: [u32]               = [];
             let dmut kept: [&BlueprintFrame] = [];
             for dmut f in alias self._frames {
-                let same = if let Ok(n) = g.nodeOf(f.node) { n.kind == f.kind.name } else { false };
+                let same = if let Ok(n) = g.nodeOf(f.node) {
+                    n.kind == f.kind.name && n.within == self._within
+                } else {
+                    false
+                };
                 if same {
                     ids ~= [f.node];
                     kept ~= [alias f];
@@ -296,7 +408,7 @@ pub class BlueprintView over Layout {
                 }
             }
 
-            for n in g.nodes() if !Blueprint::isIn(n.id, ids) {
+            for n in g.nodesIn(self._within) if n.from == 0u32 && !Blueprint::isIn(n.id, ids) {
                 if let Ok(k) = g.kindOf(n.id) {
                     let dmut f = copy BlueprintFrame(alias self._manager, n.id, k, g.library());
                     kept ~= [alias f];
@@ -311,7 +423,7 @@ pub class BlueprintView over Layout {
             for dmut f in alias self._frames { f:.read(g); }
 
             let mut selected: [u32] = [];
-            for s in self._selected if g.nodeOf(s).hasValue { selected ~= [s]; }
+            for s in self._selected { if let Ok(n) = g.nodeOf(s) { if n.within == self._within { selected ~= [s]; } } }
             self._selected = selected;
 
             let mut linked = false;
@@ -411,7 +523,7 @@ pub class BlueprintView over Layout {
             if let Ok(l) = self._selectedLink {
                 g:.disconnect(l);
             } else if self._selected.len != 0us {
-                for id in self._selected { g:.removeNode(id); }
+                for id in self._selected if !self.isSingle(id) { g:.removeNode(id); }
             } else {
                 return;
             }
@@ -419,6 +531,14 @@ pub class BlueprintView over Layout {
 
         self:.changed(before);
         self:.select([]);
+    }
+
+    /**
+     * @returns: true iif a graph needs a node and has a single one, neither removed nor copied by the user
+     * */
+    fn isSingle(self, id: u32)-> bool {
+        if let Ok(g) = self._graph { if let Ok(k) = g.kindOf(id) { return k.single; } }
+        false
     }
 
     /**
@@ -439,12 +559,12 @@ pub class BlueprintView over Layout {
         let mut ids: [u32] = [];
         if let Ok(dmut g) = alias self._graph {
             {
-                ids = g:.insert(self._copied, by);
+                ids = g:.insert(self._copied, by, within-> self._within);
             } catch {
                 err => { log::error #("Blueprint", "Failed to paste the nodes", err); }
             }
 
-            self._copied = g.extract(ids);
+            if ids.len != 0us { self._copied = g.extract(ids); }
         }
 
         self:.changed(before);
@@ -494,7 +614,9 @@ pub class BlueprintView over Layout {
     }
 
     /**
-     * Select a node, the canvas moved for it to be in its middle, once it has a size
+     * Select a node, the graph it is in being shown and the canvas moved for it to be in its middle, once it has a size
+     * @params:
+     *    - id: the node, 0 to show the main graph alone
      * */
     pub fn reveal(mut self, id: u32) {
         if self._absoluteSize.x <= 0.0f {
@@ -502,7 +624,14 @@ pub class BlueprintView over Layout {
             return;
         }
 
+        if let Ok(g) = self._graph { if let Ok(n) = g.nodeOf(id) { self:.enter(n.within); } }
+        if id == 0u32 {
+            self:.enter(0u32);
+            return;
+        }
+
         let mut middle: (vec2)? = none;
+        for a in self.arrows() if a.id == id { middle = (self.toCanvas(BlueprintArrow::middleOf(a)))?; }
         for f in self._frames if f.node == id {
             if let Ok(g) = self._graph {
                 if let Ok(n) = g.nodeOf(id) { middle = (n.pos + BlueprintGeometry::sizeOf(f.kind) * 0.5f)?; }
@@ -555,6 +684,7 @@ pub class BlueprintView over Layout {
         let dmut res: [&Widget] = [];
         for dmut f in alias self._frames { res ~= [alias f]; }
         for dmut v in alias self._values { res ~= [alias v]; }
+        for dmut p in alias self._path { res ~= [alias p]; }
         res ~= [alias self._marquee];
         res ~= [alias self._hint];
         res ~= [alias self._palette];
@@ -578,6 +708,7 @@ pub class BlueprintView over Layout {
         for dmut f in alias self._frames { f:.show(); }
         self:.drawBack();
         self:.placeValues();
+        self:.placePath();
     }
 
     over onHide(mut self) {
@@ -585,6 +716,7 @@ pub class BlueprintView over Layout {
         self:.closeField();
         for dmut f in alias self._frames { f:.hide(); }
         for dmut v in alias self._values { v:.hide(); }
+        for dmut p in alias self._path { p:.hide(); }
         if let Ok(dmut b) = alias self._back { b:.hide(); }
         if let Ok(dmut f) = alias self._front { f:.hide(); }
     }
@@ -623,7 +755,10 @@ pub class BlueprintView over Layout {
         let path = self.getStylePath(), current = self._currentStyle, zoom = self._zoom;
         let manager          = self._manager:.getStyleManager();
         let mut wrong: [u32] = [];
-        if let Ok(g) = self._graph { for p in g.problems() { wrong ~= [p.node]; } }
+        if let Ok(g) = self._graph {
+            // a node holding what is wrong is shown wrong too
+            for p in g.problems() { wrong = wrong ~ [p.node] ~ g.ownersOf(p.node); }
+        }
         self._wrong = wrong;
 
         let title = manager.computePart(path, current, "title").scaled(zoom);
@@ -646,6 +781,16 @@ pub class BlueprintView over Layout {
         self._breakColor = manager.computePart(path, current, "breakpoint").getColor(WidgetShapeKind::BACKGROUND);
         for dmut f in alias self._frames { f:.setBreak(Blueprint::isIn(f.node, self._marks.breaks), self._breakColor); }
 
+        self._arrowColors = [];
+        for state in copy ["", "error", "waiting", "ran", "held", "selected"] {
+            let states = if state == "" { [] } else { copy [state] };
+            self._arrowColors ~= [(
+                state,
+                manager.computePart(path, current, "arrow", states-> states).getColor(WidgetShapeKind::BACKGROUND),
+            )];
+        }
+
+        self:.placePath();
         self._gridColor = manager.computePart(path, current, "grid").getColor(WidgetShapeKind::BACKGROUND);
         self._marquee:.setStyle(manager.computePart(path, current, "marquee"));
         self._hint:.setStyle(manager.computePart(path, current, "hint"));
@@ -756,6 +901,176 @@ pub class BlueprintView over Layout {
         self:.drawBack();
         self:.drawFront();
         self:.placeValues();
+        self:.placePath();
+    }
+
+    /**
+     * Write the path to the graph shown at the top left corner, nothing for the main graph
+     * */
+    fn placePath(mut self) {
+        if !self._attached || !self.isDrawn() || self._absoluteSize.x <= 0.0f { return; }
+
+        let mut ids: [u32] = [], mut names: [[c8]] = [];
+        if self._within != 0u32 {
+            if let Ok(g) = self._graph {
+                let label = g.library().label;
+                ids = copy [self._within] ~ g.ownersOf(self._within) ~ copy [0u32];
+                for id in ids {
+                    names ~= [if id == 0u32 { if label == "" { "Blueprint" } else { label } } else { g.titleOf(id) }];
+                }
+            }
+        }
+
+        while self._path.len < ids.len {
+            let dmut created = copy BlueprintText(alias self._manager, "path");
+            created:.onAttach((self)?);
+            self._path ~= [alias created];
+        }
+
+        let path = self.getStylePath(), current = self._currentStyle, manager = self._manager:.getStyleManager();
+        let mut at = self._absolutePosition + makeVec2(12.0f, 12.0f), mut shown: [u32] = [];
+        for i, dmut p in alias self._path {
+            if i >= ids.len {
+                p:.hide();
+                continue;
+            }
+
+            // from the main graph to the one shown
+            let j = ids.len - 1us - i;
+            shown ~= [ids[j]];
+            p:.setStyle(
+                manager.computePart(path, current, "path", states-> if j == 0us { copy ["selected"] } else { [] }),
+            );
+            p:.setText(names[j]);
+            p:.show();
+            let size = makeVec2(p.getTextSize().x + 20.0f, 26.0f);
+            self:.placeChild(alias p, at, size, self.topDepth() + 4u32);
+            p:.setScissors(self._scissorPos, self._scissorSize);
+            at.x += size.x + 6.0f;
+        }
+
+        self._pathIds = shown;
+    }
+
+    /**
+     * @returns: the node whose graph is named in the path under an absolute position, none over none
+     * */
+    fn pathUnder(self, at: vec2)-> (u32)? {
+        for i, id in self._pathIds if i < self._path.len {
+            if isInside(at, self._path[i].getAbsolutePosition(), self._path[i].getAbsoluteSize()) { return (id)?; }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the transitions of the graph shown, where they are drawn, those between the same states side by side
+     * */
+    fn arrows(self)-> [BlueprintArrow] {
+        let mut res: [BlueprintArrow] = [];
+        let g                         = if let Ok(g) = self._graph { g } else { return res; };
+        let nodes                     = g.nodesIn(self._within);
+        for i, n in nodes if n.from != 0u32 {
+            let mut rank = 0us, mut others = false;
+            for j, o in nodes if o.from != 0u32 && j != i {
+                let same = o.from == n.from && o.to == n.to;
+                if same && j < i { rank += 1us; }
+                if same || (o.from == n.to && o.to == n.from) { others = true; }
+            }
+
+            let (from, fromSize) = self.boxOf(n.from);
+            let (to, toSize)     = self.boxOf(n.to);
+            let aside = if others {
+                BlueprintArrow::APART + cast!f32(cast!u64(rank)) * BlueprintArrow::NEXT
+            } else {
+                0.0f
+            };
+            res ~= [BlueprintArrow::between(n.id, from, fromSize, to, toSize, aside * self._zoom)];
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the absolute corner of a node and its size
+     * */
+    fn boxOf(self, id: u32)-> (vec2, vec2) {
+        if let Ok(g) = self._graph {
+            if let Ok(n) = g.nodeOf(id) {
+                if let Ok(k) = g.kindOf(id) {
+                    return (self.toScreen(n.pos), BlueprintGeometry::sizeOf(k) * self._zoom);
+                }
+            }
+        }
+
+        (self._cursor, vec2())
+    }
+
+    /**
+     * Draw a transition: its line and its head
+     * */
+    fn drawArrow(mut self, dmut shapes: &BlueprintShapes, a: BlueprintArrow, color: vec4, width: f32, depth: u32) {
+        let (left, right) = BlueprintArrow::headOf(a, self._zoom);
+        shapes:.curve(a.from, a.to, 0.0f, width, color, depth);
+        shapes:.curve(a.to, left, 0.0f, width, color, depth);
+        shapes:.curve(a.to, right, 0.0f, width, color, depth);
+    }
+
+    /**
+     * Draw the transitions of the graph shown, a disc in the middle of those having a condition, hollow unless they have a
+     * breakpoint
+     * */
+    fn drawArrows(mut self, dmut shapes: &BlueprintShapes) {
+        for a in self.arrows() {
+            let color = self.arrowColor(a.id), marked = a.id == self._hoveredArrow
+                                                        || Blueprint::isIn(a.id, self._selected);
+            let width = max(1.0f, (if marked { LINK_WIDTH_MARKED } else { LINK_WIDTH }) * self._zoom);
+            self:.drawArrow(alias shapes, a, color, width, self._depth + 2u32);
+            if !self.holdsGraph(a.id) { continue; }
+
+            let side = BlueprintArrow::DISC_SIZE * self._zoom, r = side * 0.5f;
+            let corner = BlueprintArrow::middleOf(a) - makeVec2(r, r);
+            let radii  = makeVec4(r, r, r, r);
+            let inside = if Blueprint::isIn(a.id, self._marks.breaks) {
+                self._breakColor
+            } else {
+                self.getStyle().getColor(WidgetShapeKind::BACKGROUND)
+            };
+            shapes:.box(corner, makeVec2(side, side), inside, self._depth + 3u32, radii-> radii);
+            shapes:.box(corner, makeVec2(side, side), color, self._depth + 4u32, radii-> radii, edge-> width);
+        }
+    }
+
+    /**
+     * @returns: the colour of a transition in the states of its node
+     * */
+    fn arrowColor(self, id: u32)-> vec4 {
+        let states  = self.statesOf(id);
+        let mut res = makeVec4(0.7f, 0.7f, 0.75f, 1.0f);
+        for c in self._arrowColors {
+            let (state, color) = c;
+            if state == "" || state in states { res = color; }
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the transition under an absolute position, 0 over none
+     * */
+    fn arrowUnder(self, at: vec2)-> u32 {
+        let mut found = 0u32, mut closest = LINK_REACH;
+        for a in self.arrows() {
+            let onDisc = BlueprintArrow::middleOf(a).distance(at)
+                         <= BlueprintArrow::DISC_SIZE * 0.5f * self._zoom + 2.0f;
+            let d = if onDisc { 0.0f } else { BlueprintArrow::distanceTo(a, at) };
+            if d <= closest {
+                closest = d;
+                found = a.id;
+            }
+        }
+
+        found
     }
 
     /**
@@ -818,7 +1133,7 @@ pub class BlueprintView over Layout {
      * @returns: the links of the blueprint, none without one
      * */
     fn linksShown(self)-> [BlueprintLink] {
-        if let Ok(g) = self._graph { g.links() } else { [] }
+        if let Ok(g) = self._graph { g.linksIn(self._within) } else { [] }
     }
 
     /**
@@ -900,8 +1215,9 @@ pub class BlueprintView over Layout {
                 y += step;
             }
 
+            self:.drawArrows(alias shapes);
             if let Ok(g) = self._graph {
-                for l in g.links() {
+                for l in g.linksIn(self._within) {
                     let from = BlueprintPinRef(l.from, l.fromPin, true);
                     let a = self.pinPlace(from), b = self.pinPlace(BlueprintPinRef(l.to, l.toPin, false));
                     let marked = isLink(self._selectedLink, l) || isLink(self._hovered, l) || self.isFollowed(l);
@@ -944,6 +1260,18 @@ pub class BlueprintView over Layout {
                     BlueprintGeometry::tangentOf(a, b, self._zoom),
                     max(1.0f, LINK_WIDTH * self._zoom),
                     self.colorOf(self._fixed),
+                    self.topDepth(),
+                );
+            }
+
+            if self._drag == BlueprintDrag::ARROW && self._moved && self.isDrawn() {
+                let (corner, size) = self.boxOf(self._arrowState);
+                let free           = BlueprintArrow::toPlace(corner, size, self._cursor);
+                self:.drawArrow(
+                    alias shapes,
+                    if self._arrowLeaves { free } else { BlueprintArrow(0u32, free.to, free.from) },
+                    self.arrowColor(self._arrow),
+                    max(1.0f, LINK_WIDTH * self._zoom),
                     self.topDepth(),
                 );
             }
@@ -1029,6 +1357,8 @@ pub class BlueprintView over Layout {
      * */
     fn pinUnder(self, frame: usize, at: vec2)-> (BlueprintPinRef)? {
         let f = self._frames[frame], reach = max(PIN_REACH * 0.7f, PIN_REACH * self._zoom);
+        if BlueprintGeometry::hasHandle(f.kind) { return none; }
+
         for i, p in f.kind.inputs {
             let place = f.corner() + BlueprintGeometry::pinAt(f.kind, false, i) * self._zoom;
             if place.distance(at) <= reach { return (BlueprintPinRef(f.node, p.name, false))?; }
@@ -1040,6 +1370,15 @@ pub class BlueprintView over Layout {
         }
 
         none
+    }
+
+    /**
+     * @returns: true iif the handle of a state is under an absolute position
+     * */
+    fn isOnHandle(self, frame: usize, at: vec2)-> bool {
+        let f = self._frames[frame], reach = max(PIN_REACH * 0.7f, PIN_REACH * self._zoom);
+        BlueprintGeometry::hasHandle(f.kind)
+        && (f.corner() + BlueprintGeometry::handleAt(f.kind) * self._zoom).distance(at) <= reach
     }
 
     /**
@@ -1062,7 +1401,7 @@ pub class BlueprintView over Layout {
         let mut found: (BlueprintLink)? = none;
         let mut closest                 = LINK_REACH;
         if let Ok(g) = self._graph {
-            for l in g.links() {
+            for l in g.linksIn(self._within) {
                 let a = self.pinPlace(BlueprintPinRef(l.from, l.fromPin, true)), b = self.pinPlace(
                     BlueprintPinRef(l.to, l.toPin, false),
                 );
@@ -1126,14 +1465,26 @@ pub class BlueprintView over Layout {
         self._cursor = at;
         if self._use == BlueprintField::SEARCH && self._palette:.point(at) { return (alias self)?; }
 
-        let hovered = if self.frameUnder(at).hasValue { none } else { self.linkUnder(at) };
-        self:.hoverLink(hovered);
+        let onFrame = self.frameUnder(at).hasValue;
+        self:.hoverArrow(if onFrame { 0u32 } else { self.arrowUnder(at) });
+        self:.hoverLink(if onFrame { none } else { self.linkUnder(at) });
         (alias self)?
     }
 
     pub over onLoseHoverFocus(mut self) {
         self:.setHover(false);
         self:.hoverLink(none);
+        self:.hoverArrow(0u32);
+    }
+
+    /**
+     * Mark the transition under the cursor
+     * */
+    fn hoverArrow(mut self, id: u32) {
+        if id == self._hoveredArrow { return; }
+
+        self._hoveredArrow = id;
+        self:.drawBack();
     }
 
     /**
@@ -1178,9 +1529,21 @@ pub class BlueprintView over Layout {
             return (alias self)?;
         }
 
+        if let Ok(id) = self.pathUnder(at) {
+            self:.enter(id);
+            return (alias self)?;
+        }
+
         let mods = SDL_GetModState();
         if let Ok(i) = self.frameUnder(at) {
             return alias self:.pressFrame(i, at, mods);
+        }
+
+        let arrow = self.arrowUnder(at);
+        if arrow != 0u32 {
+            self:.select(copy [arrow]);
+            self:.pressArrow(arrow, at);
+            return (alias self)?;
         }
 
         if let Ok(l) = self.linkUnder(at) {
@@ -1203,10 +1566,35 @@ pub class BlueprintView over Layout {
     }
 
     /**
+     * The left button pressed a transition: its closest end is dragged, the other one stays
+     * */
+    fn pressArrow(mut self, id: u32, at: vec2) {
+        if let Ok(g) = self._graph {
+            if let Ok(n) = g.nodeOf(id) {
+                for a in self.arrows() if a.id == id {
+                    self._arrow = id;
+                    self._arrowLeaves = a.to.distance(at) <= a.from.distance(at);
+                    self._arrowState = if self._arrowLeaves { n.from } else { n.to };
+                    self._drag = BlueprintDrag::ARROW;
+                }
+            }
+        }
+    }
+
+    /**
      * The left button pressed a node: one of its pins, one of its values, or the node itself
      * */
     fn pressFrame(mut self, index: usize, at: vec2, mods: SDL_Keymod)-> dmut (&Widget)? {
         let id = self._frames[index].node;
+        if self.isOnHandle(index, at) {
+            self:.select(copy [id]);
+            self._arrow = 0u32;
+            self._arrowState = id;
+            self._arrowLeaves = true;
+            self._drag = BlueprintDrag::ARROW;
+            return (alias self)?;
+        }
+
         if let Ok(p) = self.pinUnder(index, at) {
             self._fixed = p;
             self._grabbed = none;
@@ -1279,7 +1667,24 @@ pub class BlueprintView over Layout {
     pub over onDoubleClick(mut self, pos: vec2)-> dmut (&Widget)? {
         let at = self.absoluteOf(pos);
         self:.stopDrag();
-        if self._use == BlueprintField::NONE && !self.frameUnder(at).hasValue && !self.linkUnder(at).hasValue {
+
+        // a state or a transition opens on the graph it holds
+        let mut holder = 0u32;
+        if self._use == BlueprintField::NONE && !self.pathUnder(at).hasValue {
+            if let Ok(i) = self.frameUnder(at) {
+                if !self.isOnHandle(i, at) && !self.fieldUnder(i, at).hasValue { holder = self._frames[i].node; }
+            } else {
+                holder = self.arrowUnder(at);
+            }
+        }
+
+        if holder != 0u32 {
+            self:.enter(holder);
+            return (alias self)?;
+        }
+
+        if self._use == BlueprintField::NONE && !self.pathUnder(at).hasValue && !self.frameUnder(at).hasValue
+           && !self.linkUnder(at).hasValue {
             self:.openPalette(at, none);
         }
 
@@ -1314,6 +1719,10 @@ pub class BlueprintView over Layout {
                 self:.hintLink();
                 self:.drawFront();
             }
+            BlueprintDrag::ARROW => {
+                self:.hintLink();
+                self:.drawFront();
+            }
             BlueprintDrag::MARQUEE => { self:.dragMarquee(); }
             _                      => {}
         }
@@ -1325,6 +1734,11 @@ pub class BlueprintView over Layout {
 
         if drag == BlueprintDrag::LINK && moved {
             self:.dropLink(before);
+            return (alias self)?;
+        }
+
+        if drag == BlueprintDrag::ARROW && moved {
+            self:.dropArrow(before);
             return (alias self)?;
         }
 
@@ -1381,12 +1795,14 @@ pub class BlueprintView over Layout {
     }
 
     /**
-     * Tell why the pin under the cursor does not take the link dragged
+     * Tell why the pin under the cursor does not take the link dragged, or the state the transition
      * */
     fn hintLink(mut self) {
         let mut refused: [c8] = "";
         if let Ok(i) = self.frameUnder(self._cursor) {
-            if let Ok(p) = self.pinUnder(i, self._cursor) {
+            if self._drag == BlueprintDrag::ARROW {
+                refused = self.arrowRefusal(self._frames[i].node);
+            } else if let Ok(p) = self.pinUnder(i, self._cursor) {
                 if let Ok(g) = self._graph { refused = g.refusal(self._fixed, p); }
             }
         }
@@ -1431,6 +1847,57 @@ pub class BlueprintView over Layout {
         }
 
         self:.putBack(before);
+    }
+
+    /**
+     * @returns: why the transition dragged cannot end at a node, empty when it can
+     * */
+    fn arrowRefusal(self, id: u32)-> [c8] {
+        if let Ok(g) = self._graph {
+            return if self._arrowLeaves {
+                g.transitionRefusal(self._arrowState, id)
+            } else {
+                g.transitionRefusal(id, self._arrowState)
+            };
+        }
+
+        ""
+    }
+
+    /**
+     * Release the transition dragged: on a state it is made or goes there, and a new one on an empty place opens the palette;
+     * the blueprint is left as it was where it is refused
+     * */
+    fn dropArrow(mut self, before: BlueprintState) {
+        let at = self._cursor, id = self._arrow, state = self._arrowState, leaves = self._arrowLeaves;
+        let under = self.frameUnder(at);
+        self:.endDrag();
+
+        if let Ok(i) = under {
+            let target = self._frames[i].node;
+            let mut made = id, mut moved = false;
+            if let Ok(dmut g) = alias self._graph {
+                if id != 0u32 {
+                    let (from, to) = if leaves { (state, target) } else { (target, state) };
+                    moved = g:.moveTransition(id, from, to);
+                } else if g.transitionRefusal(state, target) == "" {
+                    {
+                        made = g:.addTransition(state, target);
+                        moved = true;
+                    } catch {
+                        err => { log::error #("Blueprint", "Failed to add a transition", err); }
+                    }
+                }
+            }
+
+            // a transition put back where it was changes nothing
+            if moved && placeOfChange(before, self.state()).hasValue {
+                self:.changed(before);
+                self:.select(copy [made]);
+            }
+        } else if id == 0u32 {
+            self:.openPalette(at, none, arrow-> state);
+        }
     }
 
     /**
@@ -1504,12 +1971,14 @@ pub class BlueprintView over Layout {
      * @params:
      *    - at: the absolute position it is opened at, where the node chosen is added
      *    - from: the pin the node chosen is linked to, the nodes that can be only being offered, none for every node
+     *    - arrow: the state a transition goes from to the one chosen, the states only being offered, 0 for none
      * */
-    fn openPalette(mut self, at: vec2, from: (BlueprintPinRef)?) {
+    fn openPalette(mut self, at: vec2, from: (BlueprintPinRef)?, arrow: u32 = 0u32) {
         if !self._graph.hasValue { return; }
 
         self._addAt = at;
         self._addFrom = from;
+        self._addArrow = arrow;
         self._palettePos = at;
         self._palette:.show();
         self._palette:.setKinds(self.offered(""));
@@ -1528,7 +1997,8 @@ pub class BlueprintView over Layout {
                 let taken = if let Ok(f) = self._addFrom {
                     if let Ok(p) = g.pinOf(f) { library.pinTaking(k, p.type, f.output).hasValue } else { false }
                 } else { true };
-                if taken { res ~= [k]; }
+                let state = self._addArrow == 0u32 || k.shape == BlueprintShape::STATE;
+                if taken && state && g.nodeRefusal(k.name, self._within) == "" { res ~= [k]; }
             }
         }
 
@@ -1602,7 +2072,7 @@ pub class BlueprintView over Layout {
      * Add a node of the current kind of the palette, linked to the pin the palette was opened from
      * */
     fn addChosen(mut self) {
-        let chosen = self._palette.current(), from = self._addFrom;
+        let chosen = self._palette.current(), from = self._addFrom, arrow = self._addArrow;
         let before = self.state(), at = self.toCanvas(self._addAt);
         self:.closeField();
 
@@ -1626,7 +2096,8 @@ pub class BlueprintView over Layout {
                 }
 
                 {
-                    added = g:.addNode(k.name, BlueprintGeometry::snapped(pos));
+                    added = g:.addNode(k.name, BlueprintGeometry::snapped(pos), within-> self._within);
+                    if arrow != 0u32 { g:.addTransition(arrow, added); }
                 } catch {
                     err => { log::error #("Blueprint", "Failed to add a node", err); }
                 }
@@ -1687,7 +2158,11 @@ pub class BlueprintView over Layout {
                                                                                                     == SDLK_BACKSPACE {
             self:.stopDrag();
             self:.removeSelected();
-        } else if key == SDLK_HOME { self:.showAll(); } else { return false; }
+        } else if key == SDLK_HOME { self:.showAll(); } else if key == SDLK_PAGEUP && self._within != 0u32 {
+            self:.leave();
+        } else if key == SDLK_RETURN && self._selected.len == 1us && self.holdsGraph(self._selected[0]) {
+            self:.enter(self._selected[0]);
+        } else { return false; }
 
         true
     }
@@ -1773,10 +2248,14 @@ pub mod BlueprintView {
                 "entry",
                 "value",
                 "breakpoint",
+                "arrow",
+                "path",
             ],
             partStates-> copy [
                 "node" => copy ["selected", "error", "ran", "waiting", "held"],
                 "entry" => copy ["selected"],
+                "arrow" => copy ["selected", "error", "ran", "waiting", "held"],
+                "path" => copy ["selected"],
             ],
         )
     }

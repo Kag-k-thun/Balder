@@ -308,6 +308,10 @@ Image "res:/images/logo.png";
   `valueOf` what enters an input, `problems` what is missing. `example/blueprint` writes a fragment shader that way.
   A link is dragged from a pin to another pin or to a box, `::hint` telling why a pin refuses it, and to an empty place to
   choose the node it goes to; a link in place is dragged by its closest end, or dropped on an empty place to be removed.
+  A node may hold a graph of its own: the canvas shows one graph at a time, a double click or Enter opening the one of a node
+  and the `::path` at the top left corner, or Page Up, going back. A library having the kinds of `BlueprintStates` draws
+  machines of states, see *Machines of states* in `doc/blueprints.md`: a transition is an `::arrow` dragged from the handle
+  of a state.
   While a program runs the blueprint, `setMarks` shows what it does: the nodes run a moment ago (`::node:ran`), those that
   wait (`:waiting`) and the one it is held at (`:held`), the links followed, the last value of each output on its links
   (`::value`), and the breakpoints (`::breakpoint`).
@@ -508,7 +512,7 @@ LinearLayout #FORM {
   | `ColorPad` | the arrows move the thumb by a hundredth of the colours, by a tenth with Shift |
   | `SpinBox` | Up and Down move the value by a step, Page Up and Page Down by ten steps, from the number typed; Left and Right move the caret |
   | `Timeline` | Left and Right move the cursor by a hundredth of a second, Home and End to the start and the end, emitting `on-seek`; Delete and Backspace emit `on-remove` with the item selected; Escape takes the item dragged back where it was |
-  | `BlueprintView` | Delete and Backspace remove the link or the nodes selected; Ctrl-Z undoes, Ctrl-Y and Ctrl-Shift-Z redo; Ctrl-C, Ctrl-X, Ctrl-V and Ctrl-D copy, cut, paste and duplicate the nodes, Ctrl-A selects them all; Home shows the whole blueprint; Escape gives a drag up |
+  | `BlueprintView` | Delete and Backspace remove the link or the nodes selected; Ctrl-Z undoes, Ctrl-Y and Ctrl-Shift-Z redo; Ctrl-C, Ctrl-X, Ctrl-V and Ctrl-D copy, cut, paste and duplicate the nodes, Ctrl-A selects them all; Home shows the whole graph; Enter opens the graph held by the node selected, Page Up goes back out of it; Escape gives a drag up |
   | `TabLayout` | Left and Right select the tab before or after the selected one, wrapping around; Home and End the first and the last one |
   | `InputText` | the keys of the text; Enter and Escape validate it, the focus leaving the input |
 
@@ -1030,7 +1034,7 @@ The attributes of a type are set in the block of a node, `max-length: 64;`, its 
 - **Attributes of the children:** none
 - **Signals:** `on-click` (u8), `on-focus`, `on-blur`, `on-edit`, `on-select` (u32)
 - **States:** `hover`, `focus`
-- **Parts:** `grid`, `node` (states `selected`, `error`, `ran`, `waiting`, `held`), `title`, `pin`, `field`, `marquee`, `hint`, `palette`, `entry` (states `selected`), `value`, `breakpoint`
+- **Parts:** `grid`, `node` (states `selected`, `error`, `ran`, `waiting`, `held`), `title`, `pin`, `field`, `marquee`, `hint`, `palette`, `entry` (states `selected`), `value`, `breakpoint`, `arrow` (states `selected`, `error`, `ran`, `waiting`, `held`), `path` (states `selected`)
 - **Properties:** none
 
 ### `Box`

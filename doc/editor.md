@@ -397,7 +397,8 @@ from being used, a problem clicked showing its node.
 
 - **History.** The canvas leaves it to the document (`BlueprintView.setHistory`): each change is a command
   (`BlueprintCommand`) named after what it does (`changeOf`), a dot on the tab while some are unsaved, and Ctrl+S writes
-  the file, the value being typed with it. Each tab keeps where its canvas was.
+  the file, the value being typed with it. Each tab keeps where its canvas was, and the graph it showed. An undo shows the
+  graph it changes.
 - **Compile.** The library of the game may declare kinds: as it is loaded again the document keeps its text, reads it with
   the kinds then registered, its history starting again, and tells why when it cannot, the text being kept as it was.
 
