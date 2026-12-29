@@ -1,0 +1,295 @@
+in scene_states;
+
+use balder::game::{project, run};
+use balder::game::saves::{game_values, persistent_node, saved_game, scene_state};
+use balder::scene::description;
+use balder::scene::description::node_description;
+use balder::scene::node;
+use balder::scene::node::node3D;
+use balder::utils::log;
+
+use std::uuid;
+
+/**
+ * A scene played, as its file describes it
+ * */
+@data
+record LiveScene {
+
+    // The name of the scene in the project, and its nodes
+    pub let name: [c8];
+    pub let nodes: [NodeDescription];
+
+    // True for a scene played since before the run started
+    pub let stale: bool = false;
+
+    // The types of the nodes whose state was forgotten since the scene was entered (see SceneStates::forget)
+    pub let forgotten: [[c8]] = [];
+}
+
+/**
+ * A node under the root of a scene, with the name of the scene
+ * */
+@data
+record RootNode {
+    pub let scene: [c8];
+    pub let node: NodeDescription;
+}
+
+/**
+ * What changed in the scenes a game played, kept as they are left and given back as they are entered again, and written in
+ * its saves (see SceneFlow)
+ * @info:
+ * - a run starting again forgets everything (see startRun), the scenes played then not being kept as they are left
+ * - the scenes are told as they are entered, the ones played from another place (the editor) included
+ * */
+@final
+pub class SceneStates {
+
+    // The states of the scenes left, by their names
+    let dmut _left: [[c8] => SceneState] = copy [];
+
+    // The scenes played, as their files describe them: the one played and those added to it
+    let mut _live: [LiveScene] = [];
+
+    // The name of the scene played, empty while it is none of the project
+    let mut _played: [c8] = "";
+
+    // The number of the run the states are of
+    let mut _run: u64 = runNumber();
+
+    // The nodes under the roots of the scenes entered, with the scene of each: a node kept by a change of scene is one
+    let mut _roots: [RootNode] = [];
+
+    // The nodes kept by a save being loaded, given back to the scene entered next
+    let mut _coming: [PersistentNode] = [];
+
+    pub self () {}
+
+    /**
+     * @returns: the name of the scene played, empty while it is none of the project
+     * */
+    @field
+    pub fn played(self)-> [c8] {
+        self._played
+    }
+
+    /**
+     * Forget everything when another run started
+     * */
+    pub fn follow(mut self) {
+        if runNumber() == self._run { return; }
+
+        self._run = runNumber();
+        self._left = copy [];
+        self._live = copy [LiveScene(name-> l.name, nodes-> l.nodes, stale-> true) for l in self._live];
+    }
+
+    /**
+     * Forget the state of the nodes of a type, in the scenes left, and in those played once they are left: they are as their
+     * files describe them when the scenes are entered again (the foes back once the player rested)
+     * @params:
+     *    - typeName: the type of the nodes in the scene files, the name of an actor class for its nodes
+     * */
+    pub fn forget(mut self, typeName: [c8]) {
+        let dmut left: [[c8] => SceneState] = copy [];
+        for name, s in self._left { left[copy name] = s.without(typeName); }
+        self._left = alias left;
+        self._live = copy [LiveScene(name-> l.name, nodes-> l.nodes, stale-> l.stale, forgotten-> l.forgotten ~ [typeName],) for l in self._live];
+    }
+
+    /**
+     * Enter a scene
+     * @returns: its nodes, as they were left
+     * @params:
+     *    - name: the name of the scene in the project
+     *    - nodes: its nodes, as its file describes them
+     *    - project: the project naming the scenes, whose files describe the nodes a save kept that are not of this one
+     *    - added: true for a scene added to the one played
+     * */
+    pub fn enter(mut self, name: [c8], nodes: [NodeDescription], project: &Project, added: bool)-> [NodeDescription] {
+        let mut res = if let Ok(s) = self._left[name] { s.applied(nodes) } else { nodes };
+        if !added && self._coming.len != 0us {
+            res = self:.withComing(name, res, project);
+            self._coming = [];
+        }
+
+        res
+    }
+
+    /**
+     * Tell that a scene is played, its nodes being built
+     * @params:
+     *    - nodes: its nodes, as its file describes them (not as enter gave them)
+     *    - added: true for a scene added to the one played
+     * */
+    pub fn entered(mut self, name: [c8], nodes: [NodeDescription], added: bool) {
+        self._live = copy [l for l in self._live if l.name != name] ~ [LiveScene(name-> name, nodes-> nodes)];
+        if added { return; }
+
+        self._played = name;
+        for n in nodes { self:.addRoot(name, n); }
+    }
+
+    /**
+     * Keep the state of a scene played, about to be left
+     * @params:
+     *    - root: the root of the scene played, the nodes of a scene added being under the node of its name
+     * */
+    pub fn leave(mut self, dmut root: &Node, name: [c8]) {
+        for l in self._live if l.name == name && !l.stale {
+            if let Ok(s) = self.stateOf(alias root, l) { self._left[dcopy name] = s; }
+        }
+
+        self._live = copy [l for l in self._live if l.name != name];
+        if name == self._played { self._played = ""; }
+    }
+
+    /**
+     * Keep the states of the scene played and of those added to it, about to be replaced
+     * */
+    pub fn leaveAll(mut self, dmut root: &Node) {
+        for name in copy [l.name for l in self._live] { self:.leave(alias root, name); }
+    }
+
+    /**
+     * @returns: the game as it is now, for a save
+     * @params:
+     *    - root: the root of the scene played
+     * */
+    pub fn saved(self, dmut root: &Node)-> SavedGame {
+        let mut res = SavedGame();
+        res.scene = self._played;
+        res.seed = runSeed();
+        res.values = gameValues();
+        for name, s in self._left {
+            let mut played = false;
+            for l in self._live if l.name == name { played = true; }
+            if !played { res.scenes ~= [(copy name, s)]; }
+        }
+
+        for l in self._live {
+            if l.name != self._played { res.added ~= [l.name]; }
+            if let Ok(s) = self.stateOf(alias root, l) { res.scenes ~= [(l.name, s)]; }
+        }
+
+        for dmut c in alias root:.getChildrenInOrder() if !isReservedName(c.name.file()) {
+            if let dmut n: &Node3D = alias c {
+                if !n.persistent { continue; }
+                if let Ok(known) = self.rootOf(n.guid) {
+                    res.persistent ~= [PersistentNode(
+                        scene-> known.scene,
+                        id-> n.guid,
+                        name-> n.name.file(),
+                        state-> SceneState::alone(alias n, known.node),
+                    )];
+                } else {
+                    log::warn #("Saves", f"${n.name.file()} is not kept: it goes from a scene to the next, and no scene has it");
+                }
+            }
+        }
+
+        res
+    }
+
+    /**
+     * Take the states of a game saved, the run being the one it was saved in, the scene it was in then to be entered
+     * */
+    pub fn restore(mut self, game: SavedGame) {
+        startRun(game.seed);
+        replaceGameValues(values-> game.values);
+        self._run = runNumber();
+        self._left = copy [];
+        for s in game.scenes { self._left[dcopy s._0] = s._1; }
+        self._live = [];
+        self._played = "";
+        self._coming = game.persistent;
+    }
+
+    /**
+     * @returns: the state of a scene played, without the nodes of the types forgotten, none when it is not in the scene
+     * */
+    fn stateOf(self, dmut root: &Node, scene: LiveScene)-> (SceneState)? {
+        let mut res = SceneState();
+        if scene.name == self._played {
+            res = SceneState(alias root, scene.nodes);
+        } else if let Ok(dmut under) = alias root:.getChilds()[scene.name] {
+            res = SceneState(alias under, scene.nodes);
+        } else {
+            return none;
+        }
+
+        for t in scene.forgotten { res = res.without(t); }
+        res?
+    }
+
+    /**
+     * Remember the scene of a node under its root, in place of the scene it was told of before
+     * */
+    fn addRoot(mut self, scene: [c8], node: NodeDescription) {
+        self._roots = copy [r for r in self._roots if r.node.id.opCmp(node.id) != 0]
+                      ~ [RootNode(scene-> scene, node-> node)];
+    }
+
+    /**
+     * @returns: the scene of a node under its root, and what its file tells of it, none for a node of no scene
+     * */
+    fn rootOf(self, id: Uuid)-> (RootNode)? {
+        for r in self._roots if r.node.id.opCmp(id) == 0 { return r?; }
+        none
+    }
+
+    /**
+     * @returns: the nodes of a scene with those a save kept: each stands for the node of its name, or is added to them, as
+     * the file of the scene it comes from describes it
+     * */
+    fn withComing(mut self, scene: [c8], nodes: [NodeDescription], project: &Project)-> [NodeDescription] {
+        let mut res = nodes;
+        for p in self._coming {
+            let mut rest: [NodeDescription] = [];
+            let mut found                   = false;
+            for n in res {
+                if n.name == p.name {
+                    rest ~= p.state.applied(copy [n]);
+                    found = true;
+                } else {
+                    rest ~= [n];
+                }
+            }
+
+            if !found && p.scene != scene {
+                if let Ok(n) = SceneStates::nodeOf(project, p) {
+                    rest ~= p.state.applied(copy [n]);
+                    self:.addRoot(p.scene, n);
+                    found = true;
+                }
+            }
+
+            if !found { log::warn #("Saves", f"${p.name} is not given back: no scene has it any more"); }
+            res = rest;
+        }
+
+        res
+    }
+}
+
+/**
+ * What the states are read from
+ * */
+@companion
+pub mod SceneStates {
+
+    /**
+     * @returns: a node kept by a save as the file of its scene describes it, none when this scene has it no more
+     * */
+    pub fn nodeOf(project: &Project, p: PersistentNode)-> (NodeDescription)? {
+        let path = if let Ok(f) = project.scenePath(p.scene) { f } else { return none; };
+        {
+            for n in (copy SceneDescription::fromFile(path)).nodes if n.id.opCmp(p.id) == 0 { return n?; }
+        } catch {
+            err => { log::warn #("Saves", "Failed to read a scene", err); }
+        }
+
+        none
+    }
+}

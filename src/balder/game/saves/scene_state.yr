@@ -1,0 +1,444 @@
+in scene_state;
+
+use balder::game::saves::{node_state, saved_value, spawned_node};
+use balder::scene::actors::node_classes;
+use balder::scene::asset::assets;
+use balder::scene::description::{kind, node_description};
+use balder::scene::node;
+use balder::scene::node::node3D;
+use balder::scene::property::{node_property, node_schema, value};
+use balder::utils::log;
+
+use std::{config, conv, uuid};
+
+/**
+ * What changed in a scene since its file was read, as far as the saves keep it: the values kept that differ, the nodes
+ * removed, and the nodes added
+ * @info:
+ * It is captured from the nodes of the scene played and what its file describes, and given back to this description before
+ * its nodes are built again: a scene left then entered again and a game saved then loaded go through the same path.
+ *
+ * What a save holds and the scene no longer does (a node removed by an update, a property renamed) is left out.
+ * @example:
+ * ```
+ * let state = SceneState(alias root, description.nodes);
+ * // … later, the same scene again
+ * let nodes = state.applied(description.nodes);
+ * ```
+ * */
+pub record SceneState {
+
+    // The nodes having values that differ, in the order they were found
+    let mut _nodes: [NodeState] = [];
+
+    // The nodes of the file that are gone, their ids and their types, those under them left out
+    let mut _removed: [(Uuid, [c8])] = [];
+
+    // The nodes added, one added under another one after it
+    let mut _spawned: [SpawnedNode] = [];
+
+    /**
+     * A scene as its file describes it
+     * */
+    pub self () {}
+
+    /**
+     * Capture the state of a scene
+     * @params:
+     *    - under: the node its nodes are under: the root of the scene played, or the node of a scene added
+     *    - nodes: its nodes, as its file describes them
+     * */
+    pub self (dmut under: &Node, nodes: [NodeDescription]) {
+        let dmut known: [Uuid => NodeDescription] = copy [];
+        SceneState::index(nodes, alias known);
+        let dmut seen: [Uuid => ()] = copy [];
+        self:.capture(alias under, Uuid::nil(), alias known, alias seen);
+        self:.findRemoved(nodes, seen);
+    }
+
+    /**
+     * Capture the state of one node, and of those under it (see alone)
+     * */
+    self (dmut node: &Node3D, d: NodeDescription) {
+        let dmut known: [Uuid => NodeDescription] = copy [];
+        SceneState::index(copy [d], alias known);
+        let dmut seen: [Uuid => ()] = copy [];
+        seen[d.id] = ();
+        let values = SceneState::changed(alias node, d);
+        if values.len != 0us {
+            self._nodes ~= [NodeState(id-> d.id, typeName-> d.typeName(), values-> values)];
+        }
+
+        self:.capture(alias node, d.id, alias known, alias seen);
+        self:.findRemoved(copy [d], seen);
+    }
+
+    /**
+     * Read the state of a scene from a save, what cannot be read left out
+     * */
+    pub self (cfg: &Config) {
+        if let Ok(nodes: &Dict) = cfg["nodes"]? {
+            for key, n in nodes[] {
+                let id                            = if let Ok(id) = SceneState::idOf(key) { id } else { continue; };
+                let mut values: [([c8], &Config)] = [];
+                if let Ok(vs: &Dict) = n["values"]? { for name, v in vs[] { values ~= [(name, v)]; } }
+                self._nodes ~= [NodeState(id-> id, typeName-> SceneState::textIn(n, "type"), values-> values)];
+            }
+        }
+
+        if let Ok(removed: &Dict) = cfg["removed"]? {
+            for key, t in removed[] {
+                if let Ok(id) = SceneState::idOf(key) {
+                    self._removed ~= [(id, if let Str(value-> s) = t { s } else { "" })];
+                }
+            }
+        }
+
+        if let Ok(spawned) = cfg["spawned"]? {
+            for s in itemsOf(spawned) {
+                if let Ok(id) = SceneState::idOf(SceneState::textIn(s, "id")) {
+                    self._spawned ~= [SpawnedNode(
+                        id-> id,
+                        name-> SceneState::textIn(s, "name"),
+                        parent-> SceneState::idOf(SceneState::textIn(s, "parent")) ?? Uuid::nil(),
+                        prefab-> SceneState::textIn(s, "prefab"),
+                        className-> SceneState::textIn(s, "class"),
+                    )];
+                }
+            }
+        }
+    }
+
+    /**
+     * @returns: true iif nothing changed
+     * */
+    @field
+    pub fn isEmpty(self)-> bool {
+        self._nodes.len == 0us && self._removed.len == 0us && self._spawned.len == 0us
+    }
+
+    /**
+     * @returns: the state as a save writes it
+     * */
+    pub fn toConfig(self)-> &Dict {
+        let dmut res   = copy Dict();
+        let dmut nodes = copy Dict();
+        for n in self._nodes {
+            let dmut values = copy Dict();
+            for v in n.values { values[v._0] = v._1; }
+            let dmut one = copy Dict();
+            one["type"] = copy Str(n.typeName);
+            one["values"] = values;
+            nodes[n.id.to!{[c8]} ()] = one;
+        }
+
+        let dmut removed = copy Dict();
+        for r in self._removed { removed[(r._0).to!{[c8]} ()] = copy Str(r._1); }
+
+        let dmut spawned = copy Array();
+        for s in self._spawned {
+            let dmut one = copy Dict();
+            one["id"] = copy Str(s.id.to!{[c8]} ());
+            one["name"] = copy Str(s.name);
+            if !s.parent.isNil() { one["parent"] = copy Str(s.parent.to!{[c8]} ()); }
+            if s.prefab.len != 0us { one["prefab"] = copy Str(s.prefab); }
+            if s.className.len != 0us { one["class"] = copy Str(s.className); }
+            spawned:.push(one);
+        }
+
+        if self._nodes.len != 0us { res["nodes"] = nodes; }
+        if self._removed.len != 0us { res["removed"] = removed; }
+        if self._spawned.len != 0us { res["spawned"] = spawned; }
+        res
+    }
+
+    /**
+     * @returns: the state without what it tells of the nodes of a type, which are again as their file describes them; the
+     * nodes added are left out too when they are of the type
+     * */
+    pub fn without(self, typeName: [c8])-> SceneState {
+        let mut res = SceneState();
+        for s in self._spawned {
+            let isOne = SceneState::typeOf(self.described(s)) == typeName;
+            if !isOne { res._spawned ~= [s]; }
+        }
+
+        for n in self._nodes if n.typeName != typeName { res._nodes ~= [n]; }
+        for r in self._removed if r._1 != typeName { res._removed ~= [r]; }
+        res
+    }
+
+    /**
+     * @returns: the nodes of the scene as they were left: those removed left out with the connections to them, the values
+     * kept given, those added at the end of the nodes they were under
+     * @params:
+     *    - nodes: the nodes of the scene, as its file describes them
+     * */
+    pub fn applied(self, nodes: [NodeDescription])-> [NodeDescription] {
+        let dmut gone: [Uuid => ()] = copy [];
+        for r in self._removed { gone[r._0] = (); }
+        let dmut lost: [Uuid => ()] = copy [];
+        SceneState::losing(nodes, gone, false, alias lost);
+
+        let dmut states: [Uuid => NodeState] = copy [];
+        for n in self._nodes { states[n.id] = n; }
+        self.appliedUnder(nodes, Uuid::nil(), states, lost)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CAPTURE          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Capture the nodes under a node
+     * @params:
+     *    - parent: the id of the node, nil for the one the scene is under
+     *    - known: what each node of the scene is without the game, those of the nodes added joining them
+     *    - seen: the nodes found
+     * */
+    fn capture(
+        mut self,
+        dmut under: &Node,
+        parent: Uuid,
+        dmut known: [Uuid => NodeDescription],
+        dmut seen: [Uuid => ()],
+    ) {
+        for dmut c in alias under:.getChildrenInOrder() if !isReservedName(c.name.file()) {
+            if let dmut n: &Node3D = alias c {
+                if n.persistent && n.isUnderRoot {
+                    // kept apart, it goes from a scene to the next with the nodes under it
+                    seen[n.guid] = ();
+                    if let Ok(d) = known[n.guid] { SceneState::seeAll(d.children, alias seen); }
+                    continue;
+                }
+
+                if n.guid !in known {
+                    if !n.saved { continue; }
+
+                    let s = if let Ok(s) = SceneState::spawnedFrom(n, parent) { s } else {
+                        log::warn #("Saves", f"${n.name.file()} is not kept: it is neither an instance of a prefab nor an actor");
+                        continue;
+                    };
+
+                    if let Ok(d) = self.described(s) { SceneState::index(copy [d], alias known); } else { continue; }
+                    self._spawned ~= [s];
+                }
+
+                seen[n.guid] = ();
+                if let Ok(d) = known[n.guid] {
+                    let values = SceneState::changed(alias n, d);
+                    if values.len != 0us {
+                        self._nodes ~= [NodeState(id-> n.guid, typeName-> d.typeName(), values-> values)];
+                    }
+                }
+
+                self:.capture(alias n, n.guid, alias known, alias seen);
+            }
+        }
+    }
+
+    /**
+     * Find the nodes of the file that are gone, those under them being gone with them
+     * */
+    fn findRemoved(mut self, nodes: [NodeDescription], seen: [Uuid => ()]) {
+        for n in nodes {
+            if n.id in seen {
+                self:.findRemoved(n.children, seen);
+            } else {
+                self._removed ~= [(n.id, n.typeName())];
+            }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          APPLY          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the nodes under a node as they were left (see applied)
+     * */
+    fn appliedUnder(
+        self,
+        nodes: [NodeDescription],
+        parent: Uuid,
+        states: [Uuid => NodeState],
+        lost: [Uuid => ()],
+    )-> [NodeDescription] {
+        let mut all = copy [n for n in nodes if n.id !in lost];
+        for s in self._spawned if s.parent.opCmp(parent) == 0 {
+            if let Ok(d) = self.described(s) { all ~= [d]; }
+        }
+
+        let mut res: [NodeDescription] = [];
+        for n in all {
+            let mut d = n;
+            d.connections = copy [c for c in n.connections if c.target !in lost];
+            if let Ok(state) = states[n.id] { SceneState::give(ref d, state.values); }
+            d.children = self.appliedUnder(n.children, n.id, states, lost);
+            res ~= [d];
+        }
+
+        res
+    }
+
+    /**
+     * @returns: a node added, as its prefab or its class gives it, none when there is no such prefab or class any more
+     * */
+    fn described(self, s: SpawnedNode)-> (NodeDescription)? {
+        if s.prefab.len != 0us {
+            if let Ok(p) = Assets::prefab(s.prefab)? {
+                let mut d = p.instance(s.id, s.name);
+                d:.set("saved", PropertyValue::flag(true));
+                return d?;
+            }
+
+            return none;
+        }
+
+        if !SceneState::isClass(s.className) { return none; }
+        let mut d = NodeDescription::actor(s.name, s.className);
+        d.id = s.id;
+        d:.set("saved", PropertyValue::flag(true));
+        d?
+    }
+}
+
+/**
+ * What the saves keep of the nodes
+ * */
+@companion
+pub mod SceneState {
+
+    /**
+     * @returns: the state of one node, and of those under it
+     * @params:
+     *    - d: the node, as the file of its scene describes it
+     * */
+    pub fn alone(dmut node: &Node3D, d: NodeDescription)-> SceneState {
+        SceneState(alias node, d)
+    }
+
+    /**
+     * @returns: true iif the saves keep a property of a node: one its class marks as saved (see the tag export), and its
+     * place when the node asks for it (see Node3D.saved)
+     * */
+    pub fn keeps(p: &NodeProperty, node: &Node3D)-> bool {
+        if !p.settable() { return false; }
+        p.saved || (node.saved && isPlace(p))
+    }
+
+    /**
+     * @returns: the values of a node the saves keep, that differ from those of its description
+     * */
+    pub fn changed(dmut node: &Node3D, d: NodeDescription)-> [([c8], &Config)] {
+        let mut res: [([c8], &Config)] = [];
+        for p in schemaOfNode(node).properties if SceneState::keeps(p, node) {
+            let v = p.get(alias node);
+            if !(v == d.value(p.name)) { res ~= [(p.name, toSaved(p, v))]; }
+        }
+
+        res
+    }
+
+    /**
+     * Give a description the values a save kept, those its class does not keep any more, or does not take, left out
+     * */
+    pub fn give(ref mut d: NodeDescription, values: [([c8], &Config)]) {
+        for v in values {
+            if let Ok(p) = d.schema().property(v._0) {
+                if !p.settable() || !(p.saved || isPlace(p)) { continue; }
+                if let Ok(value) = fromSaved(p, v._1) { d:.set(p.name, value); }
+            }
+        }
+    }
+
+    /**
+     * Add nodes and those under them to an index by their ids
+     * */
+    pub fn index(nodes: [NodeDescription], dmut known: [Uuid => NodeDescription]) {
+        for n in nodes {
+            known[n.id] = n;
+            index(n.children, alias known);
+        }
+    }
+
+    /**
+     * Take nodes and those under them for found
+     * */
+    pub fn seeAll(nodes: [NodeDescription], dmut seen: [Uuid => ()]) {
+        for n in nodes {
+            seen[n.id] = ();
+            seeAll(n.children, alias seen);
+        }
+    }
+
+    /**
+     * @returns: the id a text holds, none when it holds none
+     * */
+    pub fn idOf(text: [c8])-> (Uuid)? {
+        text.to!{Uuid} ()?
+    }
+
+    /**
+     * @returns: the text of an entry of a table, empty when it has none
+     * */
+    pub fn textIn(cfg: &Config, key: [c8])-> [c8] {
+        if let Ok(Str(value-> s)) = cfg[key]? { return s; }
+        ""
+    }
+
+    /**
+     * @returns: true iif a property tells where a node is
+     * */
+    fn isPlace(p: &NodeProperty)-> bool {
+        p.group == NodeSchema::TRANSFORM && (p.name == "position" || p.name == "rotation")
+    }
+
+    /**
+     * @returns: the type of a node in the scene files, empty for none
+     * */
+    fn typeOf(d: (NodeDescription)?)-> [c8] {
+        if let Ok(n) = d { n.typeName() } else { "" }
+    }
+
+    /**
+     * @returns: true iif the program knows an actor class
+     * */
+    fn isClass(name: [c8])-> bool {
+        actorClass(name).hasValue
+    }
+
+    /**
+     * @returns: what makes a node added again, none for one no save can make
+     * */
+    fn spawnedFrom(node: &Node3D, parent: Uuid)-> (SpawnedNode)? {
+        if node.prefab.len != 0us {
+            return SpawnedNode(id-> node.guid, name-> node.name.file(), parent-> parent, prefab-> node.prefab)?;
+        }
+
+        if let Ok(c) = actorClassOf(node) {
+            return SpawnedNode(id-> node.guid, name-> node.name.file(), parent-> parent, className-> c.name)?;
+        }
+
+        none
+    }
+
+    /**
+     * Find the nodes that are gone, those under a node removed with it
+     * */
+    fn losing(nodes: [NodeDescription], gone: [Uuid => ()], under: bool, dmut lost: [Uuid => ()]) {
+        for n in nodes {
+            let isLost = under || n.id in gone;
+            if isLost { lost[n.id] = (); }
+            losing(n.children, gone, isLost, alias lost);
+        }
+    }
+}
