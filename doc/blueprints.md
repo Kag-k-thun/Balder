@@ -150,3 +150,32 @@ then *On tick* is started in the state it is in. There are no behaviour trees ye
 
 In the editor the tab of the blueprint shows what it does while the scene is played, and its breakpoints pause the game
 (`SceneLogic.setTraced`, `setBreaks` and `goOn`, see *The blueprints watched* in `doc/editor.md`).
+
+## The states of an animation
+
+A blueprint of the kind `animation` (*New blueprint ▸ Animation states*) is the state machine of a skinned mesh, named by its
+property *State machine* (`machine: @states;` in the scene file). It is not run as the others: `MachineAsset` reads it and
+builds an `AnimationStateMachine` with the clips of each mesh, found by their names, so that characters whose clips have the
+same names share a file.
+
+- **A state** ends at *Play*, given a *Clip*, or clips blended by one parameter (*Blend by a number*, each *Clip at a number*
+  linked to its `clips`, which takes any number of links) or by two. `looping` and `speed` are those of the motion.
+- **A transition** ends at *Take it*: `if`, its condition, on the parameters (*Number above*, *Number below*, *Flag on*,
+  *Flag off*, *Triggered*, joined by *All of* and *Any of*); `played`, how much of the motion of the state left must be played,
+  1 for the whole of it, 0 for no wait; `fade`, in seconds; and `order`. It needs a condition or a part played. Those of *Any
+  state* are tried first, whatever their orders, and do not wait for a motion.
+
+The game sets the parameters, a number never set being 0. The blends follow them at once: a speed that jumps is smoothed by
+the game.
+
+```
+mesh:.setNumber("speed", speed);
+mesh:.setFlag("grounded", grounded);
+mesh:.setTrigger("jump");                               // until a transition takes it
+mesh:.play("Attack", looping-> false, fade-> 0.1f);     // in the place of the machine
+mesh:.playMachine(fade-> 0.1f);                         // back to its first state, with the same parameters
+```
+
+A blueprint sets them too, by the slots of the mesh: *Call animation-number*, *Call animation-flag* and *Call
+animation-trigger*. A file that is not complete, or names a clip the mesh does not have, is told by the log, the mesh starting
+with its clip (`startClip`).
