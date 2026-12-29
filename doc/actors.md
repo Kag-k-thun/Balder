@@ -265,7 +265,8 @@ The nodes of Balder have signals too, connected in the same way, those of an act
 | sensor | `hit`, a body met | `SensorHit` |
 | body, character | `hit-by`, a sensor meeting it | `SensorHit` |
 | body, character | `contact-began`, `contact-stayed`, `contact-ended` | `&PhysicsBody3D` |
-| screen | `opened`, `closed` | none |
+| interface layer | `chosen` | a text |
+| screen | `opened`, `closed`, and `chosen` as a layer | none, a text |
 
 A `SensorHit` tells the sensor, the body, the point, the normal and the direction (see *Sensors* in `doc/physics.md`). A
 signal of the class of one of these names hides it.
@@ -581,15 +582,17 @@ PushButton "Resume"   { on-click: screen::back; }
 PushButton "Options"  { on-click: screen::open("options"); }
 PushButton "Title"    { on-click: screen::change-scene("title"); }
 PushButton "Quit"     { on-click: screen::quit; }
+PushButton "Play"     { on-click: screen::choose("play"); }
 ```
 
 `back` closes the screen, with those opened over it, `close-all` goes back to the game, and `open` takes the name of the node of
-the screen.
+the screen. `choose` only emits the signal `chosen` of the layer, with the name given: what it does is told by what listens to
+it, an actor, a blueprint or the flow of the game (`doc/flow.md`).
 
 - **The game paused.** The nodes are not ticked and the physics is not simulated, but for the open screens and the nodes under
   them. A loading screen makes the game wait too (`Scene.held`), neither lifting what the other holds.
 - **The mouse** the scene captured is given back while a screen is open, and captured again once none is.
-- **Connections.** A screen has the slots `open` and `close` and the signals `opened` and `closed`, connected in the *Signals*
+- **Connections.** A screen has the slots `open` and `close` and the signals `opened`, `closed` and `chosen`, connected in the *Signals*
   panel as those of an actor: `on-cleared: #<id of the screen> open;`.
 - **In code**, a class over `GameScreen` writes what it shows in `onOpened`, called before it is seen, and calls `close`.
   `Scene.getScreens` is the stack: `named`, `last`, `back`, `closeAll`.
@@ -626,6 +629,8 @@ fn onFar(mut self) { removeScene("cave"); }
 
 Its nodes are built over several updates under a node of the name of the scene, its actors last, all at once; its cameras
 draw nothing. `changeScene` drops the scenes added.
+
+What goes from a scene to the next (a title, the levels, the end) can be written in a script, without code: see `doc/flow.md`.
 
 ## Random choices
 

@@ -48,6 +48,7 @@ my_game/
 name = "My game"
 main-scene = "main"
 loading-screen = "res:/ui/loading.gui"  # what covers the image as a scene is loaded, none when left out
+flow = "res:/game.flow"           # the states of the game, none when left out (see doc/flow.md)
 
 [scenes]
 main = "res:/scenes/main.scene"
@@ -221,7 +222,7 @@ the changes of a scene are):
 
 | Tab | Holds |
 |---|---|
-| General | the name of the project, its main scene, its loading screen (`loading-screen`, a `.gui` file), the files the export ships as they are (`[export] include`, separated by commas), the archive, the seed of the runs played from the editor (`[play] seed`, not read by the game exported), and the settings of the hulls the export decomposes |
+| General | the name of the project, its main scene, its loading screen (`loading-screen`, a `.gui` file), its flow (`flow`, a `.flow` file, see `doc/flow.md`), the files the export ships as they are (`[export] include`, separated by commas), the archive, the seed of the runs played from the editor (`[play] seed`, not read by the game exported), and the settings of the hulls the export decomposes |
 | Window | the title of the window, its width and its height as a share of the screen and a minimum in pixels (written only when they are changed, the other entries of `[window]` kept), resizable, and the resolution the scene renders at |
 | Input | the input actions, a row each with its bindings; *Add* and *Remove* an action, *Add a binding…* takes the next key (by its place on the keyboard), mouse button, notch of the wheel, gamepad button, or gamepad axis pushed past half its range as a binding of the action selected (Escape cancels), *Remove the last* drops its last binding, *Add a motion of the mouse…* binds the mouse moved one way; the dead zone, the sensitivity and the inversion of the action selected |
 
