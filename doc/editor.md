@@ -389,6 +389,25 @@ history of its own, a dot on its tab while they are unsaved, and Ctrl+S writes i
 loaded again the document keeps its text and reads it with the new classes, unsaved changes kept and its history starting
 again; when its class is gone, the tab says so and the text is kept as it was.
 
+### The interfaces
+
+A `.gui` file is a document too (`GuiDocument`), opened from the Files panel or by the `→` of the *Interface* of a layer or
+a screen (see *The interface over the scene* in `doc/actors.md`): the preview (`GuiPanel`, `editor/ui/gui.gui`) takes the
+place of the panels of the scene. The file is seen, not changed: it is written in a text editor, and there is nothing to
+undo or to save in its tab.
+
+- **As in the game.** The file is drawn as a layer draws it (`GuiView`, over `LayerView` as `SceneHud` is): its sheets do not
+  reach the editor, nor those of the editor the file. Its buttons have their looks and its slots do nothing.
+- **Size.** The image is as large as it fits in the tab. It starts at the size the file is made for, the one of the layer
+  showing it in the scene (the layer selected first), 1920 by 1080 without one; the bar has other screens, wide, narrow or
+  upright, and *W* and *H* give any size. The conditions of the sheets read this size.
+- **Reload.** The file, those it imports and their sheets are read again as a file of the project changes. One that cannot be
+  read keeps the preview on its last version, the file, the line and the reason written over it.
+
+*Show over the viewport*, in the inspector of a layer or of a screen, draws it over the scene edited, read again the same
+way. It is neither saved nor undone, the clicks go to the scene under it, and it gives way to the game while the scene is
+played, back once it is stopped.
+
 ## Using it
 
 - **Grid**: a grid in metres lies on the ground (y = 0), a unit of the world being a metre: a line every step, every
