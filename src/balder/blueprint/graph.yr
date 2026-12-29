@@ -1,6 +1,6 @@
 in graph;
 
-use balder::blueprint::{kind, libraries, library, link, node, pin, pin_ref, problem, state};
+use balder::blueprint::{kind, libraries, library, link, node, pin, pin_ref, problem, shape, state, states};
 use balder::core::error;
 use balder::math::vector;
 use balder::utils::{path, toml_file};
@@ -19,6 +19,10 @@ def DIGITS = 2u32;
  * @info:
  * The kinds of the nodes and the types of their pins are those of its library. An input holds a value until it is linked. A
  * link of values never loops, an input taking a single one; a link of a flow type may loop, an output having a single one.
+ *
+ * A node of some kinds holds a graph of its own (see BlueprintKind.inner): a state what it does, a transition its condition.
+ * The nodes of every graph are in one list, each telling the node whose graph it is in, so that an id names a node wherever
+ * it is. A transition is a node too, going from a state to another one.
  *
  * The file is a toml:
  * ```
@@ -43,7 +47,8 @@ def DIGITS = 2u32;
  * to = 2
  * to-pin = "a"
  * ```
- * The kind is the name of the library, left out when it has none.
+ * The kind is the name of the library, left out when it has none. A node in the graph of another one says it, `within = 3`, and
+ * a transition its states, `from = 1` and `to = 2`.
  * @example:
  * ```
  * let graph = copy Blueprint::read("res:/shaders/wood.blueprint", library);
@@ -146,36 +151,78 @@ pub class Blueprint {
     }
 
     /**
-     * Add a node
+     * Add a node, its graph made with the nodes it needs when it holds one (see BlueprintKind.single)
      * @params:
      *    - kind: the name of its kind
      *    - pos: the place of its top left corner on the canvas
+     *    - within: the node whose graph it is added to, 0 for the main one
      * @returns: the id of the node
-     * @throws: BalderError when the library does not have the kind
+     * @throws: BalderError when the library does not have the kind, or the graph does not take it; a transition is added by
+     * addTransition
      * */
-    pub fn addNode(mut self, kind: [c8], pos: vec2, values: [([c8], [c8])] = [])-> u32
+    pub fn addNode(mut self, kind: [c8], pos: vec2, values: [([c8], [c8])] = [], within: u32 = 0u32)-> u32
         throws BalderError
     {
-        let mut id = 1u32;
-        for n in self._nodes if n.id >= id { id = n.id + 1u32; }
-        self:.insertNode(BlueprintNode(id, kind, pos, values-> values));
+        let refused = self.nodeRefusal(kind, within);
+        if refused != "" { throw copy BalderError(refused); }
+
+        let id = self.freeId();
+        self:.insertNode(BlueprintNode(id, kind, pos, values-> values, within-> within));
+        self:.seed(within-> id);
         id
+    }
+
+    /**
+     * Add the nodes a graph needs and does not have (see BlueprintKind.single), as a new blueprint must have them
+     * @params:
+     *    - within: the node whose graph it is, 0 for the main one
+     * */
+    pub fn seed(mut self, within: u32 = 0u32)
+        throws BalderError
+    {
+        if within != 0u32 && self.innerOf(within) == "" { return; }
+
+        let mut at = makeVec2(320.0f, 80.0f);
+        for k in self.missingIn(within) {
+            self:.insertNode(BlueprintNode(self.freeId(), k.name, at, within-> within));
+            at.y += 120.0f;
+        }
+    }
+
+    /**
+     * @returns: why a graph does not take a node of a kind, empty when it does
+     * @params:
+     *    - kind: the name of the kind
+     *    - within: the node whose graph it is, 0 for the main one
+     * */
+    pub fn nodeRefusal(self, kind: [c8], within: u32)-> [c8] {
+        let k = if let Ok(k) = self._library.kindOf(kind) { k } else { return f"There is no kind of node '${kind}'"; };
+        if k.shape == BlueprintShape::TRANSITION { return "A transition goes from a state to another one"; }
+        if within != 0u32 && self.innerOf(within) == "" { return f"The node ${within} holds no graph"; }
+        if !self._library.isIn(k, self.innerOf(within)) { return f"${k.label} has no place in this graph"; }
+        if k.single { for n in self.nodesIn(within) if n.kind == kind { return f"There is a ${k.label} already"; } }
+        ""
     }
 
     /**
      * Move a node
      * */
     pub fn moveNode(mut self, id: u32, pos: vec2) {
-        if let Ok(n) = self.nodeOf(id) { self:.replaceNode(BlueprintNode(id, n.kind, pos, values-> n.values)); }
+        if let Ok(n) = self.nodeOf(id) {
+            self:.replaceNode(
+                BlueprintNode(id, n.kind, pos, values-> n.values, within-> n.within, from-> n.from, to-> n.to),
+            );
+        }
     }
 
     /**
-     * Remove a node, with its links
+     * Remove a node, with its links, the transitions from it and to it, and the graph it holds
      * */
     pub fn removeNode(mut self, id: u32) {
+        let gone = self.heldBy(copy [id], alone-> false);
         let mut nodes: [BlueprintNode] = [], mut links: [BlueprintLink] = [];
-        for n in self._nodes if n.id != id { nodes ~= [n]; }
-        for l in self._links if l.from != id && l.to != id { links ~= [l]; }
+        for n in self._nodes if !Blueprint::isIn(n.id, gone) { nodes ~= [n]; }
+        for l in self._links if !Blueprint::isIn(l.from, gone) && !Blueprint::isIn(l.to, gone) { links ~= [l]; }
         self._nodes = nodes;
         self._links = links;
     }
@@ -187,7 +234,17 @@ pub class Blueprint {
         if let Ok(n) = self.nodeOf(id) {
             let mut values: [([c8], [c8])] = [];
             for v in n.values if v._0 != pin { values ~= [v]; }
-            self:.replaceNode(BlueprintNode(id, n.kind, n.pos, values-> values ~ [(pin, value)]));
+            self:.replaceNode(
+                BlueprintNode(
+                    id,
+                    n.kind,
+                    n.pos,
+                    values-> values ~ [(pin, value)],
+                    within-> n.within,
+                    from-> n.from,
+                    to-> n.to,
+                ),
+            );
         }
     }
 
@@ -201,6 +258,161 @@ pub class Blueprint {
 
         if let Ok(p) = self.pinOf(BlueprintPinRef(id, pin, false)) { return p.value; }
         ""
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          GRAPHS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the name of the graph a node holds, empty when it holds none, or for the main graph; a transition from the
+     * entry has no condition
+     * */
+    pub fn innerOf(self, id: u32)-> [c8] {
+        if let Ok(n) = self.nodeOf(id) {
+            if n.from != 0u32 && self.shapeOf(n.from) == BlueprintShape::ENTRY { return ""; }
+            if let Ok(k) = self._library.kindOf(n.kind) { return k.inner; }
+        }
+
+        ""
+    }
+
+    /**
+     * @returns: the nodes of a graph, the transitions with them, in the order they were added
+     * @params:
+     *    - within: the node whose graph it is, 0 for the main one
+     * */
+    pub fn nodesIn(self, within: u32)-> [BlueprintNode] {
+        let mut res: [BlueprintNode] = [];
+        for n in self._nodes if n.within == within { res ~= [n]; }
+        res
+    }
+
+    /**
+     * @returns: the links between the nodes of a graph
+     * */
+    pub fn linksIn(self, within: u32)-> [BlueprintLink] {
+        let mut res: [BlueprintLink] = [];
+        for l in self._links { if let Ok(n) = self.nodeOf(l.from) { if n.within == within { res ~= [l]; } } }
+        res
+    }
+
+    /**
+     * @returns: the nodes whose graphs hold a node, from the one it is right in to the one of the main graph
+     * */
+    pub fn ownersOf(self, id: u32)-> [u32] {
+        let mut res: [u32] = [], mut at = id;
+        while res.len <= self._nodes.len {
+            let n = if let Ok(n) = self.nodeOf(at) { n } else { return res; };
+            if n.within == 0u32 { return res; }
+
+            at = n.within;
+            res ~= [at];
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the title of a node: the name of a state, the states of a transition, or the title of its kind
+     * */
+    pub fn titleOf(self, id: u32)-> [c8] {
+        let n = if let Ok(n) = self.nodeOf(id) { n } else { return ""; };
+        if n.from != 0u32 { return f"${self.titleOf(n.from)} to ${self.titleOf(n.to)}"; }
+        if let Ok(k) = self._library.kindOf(n.kind) {
+            return if k.shape == BlueprintShape::STATE { self.valueOf(id, BlueprintStates::NAME) } else { k.label };
+        }
+
+        n.kind
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ==================================          TRANSITIONS          ===================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: what the nodes of the kind of a node are on the canvas
+     * */
+    pub fn shapeOf(self, id: u32)-> BlueprintShape {
+        if let Ok(k) = self.kindOf(id) { k.shape } else { BlueprintShape::NODE }
+    }
+
+    /**
+     * @returns: the transitions leaving a node, in the order they were made
+     * */
+    pub fn transitionsOf(self, id: u32)-> [BlueprintNode] {
+        let mut res: [BlueprintNode] = [];
+        for n in self._nodes if n.from == id && id != 0u32 { res ~= [n]; }
+        res
+    }
+
+    /**
+     * @returns: why a transition cannot go from a node to another one, empty when it can
+     * */
+    pub fn transitionRefusal(self, from: u32, to: u32)-> [c8] {
+        let a = if let Ok(n) = self.nodeOf(from) { n } else { return "There is no such state"; };
+        let b = if let Ok(n) = self.nodeOf(to) { n } else { return "There is no such state"; };
+        if a.within != b.within { return "The states are not in the same graph"; }
+
+        let leaves = self.shapeOf(from);
+        if leaves == BlueprintShape::NODE || leaves == BlueprintShape::TRANSITION {
+            return "A transition goes from a state";
+        }
+        if self.shapeOf(to) != BlueprintShape::STATE { return "A transition goes to a state"; }
+        if from == to { return "A state does not lead to itself"; }
+        ""
+    }
+
+    /**
+     * Add a transition, with the graph of its condition; the one leaving an entry replaces the one before
+     * @returns: the id of the transition
+     * @throws: BalderError when it cannot go from the one to the other (see transitionRefusal)
+     * */
+    pub fn addTransition(mut self, from: u32, to: u32)-> u32
+        throws BalderError
+    {
+        let refused = self.transitionRefusal(from, to);
+        if refused != "" { throw copy BalderError(refused); }
+
+        let within = if let Ok(n) = self.nodeOf(from) { n.within } else { 0u32 }, scope = self.innerOf(within);
+        for k in self._library.kinds() if k.shape == BlueprintShape::TRANSITION && scope in k.scopes {
+            if self.shapeOf(from) == BlueprintShape::ENTRY {
+                for t in self.transitionsOf(from) { self:.removeNode(t.id); }
+            }
+
+            let id = self.freeId();
+            self:.insertNode(BlueprintNode(id, k.name, vec2(), within-> within, from-> from, to-> to));
+            self:.seed(within-> id);
+            return id;
+        }
+
+        throw copy BalderError("The library has no transition for this graph");
+    }
+
+    /**
+     * Make a transition go from another state, or to another one, its condition staying the one it is
+     * @returns: false iif it cannot (see transitionRefusal), nor go from an entry unless it already does
+     * */
+    pub fn moveTransition(mut self, id: u32, from: u32, to: u32)-> bool {
+        let n = if let Ok(n) = self.nodeOf(id) { n } else { return false; };
+        if n.from == 0u32 || self.transitionRefusal(from, to) != "" { return false; }
+        if n.from != from {
+            let entry = BlueprintShape::ENTRY;
+            if self.shapeOf(from) == entry || self.shapeOf(n.from) == entry { return false; }
+        }
+
+        self:.replaceNode(
+            BlueprintNode(id, n.kind, n.pos, values-> n.values, within-> n.within, from-> from, to-> to),
+        );
+        true
     }
 
     /*!
@@ -243,6 +455,12 @@ pub class Blueprint {
         let from = if a.output { a } else { b }, to = if a.output { b } else { a };
         let leaving = self.pinOf(from), entered = self.pinOf(to);
         if !leaving.hasValue || !entered.hasValue { return "There is no such pin"; }
+
+        if let Ok(n) = self.nodeOf(from.node) {
+            if let Ok(m) = self.nodeOf(to.node) && n.within != m.within {
+                return "The nodes are not in the same graph";
+            }
+        }
 
         if let Ok(p) = leaving {
             if let Ok(q) = entered && !self._library.accepts(p.type, q.type) {
@@ -302,7 +520,8 @@ pub class Blueprint {
     }
 
     /**
-     * @returns: what keeps the blueprint from being used: the inputs that must be linked and are not
+     * @returns: what keeps the blueprint from being used: the inputs that must be linked and are not, the nodes a graph needs,
+     * an entry leading nowhere, the states without a name or having the one of another
      * */
     pub fn problems(self)-> [BlueprintProblem] {
         let mut res: [BlueprintProblem] = [];
@@ -311,7 +530,56 @@ pub class Blueprint {
                 for p in k.inputs if p.required && self.linksOf(BlueprintPinRef(n.id, p.name, false)).len == 0us {
                     res ~= [BlueprintProblem(n.id, p.name, f"${k.label}: ${p.name} is not linked")];
                 }
+
+                if self.innerOf(n.id) != "" { res = res ~ self.missingProblems(n.id); }
+                if k.shape == BlueprintShape::ENTRY && self.transitionsOf(n.id).len == 0us {
+                    res ~= [BlueprintProblem(n.id, "", f"${k.label}: it leads to no state")];
+                }
+                if k.shape == BlueprintShape::STATE { res = res ~ self.nameProblems(n); }
             }
+        }
+
+        self.missingProblems(0u32) ~ res
+    }
+
+    /**
+     * @returns: the nodes a graph needs and does not have, as problems of the node holding it
+     * */
+    fn missingProblems(self, within: u32)-> [BlueprintProblem] {
+        let mut res: [BlueprintProblem] = [];
+        let place                       = if within == 0u32 { "The blueprint" } else { self.titleOf(within) };
+        for k in self.missingIn(within) { res ~= [BlueprintProblem(within, "", f"${place}: ${k.label} is missing")]; }
+        res
+    }
+
+    /**
+     * @returns: what is wrong with the name of a state
+     * */
+    fn nameProblems(self, n: BlueprintNode)-> [BlueprintProblem] {
+        let name = self.titleOf(n.id);
+        if name == "" { return copy [BlueprintProblem(n.id, BlueprintStates::NAME, "A state has no name")]; }
+        for o in self.nodesIn(n.within) {
+            // told once, for the last ones
+            if o.id == n.id { break; }
+            if self.shapeOf(o.id) == BlueprintShape::STATE && self.titleOf(o.id) == name {
+                return copy [BlueprintProblem(n.id, BlueprintStates::NAME, f"Two states are named ${name}")];
+            }
+        }
+
+        []
+    }
+
+    /**
+     * @returns: the kinds a graph needs a node of and has none (see BlueprintKind.single)
+     * */
+    fn missingIn(self, within: u32)-> [BlueprintKind] {
+        let scope                    = self.innerOf(within);
+        let nodes                    = self.nodesIn(within);
+        let mut res: [BlueprintKind] = [];
+        for k in self._library.kinds() if k.single && scope in k.scopes {
+            let mut found = false;
+            for n in nodes if n.kind == k.name { found = true; }
+            if !found { res ~= [k]; }
         }
 
         res
@@ -333,39 +601,77 @@ pub class Blueprint {
     }
 
     /**
-     * @returns: some nodes and the links between them, to add copies of them (see insert)
+     * @returns: some nodes, the graphs they hold, the links and the transitions between them, to add copies of them (see
+     * insert); a transition whose states are not both among them is left out
      * */
     pub fn extract(self, ids: [u32])-> BlueprintState {
+        let kept = self.heldBy(ids, alone-> true);
         let mut nodes: [BlueprintNode] = [], mut links: [BlueprintLink] = [];
-        for n in self._nodes if Blueprint::isIn(n.id, ids) { nodes ~= [n]; }
-        for l in self._links if Blueprint::isIn(l.from, ids) && Blueprint::isIn(l.to, ids) { links ~= [l]; }
+        for n in self._nodes if Blueprint::isIn(n.id, kept) { nodes ~= [n]; }
+        for l in self._links if Blueprint::isIn(l.from, kept) && Blueprint::isIn(l.to, kept) { links ~= [l]; }
         BlueprintState(nodes-> nodes, links-> links)
     }
 
     /**
-     * Add copies of nodes and of the links between them, with ids of their own
+     * Add copies of nodes, of the graphs they hold and of what is between them, with ids of their own
+     * @info: a node its graph has a single one of (see BlueprintKind.single) is left out when the graph has it
      * @params:
      *    - part: the nodes and the links (see extract)
      *    - by: how far the copies are from the nodes
-     * @returns: the ids of the copies
-     * @throws: BalderError when the library does not have the kind of a node
+     *    - within: the node whose graph they are added to, 0 for the main one
+     * @returns: the ids of the copies in this graph
+     * @throws: BalderError when the library does not have the kind of a node, or the graph does not take it, nothing being
+     * added
      * */
-    pub fn insert(mut self, part: BlueprintState, by: vec2)-> [u32]
+    pub fn insert(mut self, part: BlueprintState, by: vec2, within: u32 = 0u32)-> [u32]
         throws BalderError
     {
-        let mut ids: [u32] = [];
-        for n in part.nodes { ids ~= [self:.addNode(n.kind, n.pos + by, values-> n.values)]; }
-        for l in part.links {
-            let mut from = 0u32, mut to = 0u32;
-            for i in 0us .. part.nodes.len {
-                if part.nodes[i].id == l.from { from = ids[i]; }
-                if part.nodes[i].id == l.to { to = ids[i]; }
+        let mut ids: [(u32, u32)] = [], mut next = self.freeId();
+        for n in part.nodes {
+            let isTop = !isAmong(n.within, part.nodes);
+            if isTop && n.from == 0u32 {
+                let single  = if let Ok(k) = self._library.kindOf(n.kind) { k.single } else { false };
+                let refused = self.nodeRefusal(n.kind, within);
+                if refused != "" {
+                    if single { continue; }
+                    throw copy BalderError(refused);
+                }
             }
 
-            self:.connect(BlueprintPinRef(from, l.fromPin, true), BlueprintPinRef(to, l.toPin, false));
+            // what is held by a node left out is left out with it, and the transition leaving it
+            if !isTop && copyOf(n.within, ids) == 0u32 { continue; }
+            if n.from != 0u32 && (copyOf(n.from, ids) == 0u32 || copyOf(n.to, ids) == 0u32) { continue; }
+
+            ids ~= [(n.id, next)];
+            next += 1u32;
         }
 
-        ids
+        let mut res: [u32] = [];
+        for n in part.nodes {
+            let id = copyOf(n.id, ids);
+            if id == 0u32 { continue; }
+
+            let isTop = !isAmong(n.within, part.nodes);
+            self:.insertNode(BlueprintNode(
+                id,
+                n.kind,
+                if isTop { n.pos + by } else { n.pos },
+                values-> n.values,
+                within-> if isTop { within } else { copyOf(n.within, ids) },
+                from-> copyOf(n.from, ids),
+                to-> copyOf(n.to, ids),
+            ));
+            if isTop { res ~= [id]; }
+        }
+
+        for l in part.links {
+            self:.connect(
+                BlueprintPinRef(copyOf(l.from, ids), l.fromPin, true),
+                BlueprintPinRef(copyOf(l.to, ids), l.toPin, false),
+            );
+        }
+
+        res
     }
 
     /**
@@ -391,6 +697,8 @@ pub class Blueprint {
         for n in self._nodes {
             s:.write(f"\n[[node]]\nid = ${n.id}\nkind = ${toml_file::quoted(n.kind)}\n");
             s:.write(f"x = ${to!{[c8]}(n.pos.x, prec-> DIGITS)}\ny = ${to!{[c8]}(n.pos.y, prec-> DIGITS)}\n");
+            if n.within != 0u32 { s:.write(f"within = ${n.within}\n"); }
+            if n.from != 0u32 { s:.write(f"from = ${n.from}\nto = ${n.to}\n"); }
         }
 
         for n in self._nodes {
@@ -431,8 +739,13 @@ pub class Blueprint {
                     cast!u32(Blueprint::intOf(n, "id", file)),
                     toml_file::stringOf(n, "kind", file),
                     makeVec2(Blueprint::numberOf(n, "x", file), Blueprint::numberOf(n, "y", file)),
+                    within-> Blueprint::idOf(n, "within", file),
+                    from-> Blueprint::idOf(n, "from", file),
+                    to-> Blueprint::idOf(n, "to", file),
                 ));
             }
+
+            self.check(file);
         }
 
         if let Ok(list: &Array) = cfg["value"]? {
@@ -467,6 +780,69 @@ pub class Blueprint {
                 self:.connect(from, to);
             }
         }
+    }
+
+    /**
+     * Check the graphs the nodes of a file are in, and the states of its transitions
+     * @throws: BalderError when a node is in a graph that does not take it, or a transition goes where it cannot
+     * */
+    fn check(self, file: [c8])
+        throws BalderError
+    {
+        for n in self._nodes {
+            let mut refused = "";
+            if n.within != 0u32 && self.innerOf(n.within) == "" { refused = f"the node ${n.within} holds no graph"; }
+
+            let owners = self.ownersOf(n.id);
+            if owners.len > self._nodes.len { refused = "it is in its own graph"; }
+            if let Ok(k) = self._library.kindOf(n.kind) && refused == "" {
+                if !self._library.isIn(k, self.innerOf(n.within)) { refused = "it has no place in its graph"; }
+                if k.shape == BlueprintShape::TRANSITION {
+                    if refused == "" { refused = self.transitionRefusal(n.from, n.to); }
+                    if let Ok(f) = self.nodeOf(n.from) && f.within != n.within {
+                        refused = "its states are not in its graph";
+                    }
+                } else if n.from != 0u32 || n.to != 0u32 {
+                    refused = "only a transition goes from a state to another one";
+                }
+            }
+
+            if refused != "" { throw copy BalderError(f"${file}: the node ${n.id} (${n.kind}): ${refused}"); }
+        }
+    }
+
+    /**
+     * @returns: an id no node has
+     * */
+    fn freeId(self)-> u32 {
+        let mut id = 1u32;
+        for n in self._nodes if n.id >= id { id = n.id + 1u32; }
+        id
+    }
+
+    /**
+     * @returns: some nodes with those of the graphs they hold and the transitions they are the states of, and those of their
+     * graphs
+     * @params:
+     *    - alone: true for the transitions between these nodes only, those of a single one being left out, even among them
+     * */
+    fn heldBy(self, ids: [u32], alone: bool)-> [u32] {
+        let mut res: [u32] = [];
+        for id in ids if !alone || self.shapeOf(id) != BlueprintShape::TRANSITION { res ~= [id]; }
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for n in self._nodes if !Blueprint::isIn(n.id, res) {
+                let from = Blueprint::isIn(n.from, res), to = Blueprint::isIn(n.to, res);
+                if Blueprint::isIn(n.within, res) || (from && to) || (!alone && (from || to)) {
+                    res ~= [n.id];
+                    changed = true;
+                }
+            }
+        }
+
+        res
     }
 
     /**
@@ -525,6 +901,22 @@ pub class Blueprint {
 
         res ~ [id]
     }
+}
+
+/**
+ * @returns: true iif a node is among others, by its id
+ * */
+fn isAmong(id: u32, nodes: [BlueprintNode])-> bool {
+    for n in nodes if n.id == id { return true; }
+    false
+}
+
+/**
+ * @returns: the id of the copy of a node, 0 when it was not copied
+ * */
+fn copyOf(id: u32, copies: [(u32, u32)])-> u32 {
+    for c in copies if c._0 == id { return c._1; }
+    0u32
 }
 
 /**
@@ -602,6 +994,17 @@ pub mod Blueprint {
     {
         if let Ok(Int(value-> i)) = entry[key]? { return i; }
         throw copy BalderError(f"${file}: '${key}' must be a whole number");
+    }
+
+    /**
+     * @returns: the id of a node an entry of a file gives, 0 when the entry is missing
+     * @throws: BalderError when the entry is not a whole number
+     * */
+    fn idOf(entry: &Config, key: [c8], file: [c8])-> u32
+        throws BalderError
+    {
+        if !(entry[key]?).hasValue { return 0u32; }
+        cast!u32(Blueprint::intOf(entry, key, file))
     }
 
     /**
