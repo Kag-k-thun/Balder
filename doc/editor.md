@@ -419,6 +419,10 @@ game watched, to choose among those having the blueprint, and tells whether it i
   transition holds the game before it is taken, one on a state before it is entered.
 - The game plays the file saved, which the side recalls while the blueprint has unsaved changes.
 
+The script of the flow of the game, a `.flow` file, is opened by the same document as the graph it stands for, its text being
+what is edited and saved (see *The script as a graph* in `doc/flow.md`). It has nothing of the library of the game, which can be
+loaded again meanwhile.
+
 ### The interfaces
 
 A `.gui` file is a document too (`GuiDocument`), made by *New interface* in the menu of the Files panel, opened from this

@@ -4,6 +4,7 @@ use balder_editor::{blueprint_document, blueprint_panel, value_text};
 use balder_editor::activity::{documents, editor_context, play_bar};
 use balder::blueprint::pin_ref;
 use balder::core::application::signal;
+use balder::game::flow::{flow_pairs, game_flow};
 use balder::interface::loader::registry::behaviors;
 use balder::interface::widget::blueprint::marks;
 use balder::interface::widget::button::dropdown;
@@ -41,6 +42,8 @@ def LONGEST = 24us;
  * @info:
  * - the time is the one of the game: once it is paused, what is lit stays so
  * - the breakpoints are those of the documents opened, given to the game at each update (see SceneLogic::setBreaks)
+ * - the flow of the game has nodes of its own, made again as the game starts: they are the ones of the script saved, unless it
+ *   changed since then (see FlowPairs)
  * - Play and Step let the blueprint held go on; those held at the same tick are shown one after the other
  * */
 #[behavior]
@@ -60,6 +63,9 @@ pub class BlueprintWatch over Behavior {
 
     // The node held last, by its uid, and how many times it was, not to show it twice
     let mut _shown: (usize, u32) = (0us, 0u32);
+
+    // How many times the flow was held as it was shown last, 0 once it goes on
+    let mut _shownFlow: u32 = 0u32;
 
     // The time since the game was read
     let mut _sinceRead: u64 = 0u64;
@@ -84,6 +90,7 @@ pub class BlueprintWatch over Behavior {
     pub fn bind(mut self) {
         if let Ok(dmut l) = alias self:.logic() { l:.setTraced(true); }
         self._docs:.shown():.connect(&self:.onShown);
+        self._play:.onFlowStarted(&self:.giveFlowBreaks);
     }
 
     /*!
@@ -144,7 +151,8 @@ pub class BlueprintWatch over Behavior {
     pub fn update(mut self, delta: Duration) {
         if self.isPlayed() {
             self:.giveBreaks();
-            self:.showHeld();
+            self:.giveFlowBreaks();
+            if !self:.showFlowHeld() { self:.showHeld(); }
         }
 
         if !self._ctx.blueprint.hasValue { return; }
@@ -161,6 +169,7 @@ pub class BlueprintWatch over Behavior {
     fn giveBreaks(mut self) {
         let mut breaks: [([c8], [u32])] = [];
         for d in self._docs:.documents() if let b: &BlueprintDocument = d {
+            if b.isFlow { continue; }
             let ids = b.breaks();
             if ids.len != 0us { breaks ~= [(qualifiedPath(b.path), ids)]; }
         }
@@ -198,7 +207,12 @@ pub class BlueprintWatch over Behavior {
      * Show the breakpoints of the blueprint shown, and what the node watched does with it
      * */
     fn show(mut self) {
-        let dmut d                   = if let Ok(dmut d) = alias self._ctx.blueprint { alias d } else { return; };
+        let dmut d = if let Ok(dmut d) = alias self._ctx.blueprint { alias d } else { return; };
+        if d.isFlow {
+            self:.showFlow(d);
+            return;
+        }
+
         let dmut runs: [&ActorLogic] = [];
         if self.isPlayed() {
             if let Ok(dmut l) = alias self:.logic() { runs = alias l:.running(qualifiedPath(d.path)); }
@@ -256,6 +270,131 @@ pub class BlueprintWatch over Behavior {
             self.runningOf(alias d, watched)
         };
         self:.setText(STATE, if d.unsaved { state ~ ". The game plays the file saved" } else { state });
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          FLOW          =======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Give the flow of the game the breakpoints of its document
+     * */
+    fn giveFlowBreaks(mut self) {
+        let dmut g            = if let Ok(dmut g) = alias self:.game() { alias g } else { return; };
+        let dmut t            = if let Ok(dmut t) = alias g.trace { alias t } else { return; };
+        let mut breaks: [u32] = [];
+        for d in self._docs:.documents() if let b: &BlueprintDocument = d {
+            if !self.isPlayedFlow(b) { continue; }
+            let ids = b.breaks();
+            if ids.len != 0us { for p in FlowPairs::of_(g.states, b.savedStates) if p._1 in ids { breaks ~= [p._0]; } }
+        }
+
+        if breaks != t.breaks { t.breaks = breaks; }
+    }
+
+    /**
+     * Pause the game its flow holds at a breakpoint, and show the flow at the node holding it, once each time it is
+     * @returns: true iif the flow is held
+     * */
+    fn showFlowHeld(mut self)-> bool {
+        let dmut g = if let Ok(dmut g) = alias self:.game() { alias g } else { return false; };
+        let t      = if let Ok(t) = g.trace { t } else { return false; };
+        let id     = if let Ok(id) = t.held { id } else {
+            self._shownFlow = 0u32;
+            return false;
+        };
+
+        if let Ok(e) = self._ctx.editor { if !e.paused { self._play:.pause(); } }
+        if self._shownFlow == t.holds { return true; }
+
+        self._shownFlow = t.holds;
+        for dmut d in alias self._docs:.documents() if let dmut b: &BlueprintDocument = alias d {
+            if !self.isPlayedFlow(b) { continue; }
+            let shown = if let Ok(s) = self._ctx.blueprint { s is b } else { false };
+            if !shown { self._docs:.switchDocument(alias b); }
+            for p in FlowPairs::of_(g.states, b.savedStates) if p._0 == id { self._panel:.reveal(p._1); }
+            self:.show();
+        }
+
+        self._ctx:.setStatus("The flow is held at a breakpoint: F5 goes on, F6 plays one tick, F8 stops the game");
+        true
+    }
+
+    /**
+     * Show the breakpoints of a flow, and what the one of the game does when it is the same
+     * */
+    fn showFlow(mut self, d: &BlueprintDocument) {
+        self:.listRuns([]);
+        let dmut g = if let Ok(dmut g) = alias self:.game() && self.isPlayedFlow(d) { alias g } else {
+            self._panel:.setMarks(BlueprintMarks(breaks-> d.breaks()));
+            self:.setText(
+                STATE,
+                if !self.isPlayedFlow(d) {
+                    "The project has another flow, see its settings"
+                } else if self.isPlayed() {
+                    "The scene is played alone: play the main scene to run it"
+                } else {
+                    "Play the main scene to watch it"
+                },
+            );
+            return;
+        };
+
+        let pairs = FlowPairs::of_(g.states, d.savedStates);
+        if pairs.len == 0us {
+            self._panel:.setMarks(BlueprintMarks(breaks-> d.breaks()));
+            self:.setText(STATE, "The script changed since the game started: play it again to watch it");
+            return;
+        }
+
+        let mut ran: [u32] = [], mut held: (u32)? = none, mut failed: (u32)? = none;
+        if let Ok(t) = g.trace {
+            ran = t.ranWithin(LIT);
+            if let Ok(id) = t.held { held = idIn(pairs, id); }
+        }
+        if g.failed != 0u32 { failed = idIn(pairs, g.failed); }
+
+        self._panel:.setMarks(
+            BlueprintMarks(
+                ran-> copy [p._1 for p in pairs if p._0 in ran],
+                waiting-> copy [p._1 for p in pairs if p._0 in g.waiting()],
+                held-> held,
+                failed-> failed,
+                breaks-> d.breaks(),
+            ),
+        );
+
+        let state = if g.problem != "" {
+            f"Stopped: ${g.problem}"
+        } else if held.hasValue {
+            "Held at a breakpoint"
+        } else if g.state == "" {
+            "Between two states"
+        } else {
+            f"In the state ${g.state}"
+        };
+        self:.setText(STATE, if d.unsaved { state ~ ". The game plays the file saved" } else { state });
+    }
+
+    /**
+     * @returns: the flow of the game played, none without one
+     * */
+    fn game(mut self)-> dmut (&GameFlow)? {
+        if let Ok(dmut e) = alias self._ctx.editor { if let Ok(dmut g) = alias e.game { return (alias g)?; } }
+        none
+    }
+
+    /**
+     * @returns: true iif a document is the flow the project names
+     * */
+    fn isPlayedFlow(self, d: &BlueprintDocument)-> bool {
+        if !d.isFlow { return false; }
+        if let Ok(p) = self._ctx.project { return p.flow != "" && qualifiedPath(p.flow) == qualifiedPath(d.path); }
+        false
     }
 
     /**
@@ -350,6 +489,14 @@ pub class BlueprintWatch over Behavior {
     fn setText(mut self, path: [c8], text: [c8]) {
         if let Ok(dmut l: &Label) = self._ctx.gui:.find(path) { l:.setText(text); }
     }
+}
+
+/**
+ * @returns: the id paired with another one, none when there is none
+ * */
+fn idIn(pairs: [(u32, u32)], id: u32)-> (u32)? {
+    for p in pairs if p._0 == id { return (p._1)?; }
+    none
 }
 
 /**

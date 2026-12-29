@@ -1,13 +1,15 @@
 in blueprint_document;
 
-use balder::blueprint::{change, graph, shape, state};
+use balder::blueprint::{change, graph, problem, shape, state};
 use balder::core::error;
+use balder::game::flow::{flow_layout, flow_source, flow_state, flow_version};
 use balder::math::vector;
 use balder::scene::editable;
 use balder::utils::path;
 
 use balder_editor::{document, history};
 use balder_editor::command::blueprint_edit;
+use balder_editor::files::file_kind;
 
 use std::fs;
 
@@ -19,12 +21,25 @@ use std::fs;
  * game: as the library of the game is closed the document keeps the text its file would have (see forget), read again with
  * the kinds registered next (see restore), its history starting again; while it cannot be read it only tells why (see
  * problem), and saves that text.
+ *
+ * The script of the flow of a game (a .flow file) is opened as the graph it stands for: its text is what is saved, following the
+ * graph each time a script can hold it (see FlowSource), and the places of its states go in a file beside it. It has nothing of
+ * the library of the game.
  * */
 pub class BlueprintDocument over Document {
 
     // The graph edited, none while it cannot be read, and the label of its kind
     let dmut _graph: (&Blueprint)? = none;
     let mut _label: [c8]           = "";
+
+    // The script the graph is the one of, none for a .blueprint file, and what its files held as they were read or written last
+    let dmut _source: (&FlowSource)?  = none;
+    let mut _savedText: [c8]          = "";
+    let mut _savedLayout: [c8]        = "";
+    let mut _savedStates: [FlowState] = [];
+
+    // The text of the script found on the disk that the document was not made from, told once before it is written over
+    let mut _found: [c8] = "";
 
     // The nodes and the links as the history knows them
     let mut _kept: BlueprintState = BlueprintState();
@@ -44,7 +59,7 @@ pub class BlueprintDocument over Document {
 
     /**
      * @params:
-     *    - file: the project path of the .blueprint file
+     *    - file: the project path of the .blueprint or of the .flow file
      * @throws: BalderError when the file cannot be read; one that is not a blueprint, or of a kind not registered, is
      * opened, telling why it cannot be shown
      * */
@@ -52,12 +67,7 @@ pub class BlueprintDocument over Document {
         throws BalderError
     {
         self._path = file;
-        self._text = {
-            readFile(projectPath(file))
-        } catch {
-            err => { throw copy BalderError(f"Failed to read the blueprint ${file}: ${err}"); }
-        };
-
+        self._text = self.readText();
         self:.restore();
     }
 
@@ -90,6 +100,30 @@ pub class BlueprintDocument over Document {
     @field
     pub fn problem(self)-> [c8] {
         self._problem
+    }
+
+    /**
+     * @returns: true iif the document is the script of the flow of a game
+     * */
+    @field
+    pub fn isFlow(self)-> bool {
+        FileKinds::kindOf(Path(self._path).file(), false) == FileKind::FLOW
+    }
+
+    /**
+     * @returns: the states of the script as it was read or saved last, each part telling its node (see FlowPairs)
+     * */
+    @field
+    pub fn savedStates(self)-> [FlowState] {
+        self._savedStates
+    }
+
+    /**
+     * @returns: what keeps the blueprint from being used, or a script from holding the graph
+     * */
+    pub fn problems(self)-> [BlueprintProblem] {
+        if let Ok(s) = self._source { return s.problems(); }
+        if let Ok(g) = self._graph { g.problems() } else { [] }
     }
 
     /**
@@ -190,20 +224,30 @@ pub class BlueprintDocument over Document {
         let told  = changeOf(self._kept, after, g.library());
         if told.len == 0us { return false; }
 
-        let before = self._kept;
+        let before = self._kept, old = self.version();
         self._kept = after;
-        self._history:.push(copy BlueprintCommand(alias self, before, after, told));
+        if let Ok(dmut s) = alias self._source { s:.keep(); }
+        self._history:.push(copy BlueprintCommand(alias self, (before, old), (after, self.version()), told));
         self._history:.endMerge();
         self._history:.setChange(told);
         true
     }
 
     /**
-     * Give the graph the nodes and the links of a state, out of the history (see BlueprintCommand)
+     * Give the graph the nodes and the links of a state, out of the history (see BlueprintCommand), and the script the text it
+     * had with them
      * */
-    pub fn take(mut self, state: BlueprintState) {
+    pub fn take(mut self, state: BlueprintState, version: (FlowVersion)?) {
         if let Ok(dmut g) = alias self._graph { g:.restore(state); }
+        if let Ok(dmut s) = alias self._source { if let Ok(v) = version { s.version = v; } }
         self._kept = state;
+    }
+
+    /**
+     * @returns: the text of the script and the nodes of its parts, none for a .blueprint file
+     * */
+    fn version(self)-> (FlowVersion)? {
+        if let Ok(s) = self._source { (s.version)? } else { none }
     }
 
     /**
@@ -234,26 +278,110 @@ pub class BlueprintDocument over Document {
     }
 
     /**
-     * Write the blueprint in its file
-     * @throws: BalderError when the file cannot be written
+     * Write the blueprint in its file, the places of the states of a script in the one beside it once they changed
+     * @throws: BalderError when the file cannot be written, when a script cannot hold the graph, or the first time its file is
+     * found changed by something else
      * */
     pub fn save(mut self)
         throws BalderError
     {
+        if self.isFlow { self:.checkScript(); }
+
         let text = self.content();
-        {
-            writeFile(projectPath(self._path), text);
-        } catch {
-            err => { throw copy BalderError(f"Failed to write the blueprint ${self._path}: ${err}"); }
+        self.write(self._path, text);
+        if let Ok(s) = self._source {
+            let layout = s.layout;
+            if layout != self._savedLayout { self.write(self._path ~ FlowLayout::EXTENSION, layout); }
+            self._savedLayout = layout;
+            self._savedStates = s.version.states;
         }
 
+        self._savedText = text;
+        self._found = "";
         self._history:.markSaved();
+    }
+
+    /**
+     * Check that the script holds the graph, and that nothing else changed its file
+     * */
+    fn checkScript(mut self)
+        throws BalderError
+    {
+        let problems = self.problems();
+        if problems.len != 0us {
+            throw copy BalderError(
+                f"${self.name} is not saved, a script cannot hold its graph: ${problems[0].message}",
+            );
+        }
+
+        let mut found = "";
+        {
+            found = self.readText();
+        } catch {
+            _: &BalderError => { return; } // removed: it is written again
+        }
+
+        if found != self._savedText && found != self._found {
+            self._found = found;
+            throw copy BalderError(
+                f"${self.name} was changed by something else since it was opened: save it again to write over it",
+            );
+        }
+    }
+
+    fn write(self, file: [c8], text: [c8])
+        throws BalderError
+    {
+        {
+            writeFile(projectPath(file), text);
+        } catch {
+            err => { throw copy BalderError(f"Failed to write the blueprint ${file}: ${err}"); }
+        }
+    }
+
+    /**
+     * Read a script again when something else changed its file, its history starting again; the graph is kept while it has
+     * changes not saved
+     * @returns: true iif it changed
+     * */
+    pub fn readAgain(mut self)-> bool {
+        if !self.isFlow || self.unsaved { return false; }
+
+        let mut text = "";
+        {
+            text = self.readText();
+        } catch {
+            _: &BalderError => { return false; } // removed: the graph is the last one it had
+        }
+
+        if text == self._savedText { return false; }
+        self._text = text;
+        self._graph = none;
+        self._source = none;
+        self._view = none;
+        self:.restore();
+        self._history:.restart();
+        true
+    }
+
+    /**
+     * @returns: the text of its file
+     * */
+    fn readText(self)-> [c8]
+        throws BalderError
+    {
+        {
+            readFile(projectPath(self._path))
+        } catch {
+            err => { throw copy BalderError(f"Failed to read the blueprint ${self._path}: ${err}"); }
+        }
     }
 
     /**
      * @returns: the text its file would have
      * */
     fn content(self)-> [c8] {
+        if let Ok(s) = self._source { return s.version.text; }
         if let Ok(g) = self._graph { return g.text(); }
         self._text
     }
@@ -268,10 +396,10 @@ pub class BlueprintDocument over Document {
 
     /**
      * Forget what may be of the library of the game, which is about to be closed: the blueprint is kept as the text of its
-     * file
+     * file; a script has nothing of it
      * */
     pub fn forget(mut self) {
-        if !self._graph.hasValue { return; }
+        if !self._graph.hasValue || self.isFlow { return; }
 
         let unsaved = self._history.unsaved;
         self._text = dcopy self.content();
@@ -288,6 +416,11 @@ pub class BlueprintDocument over Document {
      * */
     pub fn restore(mut self) {
         if self._graph.hasValue { return; }
+        if self.isFlow {
+            self:.restoreFlow();
+            return;
+        }
+
         {
             let dmut g = alias Blueprint::parse(self._text, self._path);
             self._label = g.library().label;
@@ -295,6 +428,38 @@ pub class BlueprintDocument over Document {
             self._graph = (alias g)?;
             self._problem = "";
             self._text = "";
+        } catch {
+            err: &BalderError => { self._problem = err.msg; }
+        }
+    }
+
+    /**
+     * Read the script kept as a text, the document telling why when it is not one; its states are placed by themselves when the
+     * file of their places cannot be read
+     * */
+    fn restoreFlow(mut self) {
+        self._savedText = self._text;
+        self._savedStates = [];
+        let layout = {
+            readFile(projectPath(self._path ~ FlowLayout::EXTENSION))
+        } catch {
+            _ => { "" }
+        };
+
+        {
+            let dmut s = {
+                copy FlowSource(self._text, self._path, layout)
+            } catch {
+                _: &BalderError => { copy FlowSource(self._text, self._path, "") }
+            };
+            let dmut g = alias s:.graph();
+            self._label = g.library().label;
+            self._kept = g.state();
+            self._savedLayout = s.layout;
+            self._savedStates = s.version.states;
+            self._graph = (alias g)?;
+            self._source = (alias s)?;
+            self._problem = "";
         } catch {
             err: &BalderError => { self._problem = err.msg; }
         }

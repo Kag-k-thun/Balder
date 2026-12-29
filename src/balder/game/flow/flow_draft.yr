@@ -1,0 +1,309 @@
+in flow_draft;
+
+use balder::blueprint::{graph, node, pin_ref, problem, shape, states};
+use balder::game::flow::{flow_action, flow_calls, flow_program, flow_state, flow_transition, flow_values};
+use balder::math::vector;
+use balder::scene::property::{kind, value};
+use balder::utils::syntax::scanner;
+
+use std::{conv, syntax};
+
+/**
+ * What a script would hold for a machine of states edited on a canvas, the reverse of FlowGraph: its states, each part telling
+ * its node, and what the machine has that no script can hold
+ * @info: the graphs of the scripts are chains of actions, and a transition is taken by a single event
+ * */
+@final
+pub class FlowDraft {
+
+    // The machine
+    let _graph: &Blueprint;
+
+    // The name of the state it starts in, and its states in the order of their nodes
+    let mut _start: [c8]         = "";
+    let mut _states: [FlowState] = [];
+
+    // What cannot be written
+    let mut _problems: [BlueprintProblem] = [];
+
+    // The nodes that have a place in the script
+    let mut _known: [u32] = [];
+
+    pub self (graph: &Blueprint)
+        with _graph = graph
+    {
+        let mut hasAny = false;
+        for n in graph.nodesIn(0u32) {
+            match graph.shapeOf(n.id) {
+                BlueprintShape::ENTRY => {
+                    for t in graph.transitionsOf(n.id) { self._start = graph.titleOf(t.to); }
+                }
+                BlueprintShape::ANY => {
+                    if hasAny { self:.refuse(n.id, "", "a script has one Any state"); }
+                    hasAny = true;
+                    self._states ~= [FlowState("", transitions-> self:.transitions(n.id), id-> n.id)];
+                }
+                BlueprintShape::STATE => { self:.readState(n.id); }
+                _                     => {}
+            }
+        }
+    }
+
+    /**
+     * @returns: the name of the state it starts in, empty without any
+     * */
+    @field
+    pub fn start(self)-> [c8] {
+        self._start
+    }
+
+    /**
+     * @returns: the states, in the order of their nodes
+     * */
+    @field
+    pub fn states(self)-> [FlowState] {
+        self._states
+    }
+
+    /**
+     * @returns: what the machine has that a script cannot hold, besides the problems of any blueprint (see Blueprint.problems)
+     * */
+    @field
+    pub fn problems(self)-> [BlueprintProblem] {
+        self._problems
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          STATES          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    fn readState(mut self, id: u32) {
+        let name = self._graph.titleOf(id);
+        if name != "" && !Scanner::isName(name) {
+            self:.refuse(
+                id,
+                BlueprintStates::NAME,
+                f"'${name}' is not a name: letters, digits, - and _, starting with a letter",
+            );
+        }
+
+        let enter       = self:.chain(id, BlueprintStates::ENTER);
+        let leave       = self:.chain(id, BlueprintStates::LEAVE);
+        let transitions = self:.transitions(id);
+        self:.refuseUnknown(id);
+        self._states ~= [FlowState(name, enter-> enter, leave-> leave, transitions-> transitions, id-> id)];
+    }
+
+    /**
+     * @returns: the transitions leaving a state, in the order they are taken
+     * */
+    fn transitions(mut self, id: u32)-> [FlowTransition] {
+        let mut res: [FlowTransition] = [], mut orders: [f32] = [];
+        for t in self._graph.transitionsOf(id) {
+            let mut take = 0u32;
+            for n in self._graph.nodesIn(t.id) if n.kind == BlueprintStates::TAKE { take = n.id; }
+            if take == 0u32 { continue; } // told by the problems of the blueprint
+
+            self._known ~= [take];
+            let order   = self:.number(take, "order");
+            let actions = self:.chain(t.id, BlueprintStates::TAKEN);
+            if let Ok(e) = self:.eventOf(t.id, take) {
+                // the last one among those of the same order
+                let mut at = res.len;
+                while at > 0us && orders[at - 1us] > order { at -= 1us; }
+
+                let made = FlowTransition(
+                    e.event,
+                    node-> e.node,
+                    name-> e.name,
+                    values-> e.values,
+                    seconds-> e.seconds,
+                    to-> self._graph.titleOf(t.to),
+                    actions-> actions,
+                    id-> t.id,
+                );
+                res = res[0us .. at] ~ [made] ~ res[at .. $];
+                orders = orders[0us .. at] ~ [order] ~ orders[at .. $];
+            }
+
+            self:.refuseUnknown(t.id);
+        }
+
+        res
+    }
+
+    /**
+     * @returns: what takes a transition, without what it does nor where it goes, none when nothing does
+     * @params:
+     *    - id: the transition
+     *    - take: its node *Take it*
+     * */
+    fn eventOf(mut self, id: u32, take: u32)-> (FlowTransition)? {
+        let links = self._graph.linksOf(BlueprintPinRef(take, "if", false));
+        let mut n = BlueprintNode(0u32, "", vec2());
+        for l in links { if let Ok(found) = self._graph.nodeOf(l.from) { n = found; } }
+        if n.id == 0u32 {
+            self:.refuse(id, "", "nothing takes it: link a signal, an action or a time to its Take it");
+            return none;
+        }
+
+        self._known ~= [n.id];
+        match n.kind {
+            FlowNodes::SIGNAL => {
+                let node = self:.nodePath(n.id), name = self:.name(n.id, "signal", "signal");
+                return (FlowTransition(
+                    FlowEvent::SIGNAL,
+                    node-> node,
+                    name-> name,
+                    values-> self:.values(n.id),
+                    to-> "",
+                ))?;
+            }
+            FlowNodes::ACTION => {
+                return (FlowTransition(
+                    FlowEvent::ACTION,
+                    name-> self:.name(n.id, "action", "input action"),
+                    to-> "",
+                ))?;
+            }
+            _ => {
+                let seconds = self:.number(n.id, "seconds");
+                if seconds < 0.0f { self:.refuse(n.id, "seconds", "a time is not negative"); }
+                return (FlowTransition(FlowEvent::AFTER, seconds-> seconds, to-> ""))?;
+            }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          ACTIONS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the actions following an event of a graph, one after the other
+     * */
+    fn chain(mut self, within: u32, event: [c8])-> [FlowAction] {
+        let mut at = 0u32;
+        for n in self._graph.nodesIn(within) if n.kind == event {
+            if at != 0u32 {
+                self:.refuse(n.id, "", "it is there twice");
+            } else {
+                at = n.id;
+            }
+            self._known ~= [n.id];
+        }
+
+        let mut res: [FlowAction] = [];
+        while at != 0u32 {
+            let links = self._graph.linksOf(BlueprintPinRef(at, "then", true));
+            at = 0u32;
+            for l in links {
+                if l.to in self._known {
+                    self:.refuse(l.to, "", "it is reached twice, a script doing one thing after the other");
+                } else {
+                    self._known ~= [l.to];
+                    res ~= [self:.action(l.to)];
+                    at = l.to;
+                }
+            }
+        }
+
+        res
+    }
+
+    fn action(mut self, id: u32)-> FlowAction {
+        let kind = if let Ok(n) = self._graph.nodeOf(id) { n.kind } else { "" };
+        if kind == FlowNodes::SLOT {
+            let node = self:.nodePath(id), name = self:.name(id, "slot", "slot");
+            return FlowAction(node, name, values-> self:.values(id), id-> id);
+        }
+
+        let mut values: [PropertyValue] = [];
+        if let Ok(p) = FlowCalls::paramOf(kind) {
+            if p._1 == PropertyKind::NUMBER {
+                values = copy [PropertyValue::number(self:.number(id, p._0))];
+            } else {
+                let text = self._graph.valueOf(id, p._0);
+                if text == "" { self:.refuse(id, p._0, f"it names no ${p._0}"); }
+                values = copy [PropertyValue::text(text)];
+            }
+        }
+
+        FlowAction("", kind, values-> values, id-> id)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          VALUES          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    fn nodePath(mut self, id: u32)-> [c8] {
+        let path = self._graph.valueOf(id, "node");
+        if path == "" { self:.refuse(id, "node", "it names no node of the scene"); }
+        path
+    }
+
+    fn name(mut self, id: u32, pin: [c8], what: [c8])-> [c8] {
+        let name = self._graph.valueOf(id, pin);
+        if !Scanner::isName(name) {
+            self:.refuse(
+                id,
+                pin,
+                if name == "" { f"it names no ${what}" } else { f"'${name}' is not the name of a ${what}" },
+            );
+        }
+
+        name
+    }
+
+    fn number(mut self, id: u32, pin: [c8])-> f32 {
+        let text = self._graph.valueOf(id, pin);
+        if text == "" { return 0.0f; }
+        if let Ok(n) = (to!{f32} (text))? { return n; }
+
+        self:.refuse(id, pin, f"'${text}' is not a number");
+        0.0f
+    }
+
+    fn values(mut self, id: u32)-> [PropertyValue] {
+        let text = self._graph.valueOf(id, "values");
+        {
+            return FlowValues::parse(text);
+        } catch {
+            e: &SyntaxError => { self:.refuse(id, "values", e.msg); }
+        }
+
+        []
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          PROBLEMS          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    fn refuse(mut self, id: u32, pin: [c8], why: [c8]) {
+        self._problems ~= [BlueprintProblem(id, pin, f"${self._graph.titleOf(id)}: ${why}")];
+    }
+
+    /**
+     * Refuse the nodes of a graph the script would lose
+     * */
+    fn refuseUnknown(mut self, within: u32) {
+        for n in self._graph.nodesIn(within) if n.id !in self._known {
+            self:.refuse(n.id, "", "nothing leads to it, the script would lose it");
+        }
+    }
+}

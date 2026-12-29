@@ -80,5 +80,30 @@ of the line, or between `/*` and `*/`.
 - **In the editor**, Play runs the flow from the main scene; another scene is played alone, without it. The same goes for
   `balder-runtime --scene`.
 
+## The script as a graph
+
+A `.flow` file opens in the editor as the graph of its states, from the Files panel, whose menu makes a new one (*New blueprint*,
+*Game flow*). It is edited on the canvas of the blueprints (see *The behaviours* in `doc/blueprints.md`): a state holds what
+*On enter* and *On leave* do, a transition what takes it, linked to *Take it*, and what *On take* does. The `order` of *Take it*
+is the order the transitions of a state are written in.
+
+- **The script is the document.** An edit changes the part of the text it is about: the comments and the formatting of the rest
+  stay as they are. What is removed goes with the comments glued over it and the one ending its line; a transition moved to
+  another state is written again, without the comments it held.
+- **What a script cannot hold** is listed among the problems: a transition nothing takes yet, an action nothing leads to, a name
+  that is not one. The text stays the last one it could be meanwhile, and the file is not saved until they are solved.
+- **The places of the states** are in a file beside the script, `game.flow.layout`, written once a state is moved or added, so
+  that moving one leaves the script as it is. Without it the states are placed by themselves. The Files panel renames, copies
+  and removes it with the script. The nodes inside a state or a transition are always placed by themselves as the file is
+  opened.
+- **Edited elsewhere**, the script is read again when the graph has no unsaved changes; otherwise the first save tells it, and
+  the second one writes over it.
+- **In Play**, the graph shows the state the game is in, and F9 gives breakpoints to its states, transitions and actions, as for
+  the blueprints. The game runs the script it started with: once another one is saved, the graph is watched again from the next
+  Play.
+
+`FlowSource` holds the text and the graph: `FlowDraft` reads the states back from the graph, and `FlowWriter` edits the text to
+hold them.
+
 `GameFlow` makes of the script a machine of states run as the behaviours (see `doc/blueprints.md`): `FlowScript` reads it, each
 part telling its place in the text, and `FlowGraph` gives the machine.

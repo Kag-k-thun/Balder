@@ -45,18 +45,12 @@ pub class FlowReader {
     pub fn read(mut self)-> ([c8], [FlowState])
         throws SyntaxError
     {
-        self:.keyword("start");
-        let start = self:.name("the name of a state");
-        self:.expect(";");
-
-        let mut states: [FlowState] = [];
-        while self._scanner:.peek().kind != TokenKind::EOF {
-            let s = self:.state();
-            for o in states if o.name == s.name {
+        let (start, states) = self:.parts();
+        for i, s in states {
+            for o in states[0us .. i] if o.name == s.name {
                 let what = if s.name == "" { "'any' is written" } else { f"the state '${s.name}' is" };
                 throw copy SyntaxError(f"${what} twice", s.line, s.col);
             }
-            states ~= [s];
         }
 
         if !FlowReader::has(states, start.text) {
@@ -72,6 +66,23 @@ pub class FlowReader {
         (start.text, states)
     }
 
+    /**
+     * Read the parts of a script being edited, whose states may not be all there (see FlowWriter)
+     * @returns: the name of the state the flow starts in, where it is written, and the states in their order
+     * @throws: SyntaxError at the first thing that is not one of a script
+     * */
+    pub fn parts(mut self)-> (Token, [FlowState])
+        throws SyntaxError
+    {
+        self:.keyword("start");
+        let start = self:.name("the name of a state");
+        self:.expect(";");
+
+        let mut states: [FlowState] = [];
+        while self._scanner:.peek().kind != TokenKind::EOF { states ~= [self:.state()]; }
+        (start, states)
+    }
+
     /*!
      * ====================================================================================================
      * ====================================================================================================
@@ -83,26 +94,34 @@ pub class FlowReader {
     fn state(mut self)-> FlowState
         throws SyntaxError
     {
-        let first    = self:.take();
-        let mut name = "";
+        let first        = self:.take();
+        let mut name     = "";
+        let mut nameSpan = Span(first.start, first.end);
         if first.kind == TokenKind::IDENT && first.text == "state" {
-            name = self:.name("the name of the state").text;
+            let t = self:.name("the name of the state");
+            name = t.text;
+            nameSpan = Span(t.start, t.end);
         } else if first.kind != TokenKind::IDENT || first.text != "any" {
             throw self._scanner.expected(first, "'state' or 'any'");
         }
 
         let from = self:.expect("{").end;
         let mut enter: [FlowAction] = [], mut leave: [FlowAction] = [];
-        let mut hasEnter = false, mut hasLeave = false;
+        let mut enterSpan = Span(0us, 0us), mut enterBody = Span(0us, 0us);
+        let mut leaveSpan = Span(0us, 0us), mut leaveBody = Span(0us, 0us);
         let mut transitions: [FlowTransition] = [];
         while !self._scanner:.isDelim("}") {
             let t = self:.take();
-            if t.kind == TokenKind::IDENT && t.text == "enter" && name != "" && !hasEnter {
-                enter = self:.block();
-                hasEnter = true;
-            } else if t.kind == TokenKind::IDENT && t.text == "leave" && name != "" && !hasLeave {
-                leave = self:.block();
-                hasLeave = true;
+            if t.kind == TokenKind::IDENT && t.text == "enter" && name != "" && enterSpan.end == 0us {
+                let (actions, body) = self:.block();
+                enter = actions;
+                enterBody = body;
+                enterSpan = Span(t.start, self._end);
+            } else if t.kind == TokenKind::IDENT && t.text == "leave" && name != "" && leaveSpan.end == 0us {
+                let (actions, body) = self:.block();
+                leave = actions;
+                leaveBody = body;
+                leaveSpan = Span(t.start, self._end);
             } else if t.kind == TokenKind::IDENT && t.text == "on" {
                 transitions ~= [self:.onEvent(t)];
             } else if t.kind == TokenKind::IDENT && t.text == "after" {
@@ -125,6 +144,11 @@ pub class FlowReader {
             col-> first.col,
             span-> Span(first.start, self._end),
             body-> Span(from, to),
+            nameSpan-> nameSpan,
+            enterSpan-> enterSpan,
+            enterBody-> enterBody,
+            leaveSpan-> leaveSpan,
+            leaveBody-> leaveBody,
         )
     }
 
@@ -138,17 +162,21 @@ pub class FlowReader {
         let mut values: [PropertyValue] = [];
         if node != "" && self._scanner:.isDelim("(") { values = self:.values(); }
 
-        let (to, actions) = self:.target();
+        let eventEnd            = self._end;
+        let (to, actions, body) = self:.target();
         FlowTransition(
             if node == "" { FlowEvent::ACTION } else { FlowEvent::SIGNAL },
             node-> node,
             name-> name,
             values-> values,
-            to-> to,
+            to-> to.text,
             actions-> actions,
             line-> on.line,
             col-> on.col,
             span-> Span(on.start, self._end),
+            eventSpan-> Span(on.start, eventEnd),
+            toSpan-> Span(to.start, to.end),
+            body-> body,
         )
     }
 
@@ -165,30 +193,37 @@ pub class FlowReader {
         }
         if seconds < 0.0f { throw self._scanner.expected(time, "a time in seconds (3s)"); }
 
-        let (to, actions) = self:.target();
+        let eventEnd            = self._end;
+        let (to, actions, body) = self:.target();
         FlowTransition(
             FlowEvent::AFTER,
             seconds-> seconds,
-            to-> to,
+            to-> to.text,
             actions-> actions,
             line-> after.line,
             col-> after.col,
             span-> Span(after.start, self._end),
+            eventSpan-> Span(after.start, eventEnd),
+            toSpan-> Span(to.start, to.end),
+            body-> body,
         )
     }
 
     /**
-     * Read the state a transition goes to, and what it does
+     * Read the state a transition goes to, and what it does, with what is between its braces, empty at 0 without any
      * */
-    fn target(mut self)-> ([c8], [FlowAction])
+    fn target(mut self)-> (Token, [FlowAction], Span)
         throws SyntaxError
     {
         self:.expect("->");
-        let to = self:.name("the name of a state").text;
-        if self._scanner:.isDelim("{") { return (to, self:.block()); }
+        let to = self:.name("the name of a state");
+        if self._scanner:.isDelim("{") {
+            let (actions, body) = self:.block();
+            return (to, actions, body);
+        }
 
         self:.expect(";");
-        (to, [])
+        (to, [], Span(0us, 0us))
     }
 
     /*!
@@ -199,15 +234,19 @@ pub class FlowReader {
      * ====================================================================================================
      */
 
-    fn block(mut self)-> [FlowAction]
+    /**
+     * Read actions between braces
+     * @returns: the actions, and what is between the braces
+     * */
+    fn block(mut self)-> ([FlowAction], Span)
         throws SyntaxError
     {
-        self:.expect("{");
+        let from                  = self:.expect("{").end;
         let mut res: [FlowAction] = [];
         while !self._scanner:.isDelim("}") { res ~= [self:.action()]; }
 
-        self:.expect("}");
-        res
+        let to = self:.expect("}").start;
+        (res, Span(from, to))
     }
 
     fn action(mut self)-> FlowAction
