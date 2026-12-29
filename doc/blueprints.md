@@ -1,6 +1,7 @@
 # Running blueprints
 
-A blueprint is drawn with a `BlueprintView` (see `doc/gui.md`) and run by the program with three classes of
+The first part tells how any program runs its blueprints, the last one what those of the nodes of a scene do (*The logic of a
+node*). A blueprint is drawn with a `BlueprintView` (see `doc/gui.md`) and run by the program with three classes of
 `balder::blueprint::run`, which know nothing of the actors nor of the scene:
 
 - `BlueprintProgram` tells what the nodes of a library do, declared with their kinds.
@@ -52,3 +53,31 @@ loop that waits making what follows it wait. An event started again while it wai
 A node that fails, that reads a node which has not run before it, or a loop that neither ends nor waits (100 000 nodes in a
 call) stops the run, not the game: `problem` tells the node, its input when it is about one, and why, and it is logged. A
 run stopped by an error starts nothing any more.
+
+## The logic of a node
+
+Any node of a scene takes a blueprint of the kind `actor`: its property *Blueprint*, in the group *Logic* of the inspector,
+names the `.blueprint` file (`blueprint: "res:/door.blueprint";` in the scene file). The game runs it from the first tick the
+node is played until it leaves the scene, before the nodes are ticked (`SceneLogic`); the nodes sharing a file have a run and
+variables each. In the editor, *New blueprint ▸ Actor logic* makes one, and it is run in Play from its saved file.
+
+Its nodes (`actorProgram`) are the basic ones, and those made from the classes of the nodes, the ones of Balder and the
+actors of the game, without more code:
+
+| Member of a class | Nodes |
+|---|---|
+| a signal (`#[emits]`) | *On pressed*, an event, and *Wait for pressed*; `from` is the path of the node emitting it, empty for the node itself |
+| a slot (`#[slot]`) | *Call open*, its parameters as inputs |
+| a property (`#[export]`) | *Get Speed* and *Set Speed*, the angles in degrees |
+
+- **Events**: *On begin*, *On tick*, and *On action pressed* and *released*, naming an input action of the project.
+- **The node acted on** is the input `node`: the node of the blueprint when nothing is linked to it, or the one another node
+  gives (*Find a node*, *This node*, a signal, a property holding a node).
+- **A path** (`reach`, `arm/hand`) is looked for under the node first, then from the root of the scene.
+- **What a blueprint does not hold** is left out: a list, a structure, collision layers, a parameter of another type than those
+  of the properties. A slot taking one is not listed, a value of a signal has no pin.
+- **A signal** is received at the tick after it is emitted, as by a slot.
+
+A member the node does not have, a value its property refuses or a node gone from the scene stops the blueprint, the log
+telling the node and why. A signal that cannot be listened to is a warning. Nodes missing after a member is renamed in the
+code are told when the file is opened.
