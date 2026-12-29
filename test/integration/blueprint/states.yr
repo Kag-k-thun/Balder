@@ -1,0 +1,214 @@
+in states;
+
+use balder::blueprint::{change, graph, kind, library, pin, pin_ref, pin_type, shape, states};
+use balder::core::error;
+use balder::math::vector;
+
+use std::config;
+
+/**
+ * @returns: a library of machines, whose conditions read numbers and flags, and whose states run steps
+ * */
+fn machines()-> &BlueprintLibrary {
+    let dmut res = copy BlueprintLibrary("test-machine", "Machine");
+    res:.addType(BlueprintType("number", vec4(), editable-> true));
+    res:.addType(BlueprintType("flag", vec4(), choices-> copy ["true", "false"]));
+    res:.addType(BlueprintType("flow", vec4(), flow-> true));
+    res:.addType(BlueprintStates::nameType());
+    for k in BlueprintStates::kinds("flag", "number") { res:.addKind(k); }
+    res:.addKind(BlueprintKind(
+        "less",
+        "Less",
+        inputs-> copy [BlueprintPin("a", "number"), BlueprintPin("b", "number")],
+        outputs-> copy [BlueprintPin("is", "flag")],
+    ));
+    res:.addKind(BlueprintKind("step", "Step", inputs-> copy [BlueprintPin("in", "flow")]));
+    res
+}
+
+/**
+ * A machine of three states: it idles, chases when it is close, and strikes from any state
+ * */
+@final
+class Machine {
+    pub let dmut graph: &Blueprint = copy Blueprint(machines());
+    pub let mut idle: u32          = 0u32;
+    pub let mut chase: u32         = 0u32;
+    pub let mut strike: u32        = 0u32;
+    pub let mut close: u32         = 0u32;
+
+    pub self ()
+        throws BalderError
+    {
+        self.graph:.seed();
+        self.idle = self:.state("Idle");
+        self.chase = self:.state("Chase");
+        self.strike = self:.state("Strike");
+        self.graph:.addTransition(self.graph.nodes()[0].id, self.idle);
+        self.close = self.graph:.addTransition(self.idle, self.chase);
+        self.graph:.addTransition(self.chase, self.idle);
+        self.graph:.addTransition(self.graph:.addNode("any-state", vec2()), self.strike);
+
+        let less = self.graph:.addNode("less", vec2(), values-> copy [("b", "4")], within-> self.close);
+        self.graph:.connect(
+            BlueprintPinRef(less, "is", true),
+            BlueprintPinRef(self.takeOf(self.close), "if", false),
+        );
+    }
+
+    fn state(mut self, name: [c8])-> u32
+        throws BalderError
+    {
+        self.graph:.addNode("state", vec2(), values-> copy [("name", name)])
+    }
+
+    /**
+     * @returns: the node a condition ends at
+     * */
+    pub fn takeOf(self, transition: u32)-> u32 {
+        for n in self.graph.nodesIn(transition) if n.kind == "take" { return n.id; }
+        0u32
+    }
+}
+
+/**
+ * @returns: why a graph does not take a node, empty when it does
+ * */
+fn refused(dmut g: &Blueprint, kind: [c8], within: u32)-> [c8] {
+    {
+        g:.addNode(kind, vec2(), within-> within);
+    } catch {
+        err: &BalderError => { return err.msg; }
+    }
+
+    ""
+}
+
+__test a_machine_of_three_states_is_made_saved_and_read_back {
+    let m = copy Machine();
+    let g = m.graph;
+    assert(g.problems().len == 0us);
+    assert(g.nodes()[0].kind == "entry" && g.transitionsOf(m.idle).len == 1us);
+    assert(g.titleOf(m.close) == "Idle to Chase" && g.titleOf(m.strike) == "Strike");
+    assert(g.innerOf(m.close) == "condition" && g.innerOf(m.idle) == "action" && g.linksIn(m.close).len == 1us);
+    assert(g.linksIn(0u32).len == 0us && g.ownersOf(m.takeOf(m.close)) == [m.close]);
+
+    let read = copy Blueprint::decode(toml::parse(g.text()), "test", g.library());
+    assert(read.text() == g.text());
+    assert(read.problems().len == 0us && read.titleOf(m.close) == "Idle to Chase");
+}
+
+__test the_transitions_go_from_a_state_to_another_one {
+    let dmut m = copy Machine();
+    let dmut g = alias m.graph;
+    let entry  = g.nodes()[0].id;
+    assert(g.transitionRefusal(m.idle, m.idle) != "" && g.transitionRefusal(m.idle, entry) != "");
+    assert(g.transitionRefusal(m.close, m.idle) != "" && g.transitionRefusal(m.idle, m.takeOf(m.close)) != "");
+
+    // a state leads to another one several times, an entry once and without a condition
+    g:.addTransition(m.idle, m.chase);
+    assert(g.transitionsOf(m.idle).len == 2us);
+    let first = g:.addTransition(entry, m.chase);
+    assert(g.transitionsOf(entry).len == 1us && g.innerOf(first) == "" && g.nodesIn(first).len == 0us);
+
+    // the condition follows the transition moved
+    assert(g:.moveTransition(m.close, m.idle, m.strike) && g.titleOf(m.close) == "Idle to Strike");
+    assert(g.nodesIn(m.close).len == 2us);
+    assert(!g:.moveTransition(m.close, m.strike, m.strike) && !g:.moveTransition(m.close, entry, m.chase));
+}
+
+__test a_graph_takes_the_nodes_of_its_own {
+    let dmut m = copy Machine();
+    let dmut g = alias m.graph;
+    assert(refused(alias g, "less", 0u32) != "" && refused(alias g, "less", m.idle) == "");
+    assert(refused(alias g, "step", m.idle) == "" && refused(alias g, "step", m.close) != "");
+    assert(refused(alias g, "state", m.idle) != "" && refused(alias g, "transition", 0u32) != "");
+    assert(refused(alias g, "entry", 0u32) != "" && refused(alias g, "take", m.close) != "");
+    assert(refused(alias g, "less", m.takeOf(m.close)) != "");
+
+    // the nodes of two graphs are not linked
+    let a = g:.addNode("less", vec2(), within-> m.idle);
+    assert(!g:.connect(BlueprintPinRef(a, "is", true), BlueprintPinRef(m.takeOf(m.close), "if", false)));
+}
+
+__test a_state_removed_takes_its_graph_and_its_transitions {
+    let dmut m = copy Machine();
+    let dmut g = alias m.graph;
+    g:.addNode("step", vec2(), within-> m.chase);
+    let before = g.state();
+    g:.removeNode(m.chase);
+    assert(!g.nodeOf(m.close).hasValue && g.nodesIn(m.close).len == 0us && g.nodesIn(m.chase).len == 0us);
+    assert(g.links().len == 0us && g.transitionsOf(m.idle).len == 0us);
+    assert(changeOf(before, g.state(), g.library()) == "Remove State");
+    assert(placeOfChange(before, g.state()) == (0u32)?);
+
+    g:.restore(before);
+    assert(g.titleOf(m.close) == "Idle to Chase" && g.links().len == 1us);
+}
+
+__test the_states_copied_keep_what_they_hold_and_what_is_between_them {
+    let dmut m = copy Machine();
+    let dmut g = alias m.graph;
+    let count  = g.nodes().len;
+    let ids    = g:.insert(g.extract(copy [g.nodes()[0].id, m.idle, m.chase]), vec2());
+
+    // the two states and the transitions between them, the entry staying alone
+    assert(ids.len == 4us);
+    let mut held = 0us;
+    for id in ids if g.shapeOf(id) == BlueprintShape::TRANSITION {
+        held += g.nodesIn(id).len;
+        assert(g.innerOf(id) == "condition");
+    }
+    assert(held == 3us && g.links().len == 2us && g.nodes().len == count + 7us);
+    assert(g.problems().len == 2us);
+
+    // a state has no place in a condition, nothing being added
+    let after        = g.nodes().len;
+    let mut accepted = true;
+    {
+        g:.insert(g.extract(copy [m.idle]), vec2(), within-> m.close);
+    } catch {
+        _: &BalderError => { accepted = false; }
+    }
+    assert(!accepted && g.nodes().len == after);
+}
+
+__test what_is_wrong_with_a_machine_is_told {
+    let dmut g = copy Blueprint(machines());
+    assert(g.problems().len == 1us && g.problems()[0].node == 0u32);
+    g:.seed();
+    g:.seed();
+    assert(g.nodes().len == 1us && g.problems().len == 1us && g.problems()[0].node == g.nodes()[0].id);
+
+    let a = g:.addNode("state", vec2()), b = g:.addNode("state", vec2());
+    g:.addTransition(g.nodes()[0].id, a);
+    assert(g.problems().len == 1us && g.problems()[0].node == b);
+    g:.setValue(b, "name", "");
+    assert(g.problems().len == 1us && g.problems()[0].node == b);
+    g:.setValue(b, "name", "Other");
+    assert(g.problems().len == 0us);
+
+    let t = g:.addTransition(a, b);
+    for n in g.nodesIn(t) { g:.removeNode(n.id); }
+    assert(g.problems().len == 1us && g.problems()[0].node == t);
+}
+
+__test a_file_whose_graphs_make_no_sense_is_refused {
+    let library = machines();
+    let start   = "version = 1\nkind = \"test-machine\"\n[[node]]\nid = 1\nkind = \"state\"\nx = 0.0\ny = 0.0\n";
+    for wrong in copy [
+        "within = 1\n",
+        "within = 9\n",
+        "to = 1\n",
+        "[[node]]\nid = 2\nkind = \"transition\"\nx = 0.0\ny = 0.0\nfrom = 1\nto = 7\n",
+        "[[node]]\nid = 2\nkind = \"less\"\nx = 0.0\ny = 0.0\n",
+    ] {
+        let mut read = true;
+        {
+            copy Blueprint::decode(toml::parse(start ~ wrong), "test", library);
+        } catch {
+            _ => { read = false; }
+        }
+        assert(!read);
+    }
+}
