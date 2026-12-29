@@ -1,0 +1,193 @@
+in actor_logic;
+
+use balder::blueprint::problem;
+use balder::blueprint::run::{plan, plan_node, runner};
+use balder::core::application::signal;
+use balder::core::application::input::action_state;
+use balder::scene::actors::{node_class, slot_ref};
+use balder::scene::logic::{class_nodes, owner, program, signal_listener};
+use balder::scene::node::node3D;
+use balder::scene::property::value;
+use balder::utils::log;
+
+/**
+ * The blueprint of a node being run: its events started by the ticks, the input actions and the signals of the nodes it
+ * names, until it is dropped
+ * */
+@final
+pub class ActorLogic {
+
+    // The node, and the run of its blueprint
+    let dmut _owner: &ActorOwner;
+    let dmut _run: &BlueprintRun;
+
+    // The signals received, read as the logic advances
+    let dmut _box: &SlotEmitter = copy SlotEmitter();
+
+    // The signals listened to: the class of the node emitting one, the node and the name of the signal
+    let dmut _heard: [&HeardSignal] = [];
+
+    // The input actions its events wait for
+    let mut _pressed: [[c8]]  = [];
+    let mut _released: [[c8]] = [];
+
+    // True once it began
+    let mut _begun: bool = false;
+
+    /**
+     * @params:
+     *    - node: the node, in the tree of the nodes its blueprint names
+     *    - plan: its blueprint, of the program of the nodes (see actorProgram)
+     * */
+    pub self (dmut node: &Node3D, plan: &BlueprintPlan)
+        with self(copy ActorOwner(alias node), plan)
+    {}
+
+    self (dmut owner: &ActorOwner, plan: &BlueprintPlan)
+        with _owner = alias owner
+        , _run = copy BlueprintRun(plan, alias owner)
+    {
+        if self._run.problem.hasValue { return; }
+
+        let mut listened: [([c8], [c8])] = [];
+        for n in plan.nodes {
+            let kind = n.kind.name;
+            if kind == ActorBlueprints::PRESSED { self._pressed = with_(self._pressed, textOf(n, "action")); }
+            if kind == ActorBlueprints::RELEASED { self._released = with_(self._released, textOf(n, "action")); }
+            if isSignal(kind) {
+                let from      = textOf(n, "from");
+                let mut known = false;
+                for l in listened if l._0 == kind && l._1 == from { known = true; }
+                if !known {
+                    listened ~= [(kind, from)];
+                    self:.listen(kind, from, plan.name);
+                }
+            }
+        }
+    }
+
+    /**
+     * @returns: what stopped the blueprint, none while it is run
+     * */
+    @field
+    pub fn problem(self)-> (BlueprintProblem)? {
+        self._run.problem
+    }
+
+    /**
+     * Some time went by: the nodes waiting for it go on, the signals received since the last time and the events of the tick
+     * are started
+     * @params:
+     *    - actions: the input actions of the tick
+     * */
+    pub fn advance(mut self, seconds: f32, dmut actions: &ActionState) {
+        self._run:.update(seconds);
+        if !self._begun {
+            self._begun = true;
+            self._run:.start(ActorBlueprints::BEGIN);
+        }
+
+        self._box:.emit();
+        for a in self._pressed if actions:.pressed(a) { self:.startAction(ActorBlueprints::PRESSED, a); }
+        for a in self._released if actions:.released(a) { self:.startAction(ActorBlueprints::RELEASED, a); }
+        self._run:.start(ActorBlueprints::TICK, values-> copy [("seconds", PropertyValue::number(seconds))]);
+    }
+
+    /**
+     * Stop the blueprint, the signals no longer listened to
+     * */
+    pub fn drop(mut self) {
+        let silent = copy ValuesSlotRef(|_| => {}, self._box);
+        for dmut h in alias self._heard { h.class_.connect(alias h.source, h.signal, silent, none); }
+        self._heard = [];
+        self._box:.clear();
+        self._run:.stop();
+    }
+
+    fn startAction(mut self, kind: [c8], action: [c8]) {
+        self._run:.start(kind, matching-> copy [("action", PropertyValue::text(action))]);
+    }
+
+    /**
+     * Listen to the signal of a kind of events or of waits, the log telling why when it cannot be
+     * @params:
+     *    - kind: the name of the kind, `on:lever.pressed`
+     *    - from: the path of the node emitting it, empty for the node of the blueprint
+     *    - name: the name of the blueprint, for the log
+     * */
+    fn listen(mut self, kind: [c8], from: [c8], name: [c8]) {
+        let signal = signalOf(kind);
+        let dmut source = if let Ok(dmut s) = alias self._owner:.find(from) { alias s } else {
+            log::warn #("Blueprint", f"${name}: there is no node '${from}' to wait for the signal ${signal} of");
+            return;
+        };
+
+        if let Ok(c) = self._owner:.classOf(source) {
+            if let Ok(s) = c.signal(signal) {
+                let names = copy [p.name for p in s.parts];
+                if (copy SignalListener(alias self._run, kind, from, signal, names)):.listen(
+                    c,
+                    alias source,
+                    alias self._box,
+                ) {
+                    self._heard ~= [copy HeardSignal(c, alias source, signal)];
+                    return;
+                }
+            }
+        }
+
+        log::warn #("Blueprint", f"${name}: ${source.name.toStr()} has no signal '${signal}'");
+    }
+}
+
+/**
+ * A signal listened to
+ * */
+@final
+class HeardSignal {
+    pub let class_: &NodeClass;
+    pub let dmut source: &Node3D;
+    pub let signal: [c8];
+
+    pub self (class_: &NodeClass, dmut source: &Node3D, signal: [c8])
+        with class_ = class_
+        , source = alias source
+        , signal = signal
+    {}
+}
+
+/**
+ * @returns: true iif a kind is an event or a wait of a signal of a class
+ * */
+fn isSignal(kind: [c8])-> bool {
+    for start in copy [ClassNodes::ON, ClassNodes::WAIT] {
+        if kind.len > start.len && kind[0us .. start.len] == start { return true; }
+    }
+
+    false
+}
+
+/**
+ * @returns: the name of the signal of a kind, what follows the last point
+ * */
+fn signalOf(kind: [c8])-> [c8] {
+    let mut at = 0us;
+    for i, c in kind if c == '.'c8 { at = i + 1us; }
+    kind[at .. $]
+}
+
+/**
+ * @returns: the text typed in an input of a node of a plan
+ * */
+fn textOf(n: BlueprintPlanNode, input: [c8])-> [c8] {
+    for i in n.inputs if i.name == input { return i.value.text; }
+    ""
+}
+
+/**
+ * @returns: texts with another one, once
+ * */
+fn with_(texts: [[c8]], text: [c8])-> [[c8]] {
+    if text.len == 0us || text in texts { return texts; }
+    texts ~ [text]
+}
