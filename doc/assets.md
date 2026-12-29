@@ -81,11 +81,10 @@ normal-map = "res:/textures/brick_normal.png"
 | `graph` | the path of a blueprint of the kind `material`, giving the surface (see *The graph of a material*) |
 | `parameters` | the values given to the parameters of the graph, `"heat = 2; tint = 1, 0.4, 0.1"`, the others having those of the graph |
 
-Each part a node draws takes a `Material` of its own from the asset (`MaterialAsset.instance`): a metallic/roughness
-material when it has maps other than its base colour, a material of its base colour texture when it has only this one,
-a constant material when it has none or when the vertices of the part have no texture coordinates. The materials of the
-same shader and the same maps share their resources, and the parts of the same geometry draw as instances of one
-command.
+Each part a node draws takes a `Material` of its own from the asset (`MaterialAsset.instance`), a metallic/roughness
+material without its maps when the vertices of the part have no texture coordinates. The materials share one shader
+whatever their maps (`pbr.toml`, see *The maps of the materials* in `doc/render-graph.md`), drawn by one multi-draw, and
+the parts of the same geometry draw as instances of one command.
 
 A material changes an entry at a time (`setValue`) or all of them (`setValues`, the `values` it had given back), its
 `revision` counting the changes; `duplicate` copies it under another path. The mesh nodes drawing it follow it once
@@ -100,13 +99,14 @@ the plane, and wraps the sphere once.
 
 A blueprint of the kind `material` (*New blueprint ▸ Material*, `surfaceLibrary`) computes the surface: textures, coordinates,
 position, time, noise and maths, linked to its *Surface* node. Nothing of it is run: `SurfaceWriter` writes it as GLSL,
-`SurfaceShader` compiles this GLSL in the shader of the materials with maps (`pbr.frag` under `BALDER_GRAPH`), so the skinned
+`SurfaceShader` compiles this GLSL in the shader binding its maps (`pbr_bound.frag` under `BALDER_GRAPH`), so the skinned
 meshes, the depth prepass, the shadows and the debug views stay those of this shader.
 
 - **What it gives.** An input of *Surface* neither linked nor typed keeps what the maps of the material give. The factors of the
   material still multiply the graph, but the metalness and the emissive colour, 0 by default, whose place it takes when it gives
   them (`emissive-strength` still multiplies it).
-- **One shader by graph.** The materials naming the same graph share its shader; each graph adds one multi-draw to a scene. What
+- **One shader by graph.** The materials naming the same graph share its shader; each graph adds one multi-draw to a scene for each
+  set of maps of its materials, which are bound and not read in the images of the scene. What
   differs between those materials are their factors, their maps (read by the node *Map of the material*) and the **parameters**
   of the graph: the nodes *Number parameter* and *Colour parameter* have a name and a default value, and a material gives them
   its own in its entry `parameters`, or by code: `material:.setParameter("heat", 2.0f)`, then `MeshInstance3D::refreshUnder`.

@@ -204,6 +204,27 @@ keep their views; the export of a game compiles the shaders it ships without it 
 `doc/editor.md`). The CPU side does not change: `Camera.debugView` stays a field the release shaders do not read, the
 `Outline` binding a binding the SPIR-V does not use, valid for its descriptor set layout.
 
+## The maps of the materials
+
+The materials of a scene are drawn by one shader (`pbr.toml`), whatever their maps: one multi-draw for the rigid meshes,
+one for the skinned ones, and those of the graphs (see `doc/assets.md`), each shader having its `ShaderGroup`.
+
+- **The images.** `ImageTable` gives each image read by the materials of the scene an index in one array of textures
+  (`images`, 4096 of them in the set `maps`), kept while a material reads it. The index 0 is no image: the shader takes the
+  factor as it is and samples nothing. Past 4095 images the materials are drawn without the maps that have no index, an
+  error being logged once.
+- **The materials.** A slot of `MaterialArray` holds the factors of a material and the indices of its maps, two materials
+  sharing a slot when both are the same. Its layout, `Material`, is declared in `pbr.glsl` and `compose.comp` and written
+  by `MaterialArray.write`: the three change together.
+- **The frames.** The array of a frame is written when the frame is recorded (`ShaderGroup::layout`), only where the table
+  changed since. An image leaves the table before it is retired, and the window disposes it once every frame was
+  recorded without it. The indices free hold a white image, so no descriptor is ever missing.
+- **Without the array.** The array needs `shaderSampledImageArrayNonUniformIndexing` (Vulkan 1.2) and room for its images in
+  the limits of the device (`VulkanDevice.getMaxTextureArray`). Where they are missing, or with `texture-array = false` in
+  the `[vulkan]` table of the configuration, the scene draws with the shader named by the `bound` key of the config,
+  `pbr_bound.toml`: the same body with its five maps bound one by one, one multi-draw for each set of maps. The materials
+  made as graphs are always drawn this way, their shader being compiled from it once for every device.
+
 ## Skinning
 
 A mesh whose vertices are moved by the joints of a skeleton (a `Skin`, read by `MeshAsset::read` from a glTF or an
@@ -213,8 +234,8 @@ FBX file) is skinned on the GPU, once per frame, before anything draws it:
   the vertex entries the skinned vertices add (`[skin.vertex]`, the `previous` position) and the passes replacing those
   of the same stage (`[skin.pass.vertex]`, a vertex shader reading `inPrevious` for the motion vectors). The variant
   (`RasterShaderConfig.skin`, named `<shader>#skin`) keeps the fragment pass, the depth prepass (which draws the shadows
-  too) and the sets of the shader, and has a `ShaderGroup` of its own. `color.toml`, `texture.toml` and `pbr.toml` have
-  one; a skinned mesh whose material has none is refused.
+  too) and the sets of the shader, and has a `ShaderGroup` of its own. `pbr.toml` and `pbr_bound.toml`
+  have one; a skinned mesh whose material has none is refused.
 - **Buffers.** The group of a skinned variant holds a `GroupSkinning`: the weights of the four joints of each bind
   vertex (`SkinWeightSlot`, per geometry), the joints of each instance (`JOINT_STRIDE`: the matrix and the one the frame
   before drew, advanced by a `MotionTracker` as the worlds are), and the vertices the frames draw (`SkinnedVertices`, one

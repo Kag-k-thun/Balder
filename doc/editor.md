@@ -59,6 +59,10 @@ width = {relative = 0.8, min = 1280}
 height = {relative = 0.8, min = 720}
 resizable = true
 
+[vulkan]
+version = 13                      # the version of Vulkan asked for, 1.3 when left out; a device of an older one is used without
+                                  # what it lacks (the culling on the GPU, the maps of the materials in one array)
+
 [render]
 resolution = [1280, 720]          # the resolution the scene of the runtime renders at, scaled to the window
 
