@@ -47,7 +47,9 @@ occlusion and its post-process chain; read it before touching a pass. In short:
   as the `Object` struct of the shaders), the clusters, a `MotionTracker` (previous worlds for the
   motion vectors of TAA, advanced at each frame submit by `FrameMotion`), the `ShadowCasters`, and
   a `MaterialBatch` per material batch key (descriptor set + `InstanceBatch` drawn by one
-  multi-draw). A `VisualInstance3D` entering the scene gets a `SceneDraws` (`Scene::registerDraws`):
+  multi-draw). The materials share one shader (`pbr.toml`) and one key, their maps being indices in
+  the array of textures of the scene (`ImageTable`); the graphs, and the devices which cannot index
+  it, bind the maps one by one, a key for each set of maps (`pbr_bound.toml`). A `VisualInstance3D` entering the scene gets a `SceneDraws` (`Scene::registerDraws`):
   its slot, its shared geometry, its draws (`InstanceDraw`, the word of an instance being
   `slot << 2 | role`).
 - **A frame of a scene.** The skin subpass moves the vertices of the skinned instances first (a
@@ -64,7 +66,7 @@ occlusion and its post-process chain; read it before touching a pass. In short:
   builds the `.spv` next to their sources, ignored by git, with `-DBALDER_DEBUG`: the debug views and
   the outline of the editor are compiled under it only, both ends of a varying guarded together, the
   export of a game compiling its shaders without it (`ShaderBuild`). A raster shader describes its skinned
-  variant in a `[skin]` table. A shader struct mirrored on the CPU (`Object`, `Cluster`,
+  variant in a `[skin]` table. A shader struct mirrored on the CPU (`Object`, `Material`, `Cluster`,
   `SkinWeightSlot`, push constants) changes on both sides at once.
 - **Locks.** The rendering thread takes the pipeline lock then the scene lock; never redraw the
   pipeline while holding the scene lock (see `Scene::registerNode`).
