@@ -389,6 +389,18 @@ history of its own, a dot on its tab while they are unsaved, and Ctrl+S writes i
 loaded again the document keeps its text and reads it with the new classes, unsaved changes kept and its history starting
 again; when its class is gone, the tab says so and the text is kept as it was.
 
+A blueprint is a document too (`BlueprintDocument`), a `.blueprint` file made by *New blueprint* in the menu of the Files
+panel, which lists the kinds registered (`registerBlueprints`, see `BlueprintView` in `doc/gui.md`), and opened from this
+panel. The file says its kind, whose library gives the nodes. The blueprint editor (`BlueprintPanel`,
+`editor/ui/blueprint.gui`) takes the place of the panels of the scene: the canvas, and beside it what keeps the blueprint
+from being used, a problem clicked showing its node.
+
+- **History.** The canvas leaves it to the document (`BlueprintView.setHistory`): each change is a command
+  (`BlueprintCommand`) named after what it does (`changeOf`), a dot on the tab while some are unsaved, and Ctrl+S writes
+  the file, the value being typed with it. Each tab keeps where its canvas was.
+- **Compile.** The library of the game may declare kinds: as it is loaded again the document keeps its text, reads it with
+  the kinds then registered, its history starting again, and tells why when it cannot, the text being kept as it was.
+
 ### The interfaces
 
 A `.gui` file is a document too (`GuiDocument`), made by *New interface* in the menu of the Files panel, opened from this

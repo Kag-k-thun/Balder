@@ -300,6 +300,9 @@ Image "res:/images/logo.png";
   `editable` or `choices` for a value typed in the node, `convert` lets an output enter an input of another type, and
   `addKind` declares a node. The code gives the blueprint to a `BlueprintView` with `setBlueprint`; the canvas changes it
   and emits `on-edit`. `Blueprint.save` writes it in a `.blueprint` file, a toml, and `Blueprint::read` reads it back.
+  A library made with a name is a kind of blueprints, which its files say: once it is given to `registerBlueprints`,
+  `Blueprint::open` reads them with it, and the editor makes and edits them in a tab. The canvas undoes its own changes,
+  unless `setHistory (false)` leaves that to the code, `changeOf` telling what a change did.
   What it makes (a shader, a script) is up to the code: `ordered` gives the nodes after those they read, `linksOf` and
   `valueOf` what enters an input, `problems` what is missing. `example/blueprint` writes a fragment shader that way.
   A link is dragged from a pin to another pin or to a box, `::hint` telling why a pin refuses it, and to an empty place to
