@@ -1,0 +1,155 @@
+in image_table;
+
+use balder::core::{_, application::_, shader::_, shader::desc_set};
+use balder::scene::utils::image_slots;
+use balder::utils::log;
+
+/**
+ * The image at the indices holding none
+ * */
+def WHITE = "engine:/images/white.png";
+
+/**
+ * The name of the array of textures in the set of the maps of a shader, and the number of its images (see pbr.toml and
+ * pbr.glsl)
+ * */
+pub def IMAGES      = "images";
+pub def MOST_IMAGES = 4096u32;
+
+/**
+ * The images the materials of a scene read, each at an index of one array of textures bound once for the draws of a shader,
+ * the materials holding the indices of theirs (see MaterialArray): the draws are not split by the maps of their materials
+ * @info: every index of the array holds an image, a white one where there is none, so an index read while the materials
+ * change always finds one
+ * @info: the array of a frame is written while the frame is recorded, those of the frames in flight being left alone; an
+ * image leaves the table before it is retired, the window waiting for every frame to be recorded without it
+ * */
+@final
+pub class ImageTable {
+
+    // The white image, none when the device cannot index an array of MOST_IMAGES textures
+    let dmut _white: (&RefCount!{&Texture})? = none;
+
+    // The indices held
+    let dmut _slots: &ImageSlots = copy ImageSlots(cast!usize(MOST_IMAGES));
+
+    // The images by index, and the revision of the table each index changed at last
+    let dmut _images: [(&Texture)?] = [];
+    let dmut _changed: [u64]        = [];
+    let mut _revision: u64          = 1u64;
+
+    // True once an image had no index, told once
+    let mut _full: bool = false;
+
+    pub self () {}
+
+    /**
+     * Empty the table, used from then on if the device can index an array of its size
+     * */
+    pub fn configure(mut self, dmut window: &Window)
+        throws BalderError
+    {
+        self:.dispose();
+        if window:.getVulkanDevice().getMaxTextureArray() < MOST_IMAGES {
+            log::info #("ImageTable", "The device cannot index the maps of the materials, they are bound one by one");
+            return;
+        }
+
+        let dmut white = window:.loadResource!{&Texture2D} (WHITE);
+        self._white = (alias white)?;
+    }
+
+    /**
+     * @returns: true iif the device can index the images of the table
+     * */
+    @field
+    pub fn isUsable(self)-> bool {
+        self._white.hasValue
+    }
+
+    /**
+     * Hold an image for a material, which keeps it loaded until it releases its index
+     * @returns: its index, the same for the same image, 0 when the table is full
+     * */
+    pub fn acquire(mut self, dmut image: &RefCount!{&Texture})-> u32
+        throws BalderError
+    {
+        let dmut texture = image:.get();
+        atomic self {
+            let (index, isNew) = self._slots:.acquire(image.uid);
+            if index == 0u32 && !self._full {
+                self._full = true;
+                log::error #("ImageTable", f"More than ${MOST_IMAGES - 1u32} images, materials are drawn without some maps");
+            }
+
+            if isNew {
+                while self._images.len <= cast!usize(index) {
+                    self._images ~= [none];
+                    self._changed ~= [0u64];
+                }
+
+                self:.put(index, (alias texture)?);
+            }
+
+            return index;
+        }
+    }
+
+    /**
+     * Release an index a material held, its image leaving the table with its last user
+     * @warning: before the image is released
+     * */
+    pub fn release(mut self, index: u32) {
+        atomic self {
+            if self._slots:.release(index) { self:.put(index, none); }
+        }
+    }
+
+    /**
+     * Write what changed in the array of a frame being recorded
+     * @params:
+     *    - set: the set of the maps of a shader
+     *    - frame: the frame
+     *    - written: the revision of the table the set of the frame was written at last, 0 when it never was
+     * @returns: the revision it is written at now
+     * */
+    pub fn fill(self, dmut set: &DescriptorSet, frame: u32, written: u64)-> u64
+        throws BalderError
+    {
+        atomic self {
+            if written == self._revision { return written; }
+
+            if let Ok(w) = self._white {
+                let white = w.get();
+                if written == 0u64 {
+                    set:.setTextureArray(IMAGES, copy [white; MOST_IMAGES], frame-> cast!i32(frame));
+                }
+
+                for i in 0us .. self._images.len if self._changed[i] > written {
+                    let image = if let Ok(t) = self._images[i] { t } else { white };
+                    set:.setTextureArray(IMAGES, copy [image], frame-> cast!i32(frame), first-> cast!u32(i));
+                }
+            }
+
+            return self._revision;
+        }
+    }
+
+    fn put(mut self, index: u32, dmut image: (&Texture)?) {
+        self._revision += 1u64;
+        self._changed[index] = self._revision;
+        self._images[index] = alias image;
+    }
+
+    impl Disposable {
+        pub over dispose(mut self) {
+            if let Ok(dmut w) = alias self._white { w:.dispose(); }
+
+            self._white = none;
+            self._slots = copy ImageSlots(cast!usize(MOST_IMAGES));
+            self._images = [];
+            self._changed = [];
+            self._full = false;
+        }
+    }
+}
