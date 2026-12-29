@@ -213,6 +213,11 @@ one for the skinned ones, and those of the graphs (see `doc/assets.md`), each sh
   (`images`, 4096 of them in the set `maps`), kept while a material reads it. The index 0 is no image: the shader takes the
   factor as it is and samples nothing. Past 4095 images the materials are drawn without the maps that have no index, an
   error being logged once.
+- **The levels.** An image read from a file has all its levels of detail, each made from the one before it by a blit of the
+  transfer pass (`Image2D.copyFrom`), the colours filtered in a linear space; an SVG file rasterised for the interface has
+  one. A texture of a shader reads the first level only unless its config sets `max-lod`: those of the materials read them
+  all, with `anisotropy`, up to 16 samples along the slope of a surface (`anisotropy = false` in the `[vulkan]` table of the
+  configuration for none).
 - **The materials.** A slot of `MaterialArray` holds the factors of a material and the indices of its maps, two materials
   sharing a slot when both are the same. Its layout, `Material`, is declared in `pbr.glsl` and `compose.comp` and written
   by `MaterialArray.write`: the three change together.

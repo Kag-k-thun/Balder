@@ -356,7 +356,7 @@ the assets, shared by every mesh node drawing it, so a change is seen at once in
   undone as one change (`MaterialCommand`). *Graph* names the blueprint giving the surface, and has a row for each of its
   parameters (see `doc/assets.md`).
 - **Information.** The shader the material is drawn with and why, its textures (their size, the format of their file,
-  the colour space they are read in, the memory they take, `TextureInfo`), what looks wrong with them (a file missing,
+  the colour space they are read in, the memory they take with their levels of detail, `TextureInfo`), what looks wrong with them (a file missing,
   a normal map stored in sRGB, a grey metallic/roughness map, one file read as colours and as data, maps of different
   sizes), and the mesh nodes of the scenes opened drawing it, a row picked showing its scene and selecting it.
 
