@@ -1,0 +1,649 @@
+in gui_styles;
+
+use balder::core::application::signal;
+use balder::core::error;
+use balder::interface;
+use balder::interface::dialog::color::utils;
+use balder::interface::loader::{gui_source, parser};
+use balder::interface::loader::registry::behaviors;
+use balder::interface::style;
+use balder::interface::style::{kinds, manager, property, sheet_source, sheets};
+use balder::interface::widget;
+use balder::interface::widget::button::{dropdown, push};
+use balder::interface::widget::layout::linear;
+use balder::interface::widget::text::{input, label};
+use balder::math::vector;
+use balder::utils::log;
+
+use balder_editor::{document, editor, gui_cascade, gui_document, gui_rule, gui_sheet_change, gui_sheets, gui_style_field};
+
+use std::{fs, syntax};
+
+use ::sdl3::mouse;
+
+// The path of the styles of the widget selected, in the editor of the .gui files (see gui.gui)
+def STYLES = "BODY/GUI/FIELDS/STYLES";
+def RULE   = "BODY/GUI/FIELDS/STYLES/RULE/VALUE";
+def STATE  = "BODY/GUI/FIELDS/STYLES/STATE/VALUE";
+def NOTE   = "BODY/GUI/FIELDS/STYLES/NOTE";
+def ROWS   = "BODY/GUI/FIELDS/STYLES/ROWS";
+
+// The class of a widget taking no room (see inspector.style)
+def ABSENT = "absent";
+
+/**
+ * The styles of the widget selected in the .gui file shown (see GuiPanel), mounted under the behavior 'guistyle': the rules of
+ * its sheets that style it, the properties of the one chosen, and the rules that can be made for it, for the widgets of one of
+ * its classes or for those of its type
+ * @info: a property is written in the sheet of its rule, never in the file. A new rule goes in the sheet of the file no other
+ * file uses, made when it has none (see GuiCascade)
+ * */
+#[behavior]
+pub class GuiStyles over Behavior {
+
+    // The interface holding the fields
+    let dmut _gui: &WidgetManager;
+
+    // Shows a message in the status bar
+    let _status: dg ([c8])-> void;
+
+    // The texts of the sheets not saved
+    let dmut _sheets: &GuiSheets;
+
+    // The editor of the scenes, once bound
+    let dmut _editor: (&SceneEditor)? = none;
+
+    // The document shown, the rules of its sheets, and the widget selected with its ancestors, as the preview has them, none
+    // while the preview cannot show it
+    let dmut _document: (&GuiDocument)? = none;
+    let mut _cascade: (&GuiCascade)?    = none;
+    let mut _path: [Element]            = [];
+
+    // The paths of the widgets of the file, to tell those a rule styles
+    let mut _others: [[Element]] = [];
+
+    // The rules listed, and the one edited, by its sheet, its label and its suffix, kept from a widget to another
+    let mut _rules: [GuiRule]  = [];
+    let mut _chosen: usize     = 0us;
+    let mut _key: ([c8], [c8]) = ("", "");
+    let mut _suffixes: [[c8]]  = [];
+    let mut _suffix: [c8]      = "";
+
+    // The fields of the rule, a row each
+    let mut _rows: [GuiStyleField] = [];
+
+    // Emitted when a sheet changed, and with the index of the field a colour is to be chosen for
+    let dmut _edited: &Signal!{()}        = copy Signal!{()} ();
+    let dmut _colorAsked: &Signal!{usize} = copy Signal!{usize} ();
+
+    /**
+     * @params:
+     *    - gui: the interface holding the fields
+     *    - status: shows a message in the status bar
+     *    - sheets: the texts of the sheets not saved
+     * */
+    pub self (dmut gui: &WidgetManager, status: dg ([c8])-> void, dmut sheets: &GuiSheets)
+        with _gui = alias gui
+        , _status = status
+        , _sheets = alias sheets
+    {}
+
+    /**
+     * Change the sheets with the scene of an editor at hand, once the interface is loaded
+     * */
+    pub fn bind(mut self, dmut editor: &SceneEditor) {
+        self._editor = (alias editor)?;
+    }
+
+    /**
+     * @returns: the signal emitted when a sheet changed
+     * */
+    pub fn edited(mut self)-> dmut &Signal!{()} {
+        alias self._edited
+    }
+
+    /**
+     * @returns: the signal emitted with the index of the field a colour is to be chosen for (see colorOf, setColor)
+     * */
+    pub fn colorAsked(mut self)-> dmut &Signal!{usize} {
+        alias self._colorAsked
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          SHOW          =======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Read the sheets of a document, after its text or theirs changed
+     * @params:
+     *    - document: the document shown, none for no document
+     * @throws: when a sheet cannot be read, no rule being shown
+     * */
+    pub fn load(mut self, dmut document: (&GuiDocument)?)
+        throws BalderError
+    {
+        self._document = alias document;
+        self._cascade = none;
+        if let Ok(dmut d) = alias self._document {
+            if let Ok(s) = d.source {
+                let cascade = copy GuiCascade(d.path, s, self._sheets.texts());
+                self._cascade = (cascade)?;
+                d:.useSheets(cascade.files());
+            }
+        }
+    }
+
+    /**
+     * Show the rules of a widget
+     * @params:
+     *    - path: the widget of the preview, then its ancestors up to the root, empty for none
+     *    - others: the paths of the widgets of the file, this one among them
+     * */
+    pub fn select(mut self, path: [Element], others: [[Element]]) {
+        self._path = path;
+        self._others = others;
+        self:.refresh();
+    }
+
+    /**
+     * Write the rules of the widget, and the fields of the one edited
+     * */
+    fn refresh(mut self) {
+        self._gui:.holdLayout();
+        let shown = self._path.len != 0us && self._cascade.hasValue;
+        if let Ok(dmut w) = alias self._gui:.find(STYLES) {
+            let mut classes = copy [c for c in w.getClasses() if c != ABSENT];
+            if !shown { classes ~= [ABSENT]; }
+            w:.setClasses(classes);
+        }
+
+        self._rules = [];
+        if let Ok(c) = self._cascade && shown {
+            self._suffixes = c.suffixesOf(self._path);
+            if self._suffix !in self._suffixes { self._suffix = ""; }
+            self._rules = c.rulesOf(self._path, self._suffix);
+            self._rules ~= self:.toMake(c);
+            self._chosen = self.indexOf(self._key);
+            self:.writeRule();
+        }
+
+        self._gui:.releaseLayout();
+    }
+
+    /**
+     * @returns: the rules that can be made for the widget: for it alone, for those of each of its classes, for those of its
+     * type and of each component it is the root of, but for those there are already
+     * */
+    fn toMake(mut self, c: &GuiCascade)-> [GuiRule] {
+        let mut result: [GuiRule] = [];
+        let mut alone             = false;
+        for r in self._rules if r.always && self.reachOf(c, r) == 1us && self:.isOwn(r.sheet) { alone = true; }
+        if !alone { result ~= [GuiRule(label-> "+ This widget only" ~ self._suffix, sheet-> "")]; }
+
+        let e                     = self._path[0];
+        let mut selectors: [[c8]] = copy ["." ~ n for n in e.classes];
+        selectors = selectors ~ e.components ~ [e.typeName];
+        for s in selectors {
+            let selector = s ~ self._suffix;
+            let mut made = false;
+            for r in self._rules if r.label == selector { made = true; }
+            if !made { result ~= [GuiRule(label-> "+ " ~ selector, sheet-> "", selector-> selector)]; }
+        }
+
+        result
+    }
+
+    /**
+     * @returns: the index of the rule of a sheet and a label, the first one written, or to make, when there is none
+     * */
+    fn indexOf(self, key: ([c8], [c8]))-> usize {
+        for i, r in self._rules if (key._1).len != 0us && r.sheet == key._0 && r.label == key._1 { return i; }
+        0us
+    }
+
+    /**
+     * @returns: the number of widgets of the file a rule styles, in some states
+     * */
+    fn reachOf(self, c: &GuiCascade, r: GuiRule)-> usize {
+        let mut count = 0us;
+        for p in self._others if c.styles(r, p) { count += 1us; }
+        count
+    }
+
+    /**
+     * Write the rules in their dropdown, what the one edited styles, and its properties
+     * */
+    fn writeRule(mut self) {
+        let c = if let Ok(c) = self._cascade { c } else { return; };
+        if let Ok(dmut d: &Dropdown) = self._gui:.find(STATE) {
+            d:.setItems(copy [if s.len == 0us {"None"} else {s} for s in self._suffixes]);
+            for i, s in self._suffixes if s == self._suffix { d:.setSelected(i); }
+        }
+
+        if let Ok(dmut d: &Dropdown) = self._gui:.find(RULE) {
+            d:.setItems(copy [r.label for r in self._rules]);
+            d:.setSelected(self._chosen);
+        }
+
+        let r = self._rules[self._chosen];
+        self._key = (r.sheet, r.label);
+        if let Ok(dmut l: &Label) = self._gui:.find(NOTE) { l:.setText(self:.noteOf(c, r)); }
+        self:.writeFields(self.fieldsOf(c, r));
+    }
+
+    /**
+     * @returns: the sheet of a rule, its line, and what else the rule styles
+     * */
+    fn noteOf(mut self, c: &GuiCascade, r: GuiRule)-> [c8] {
+        if r.sheet.len == 0us {
+            let (sheet, new) = self:.ownSheet();
+            let name         = Path(sheet).file();
+            return if new { f"Made in ${name}, a new style sheet, once a property is set" } else {
+                f"Made in ${name} once a property is set"
+            };
+        }
+
+        let count    = self.reachOf(c, r);
+        let mut note = f"${Path(r.sheet).file()}, line ${r.line}. ";
+        note = note
+               ~ (if count <= 1us {
+                   "It styles no other widget of this file"
+               } else if count == 2us {
+                   "It styles another widget of this file too"
+               } else {
+                   f"It styles ${count - 1us} other widgets of this file too"
+               });
+
+        let users = self:.usersOf(r.sheet);
+        if users.len != 0us {
+            let mut names = "";
+            for i, u in users if i < 3us { names = names ~ (if i == 0us { "" } else { ", " }) ~ Path(u).file(); }
+            if users.len > 3us { names = names ~ f" and ${users.len - 3us} more"; }
+            note = note ~ f", and those it selects in ${names}";
+        }
+
+        note
+    }
+
+    /**
+     * @returns: the other files of the project using a sheet
+     * */
+    fn usersOf(mut self, sheet: [c8])-> [[c8]] {
+        if let Ok(d) = self._document { self._sheets:.usersOf(sheet, d.path) } else { [] }
+    }
+
+    /**
+     * @returns: true iif a sheet is used by the file shown only
+     * */
+    fn isOwn(mut self, sheet: [c8])-> bool {
+        self:.usersOf(sheet).len == 0us
+    }
+
+    /**
+     * @returns:
+     *    - .0: the path of the sheet the new rules go in: the last one the file names that no other file uses, or a new one
+     *          named after the file
+     *    - .1: true iif it is a new one
+     * */
+    fn ownSheet(mut self)-> ([c8], bool) {
+        let d       = if let Ok(d) = self._document { d } else { return ("", true); };
+        let mut own = "";
+        if let Ok(s) = d.source {
+            for i in (s.document).styles {
+                let sheet = SheetLoader::resolve(d.path, i.path);
+                if self:.isOwn(sheet) { own = sheet; }
+            }
+        }
+
+        if own.len != 0us { return (own, false); }
+
+        let stem     = Document::stem(d.path);
+        let mut name = SheetLoader::resolve(d.path, stem ~ ".style");
+        let mut i    = 1us;
+        while self._sheets.exists(name) {
+            name = SheetLoader::resolve(d.path, f"${stem}-${i}.style");
+            i += 1us;
+        }
+
+        (name, true)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          FIELDS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the fields of the properties of a rule, the longhands of a shorthand among them when the rule sets them only
+     * */
+    fn fieldsOf(self, c: &GuiCascade, r: GuiRule)-> [GuiStyleField] {
+        let all                 = c.propertiesOf(self._path, self._suffix);
+        let mut covered: [[c8]] = [];
+        for p in all if let s: &Shorthand = p { covered ~= copy [l.name for l in s.longhands]; }
+
+        let mut found: [GuiStyleField] = [];
+        for p in all {
+            let mut value = "", mut color: (vec4)? = none;
+            if let Ok(s) = c.sheetAt(r.sheet) {
+                value = s.valueOf(r.rule, r.when, p.name);
+                if p.kind == Kind::COLOR { color = GuiStyles::colorIn(s.declarationsOf(r.rule, r.when), p.name); }
+            }
+
+            if value.len != 0us || p.name !in covered {
+                found ~= [GuiStyleField(
+                    name-> p.name,
+                    section-> GuiStyleField::sectionOf(p.name),
+                    kind-> p.kind,
+                    choices-> GuiStyleField::choicesOf(p.kind),
+                    value-> value,
+                    color-> color,
+                )];
+            }
+        }
+
+        let mut result: [GuiStyleField] = [];
+        for s in GuiStyleField::sections() {
+            for f in found if f.section == s { result ~= [f]; }
+        }
+
+        result
+    }
+
+    /**
+     * Write the fields of the rule edited, the rows being built again when they are not those shown
+     * */
+    fn writeFields(mut self, fields: [GuiStyleField]) {
+        let mut same = fields.len == self._rows.len;
+        if same {
+            for i, f in fields if f.name != self._rows[i].name { same = false; }
+        }
+
+        if !same { self:.buildRows(fields); }
+        self._rows = fields;
+        for i, f in fields {
+            let path = f"${ROWS}/${f.section}/P${i}";
+            if f.choices.len != 0us {
+                if let Ok(dmut d: &Dropdown) = self._gui:.find(path ~ "/VALUE") {
+                    let items = f.items();
+                    d:.setItems(items);
+                    for j, v in items if v == f.value { d:.setSelected(j); }
+                }
+
+                continue;
+            }
+
+            if let Ok(dmut t: &InputText) = self._gui:.find(path ~ "/VALUE") {
+                if t.getText() != f.value { t:.setText(f.value); }
+            }
+
+            if f.kind == Kind::COLOR {
+                if let Ok(dmut b: &PushButton) = self._gui:.find(path ~ "/COLOR") {
+                    let dmut filled = copy Style();
+                    if let Ok(rgba) = f.color { filled.backgroundColor = (true, rgba); }
+                    b:.setInlineStyle(filled);
+                }
+            }
+        }
+    }
+
+    /**
+     * Build a row for each field, in the section it is in
+     * */
+    fn buildRows(mut self, fields: [GuiStyleField]) {
+        if let Ok(dmut r: &LinearLayout) = self._gui:.find(ROWS) { r:.removeChilds(); }
+
+        let mut section = "";
+        {
+            for i, f in fields {
+                if f.section != section {
+                    section = f.section;
+                    self._gui:.instantiate(
+                        "PropertySection",
+                        section,
+                        parent-> ROWS,
+                        id-> section,
+                        attributes-> if GuiStyleField::isFolded(section) { "expanded: false;" } else { "" },
+                    );
+                }
+
+                let choice = f.choices.len != 0us;
+                let row = if choice {
+                    "ChoiceRow"
+                } else if f.kind == Kind::COLOR {
+                    "GuiColorRow"
+                } else {
+                    "GuiStyleRow"
+                };
+                self._gui:.instantiate(
+                    row,
+                    f.name,
+                    parent-> ROWS ~ "/" ~ section,
+                    id-> f"P${i}",
+                    attributes-> if choice {
+                        f"items: \"\"; on-change: guistyle::choice(${i});"
+                    } else if f.kind == Kind::COLOR {
+                        f"hint: ${GuiSource::quoted(f.kind)}; on-validate: guistyle::text(${i}); on-color: guistyle::color(${i});"
+                    } else {
+                        f"hint: ${GuiSource::quoted(f.kind)}; on-validate: guistyle::text(${i});"
+                    },
+                );
+            }
+        } catch {
+            err: &BalderError => { log::error #("Editor", "The styles of the widget could not be shown", err); }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          SLOTS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Another rule is edited
+     * */
+    #[slot(name-> "rule")]
+    fn onRule(mut self, index: usize) {
+        if index >= self._rules.len || index == self._chosen { return; }
+
+        self._chosen = index;
+        self._gui:.holdLayout();
+        self:.writeRule();
+        self._gui:.releaseLayout();
+    }
+
+    /**
+     * The rules of other states, or of a part, are edited
+     * */
+    #[slot(name-> "state")]
+    fn onState(mut self, index: usize) {
+        if index >= self._suffixes.len || self._suffixes[index] == self._suffix { return; }
+
+        self._suffix = self._suffixes[index];
+        self:.refresh();
+    }
+
+    /**
+     * A value is typed in the field of an index
+     * */
+    #[slot(name-> "text")]
+    fn onText(mut self, index: usize, text: [c8]) {
+        if index < self._rows.len && text != self._rows[index].value { self:.write(self._rows[index].name, text); }
+    }
+
+    /**
+     * A choice is made in the field of an index
+     * */
+    #[slot(name-> "choice")]
+    fn onChoice(mut self, index: usize, chosen: usize) {
+        if index >= self._rows.len { return; }
+
+        let items = self._rows[index].items();
+        if chosen < items.len && items[chosen] != self._rows[index].value {
+            self:.write(self._rows[index].name, items[chosen]);
+        }
+    }
+
+    /**
+     * The colour of the field of an index is clicked, to choose another one
+     * */
+    #[slot(name-> "color")]
+    fn onColor(mut self, index: usize, b: u8) {
+        if b == SDL_BUTTON_LEFT && index < self._rows.len { self._colorAsked:.emit(index); }
+    }
+
+    /**
+     * @returns: the colour of the field of an index, white without one
+     * */
+    pub fn colorOf(self, index: usize)-> vec4 {
+        if index < self._rows.len {
+            if let Ok(c) = self._rows[index].color { return c; }
+        }
+
+        makeVec4(1.0f, 1.0f, 1.0f, 1.0f)
+    }
+
+    /**
+     * Give the field of an index a colour
+     * */
+    pub fn setColor(mut self, index: usize, rgba: vec4) {
+        self:.onText(index, utils::hexText(rgba));
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CHANGES          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Set a property of the rule edited, which is made first when it is one to make
+     * @params:
+     *    - property: the name of the property
+     *    - value: the value, in the syntax of the .style files, empty to remove it
+     * */
+    pub fn write(mut self, property: [c8], value: [c8]) {
+        let dmut d = if let Ok(dmut d) = alias self._document { alias d } else { return; };
+        let dmut e = if let Ok(dmut e) = alias self._editor { alias e } else { return; };
+        let source = if let Ok(s) = d.source { s } else { return; };
+        let c      = if let Ok(c) = self._cascade { c } else { return; };
+        if self._chosen >= self._rules.len { return; }
+
+        let r         = self._rules[self._chosen];
+        let mut text  = d.text;
+        let mut sheet = r.sheet;
+        let mut key   = self._key;
+        let mut after = "";
+        if let Ok(s) = c.sheetAt(sheet) {
+            after = s.withProperty(r.rule, r.when, property, value);
+        } else {
+            if value.len == 0us { return; }
+
+            let (own, new)   = self:.ownSheet();
+            let mut selector = r.selector;
+            sheet = own;
+            if selector.len == 0us {
+                let (alone, name) = c.aloneFor(d.selection, self._path, self._suffix, own);
+                selector = alone;
+                if name.len != 0us {
+                    if let Ok(n) = source.nodeAt(d.selection) {
+                        text = source.withSelector(d.selection, n.id, n.classes ~ [name]);
+                    }
+                }
+            }
+
+            {
+                if new { text = (copy GuiSource(text)).withStyle(Path(own).file()); }
+            } catch {
+                err: &SyntaxError => {
+                    self._status(err.msg);
+                    return;
+                }
+            }
+
+            after = SheetSource::ruleAdded(self._sheets.textOf(own), selector, property, value);
+            key = (own, selector);
+        }
+
+        let before = self._sheets.textOf(sheet);
+        {
+            // the sheets are loaded with the change before it is made, a value refused changing nothing
+            copy GuiCascade(d.path, copy GuiSource(text), self._sheets.textsWith(sheet, after));
+
+            let change = if value.len == 0us { f"Removed ${property}" } else { f"Changed ${property}" };
+            let done = d:.edit(
+                alias e.scene,
+                text,
+                d.selection,
+                self.overriddenBy(c, r, property, change),
+                sheets-> copy [GuiSheetChange(sheet, before, after)],
+            );
+            if done {
+                self._key = key;
+                self._edited:.emit();
+            }
+        } catch {
+            err: &BalderError => { self:.refuse(err.msg); }
+            err: &SyntaxError => { self:.refuse(err.msg); }
+        }
+    }
+
+    /**
+     * Tell why a value is refused, the field having again the one it had
+     * */
+    fn refuse(mut self, why: [c8]) {
+        self._status(why);
+        self:.writeFields(self._rows);
+    }
+
+    /**
+     * @returns: a change, told with the rule overriding it when the one edited is not the one that sets the property
+     * */
+    fn overriddenBy(self, c: &GuiCascade, r: GuiRule, property: [c8], change: [c8])-> [c8] {
+        if r.sheet.len == 0us { return change; }
+        for i in 0us .. self._chosen {
+            let o = self._rules[i];
+            if !o.always { continue; }
+            if let Ok(s) = c.sheetAt(o.sheet) && s.valueOf(o.rule, o.when, property).len != 0us {
+                return f"${change}, which ${o.label} overrides for this widget";
+            }
+        }
+
+        change
+    }
+}
+
+/**
+ * The helpers of the styles
+ * */
+@companion
+mod GuiStyles {
+
+    /**
+     * @returns: the colour a block sets a property to, its constants substituted, none when it sets it to none
+     * */
+    pub fn colorIn(declarations: [Declaration], property: [c8])-> (vec4)? {
+        let mut result: (vec4)? = none;
+        for d in declarations if d.name == property {
+            {
+                let rgba = kinds::color(d.value);
+                result = (rgba)?;
+            } catch {
+                _: &SyntaxError => {}
+            }
+        }
+
+        result
+    }
+}

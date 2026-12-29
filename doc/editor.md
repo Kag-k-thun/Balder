@@ -408,6 +408,18 @@ widgets and the fields of the one selected (`GuiStructure`).
   `screen::open` with each screen of the scene edited, `screen::change-scene` with each scene of the project...
 - **Components.** The fields of an instance are its parameters, of the kind of the attributes they are given to. The widgets
   of a component of another file are not in the tree: *Open* shows its file.
+- **Styles.** Under the fields, the rules of the sheets that style the widget selected (`GuiStyles`, `GuiCascade`), the one
+  overriding the others first, for the widget as it is or for one of its states or parts. The rule chosen is edited in its
+  sheet, never in the `.gui` file: the panel tells the sheet, the line, how many other widgets of the file it styles and which
+  other files use the sheet. A value is typed as the sheet writes it, a constant (`$accent`) by its name, and is refused when
+  the sheet cannot be read with it; a colour is chosen in a dialog too. An empty field removes the property.
+- **New rules.** Those with a `+` are made as a property is set: for the widgets of a type or of a class, or for *This widget
+  only*, by its id when it has one of its own that would hide no rule of a state, by a class given to it otherwise
+  (`push-button-1`), written in the file for all to see. They go at the end of the last sheet the file names that no other
+  file uses, one named after the file being made, and named by it, when there is none.
+- **Sheets shared.** The files opened share the changes of a sheet that are not saved (`GuiSheets`): each of their tabs has the
+  dot, and saving one writes the sheet. Undoing a change in a tab keeps those made to the sheet in another one, and does
+  nothing when they are on the same part of it.
 - **As in the game.** The file is drawn as a layer draws it (`GuiView`, over `LayerView` as `SceneHud` is): its sheets do not
   reach the editor, nor those of the editor the file. Its buttons do nothing.
 - **Size.** The image is as large as it fits in the tab. It starts at the size the file is made for, the one of the layer
