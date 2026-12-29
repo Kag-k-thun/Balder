@@ -54,6 +54,36 @@ A node that fails, that reads a node which has not run before it, or a loop that
 call) stops the run, not the game: `problem` tells the node, its input when it is about one, and why, and it is logged. A
 run stopped by an error starts nothing any more.
 
+## Machines of states
+
+The pins of a kind are the same for all its nodes, and a state has any number of transitions: they are arrows, each holding
+the graph of its condition. `BlueprintStates` gives a library the kinds of a machine:
+
+```
+library:.addType(BlueprintStates::nameType());
+for k in BlueprintStates::kinds("flag", "number") { library:.addKind(k); }
+```
+
+| Node | What it is |
+|---|---|
+| *Entry* | where the machine starts: a single transition leaves it, without a condition |
+| *State* | its `name`, and a graph, what it does |
+| *Any state* | what leaves it leaves every state |
+| a transition | an arrow from a state to another one, its graph ending at *Take it*: whether it is taken (`if`), and its `order` among the others, the lowest first |
+
+On the canvas, a transition is dragged from the handle in the title of a state to another state, or to an empty place to add
+one; pressed, it is selected, its closest end being dragged to another state. A double click on a state or on an arrow opens
+its graph, and the path at the top left corner goes back. A state removed goes away with its graph and its transitions, and a
+copy keeps the ones between the states copied.
+
+In the model, the nodes of every graph are in the same list, `within` telling the node whose graph each one is in (`nodesIn`,
+`linksIn`), and a transition is a node having its two states, `from` and `to` (`addTransition`, `transitionsOf`). A kind says
+the name of the graph its nodes hold (`inner`), and the graphs they can be in (`scopes`, none for any but a machine); one that
+is `single` is put in its graph as it is made, and is missed when it is removed. `problems` tells an entry leading nowhere and
+the states without a name or sharing one.
+
+No kind of blueprints of Balder has states yet, and `BlueprintRun` does not run them.
+
 ## Watching a run
 
 A run given a `BlueprintTrace` (`run.trace = alias trace`) writes in it what it does: the nodes run and when
