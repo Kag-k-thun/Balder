@@ -6,13 +6,14 @@ use balder::interface;
 use balder::interface::loader::registry::schema;
 use balder::interface::widget;
 use balder::interface::widget::{box, layout};
+use balder::interface::widget::layout::floating::alignment;
 use balder::math::vector;
 
 use balder_editor::{gui_grip, gui_view};
 
-use std::math;
+use std::{math, time};
 
-use ::sdl3::{keycode, mouse};
+use ::sdl3::{keyboard, keycode, mouse};
 
 // The class of the image the file is previewed in, under it (see gui.style)
 def FRAME = "gui-frame";
@@ -24,6 +25,12 @@ def OUTLINE = "gui-outline";
 def HINT   = "gui-hint";
 def HANDLE = "gui-handle";
 def LINE   = "gui-line";
+
+// The class of the lines the widget dragged is aligned on, their thickness in pixels, and how many there can be: three on each
+// axis
+def GUIDE       = "gui-guide";
+def GUIDE_WIDTH = 1.0f;
+def NB_GUIDES   = 6us;
 
 // The size of a handle, in pixels
 def HANDLE_SIZE = 9.0f;
@@ -67,6 +74,13 @@ pub class GuiStage over Layout {
     let mut _dragged: (vec2, vec2, vec2)? = none;
     let mut _lineAt: (vec2, vec2)?        = none;
 
+    // The lines the widget dragged is aligned on, vertical or horizontal
+    let dmut _guides: [&Box]                   = [];
+    let mut _guidesAt: [(AlignmentLine, bool)] = [];
+
+    // True iif Shift is held, a drag aligning the widget
+    let mut _aligns: bool = false;
+
     // True iif the left button is held since it clicked the preview
     let mut _grabbed: bool = false;
 
@@ -95,6 +109,12 @@ pub class GuiStage over Layout {
             h:.setClasses(copy [HANDLE]);
             self._handles ~= [alias h];
         }
+
+        for _ in 0us .. NB_GUIDES {
+            let dmut g = copy Box(alias manager, "");
+            g:.setClasses(copy [GUIDE]);
+            self._guides ~= [alias g];
+        }
     }
 
     /**
@@ -115,6 +135,7 @@ pub class GuiStage over Layout {
         self._hinted = none;
         self._dragged = none;
         self._lineAt = none;
+        self._guidesAt = [];
         self._view:.clear();
     }
 
@@ -179,8 +200,10 @@ pub class GuiStage over Layout {
      * @params:
      *    - pos, size: its margin box, in layout pixels
      *    - container: the size of the content box of its parent
+     *    - guides: the lines it is aligned on, true for a vertical one
      * */
-    pub fn dragTo(mut self, pos: vec2, size: vec2, container: vec2) {
+    pub fn dragTo(mut self, pos: vec2, size: vec2, container: vec2, guides: [(AlignmentLine, bool)]) {
+        self._guidesAt = guides;
         self._dragged = ((pos, size, container))?;
         self:.placeOutline();
     }
@@ -200,7 +223,16 @@ pub class GuiStage over Layout {
         let moved = self._dragged.hasValue;
         self._dragged = none;
         self._lineAt = none;
+        self._guidesAt = [];
         if moved { self._manager:.updateWidgets(); } else { self:.placeOutline(); }
+    }
+
+    /**
+     * @returns: true iif Shift is held, a drag aligning the widget with the others
+     * */
+    @field
+    pub fn aligns(self)-> bool {
+        self._aligns
     }
 
     /**
@@ -263,11 +295,13 @@ pub class GuiStage over Layout {
         res ~= [alias self._line];
         res ~= [alias self._outline];
         for dmut h in alias self._handles { res ~= [alias h]; }
+        for dmut g in alias self._guides { res ~= [alias g]; }
         alias res
     }
 
     /**
-     * The image is as large as it fits in the widget, in its middle, the file covering it
+     * The image is as large as it fits in the widget, in its middle, the file covering it: its size is not rounded, for the
+     * pixels of the file to be the same on both axes
      * */
     over onUpdateSize(mut self) {
         let room = self._absoluteSize;
@@ -275,7 +309,7 @@ pub class GuiStage over Layout {
 
         let x = room.x / self._size.x, y = room.y / self._size.y;
         let fit  = if x < y { x } else { y };
-        let size = makeVec2(round(self._size.x * fit), round(self._size.y * fit));
+        let size = self._size * fit;
         let away = makeVec2(round((room.x - size.x) / 2.0f), round((room.y - size.y) / 2.0f));
 
         let (relPos, relSize) = self:.placeChild(
@@ -321,6 +355,21 @@ pub class GuiStage over Layout {
             }
 
             self:.cover(alias self._handles[i], at, self._outline.getMaxDepth() + 1);
+        }
+
+        for i in 0us .. NB_GUIDES {
+            let mut at: (vec2, vec2)? = none;
+            if i < self._guidesAt.len {
+                let (line, vertical) = self._guidesAt[i];
+                let start = line.at - GUIDE_WIDTH / 2.0f, length = line.to - line.from;
+                at = (if vertical {
+                    (makeVec2(start, line.from), makeVec2(GUIDE_WIDTH, length))
+                } else {
+                    (makeVec2(line.from, start), makeVec2(length, GUIDE_WIDTH))
+                })?;
+            }
+
+            self:.cover(alias self._guides[i], at, self._outline.getMaxDepth() + 1);
         }
     }
 
@@ -401,6 +450,7 @@ pub class GuiStage over Layout {
     pub over onClick(mut self, _: vec2, button: u8)-> dmut (&Widget)? {
         if button == SDL_BUTTON_LEFT {
             self._grabbed = true;
+            self._aligns = GuiStage::isShiftHeld();
             self._pointed:.emit(self._manager.getMousePosition());
         }
 
@@ -408,7 +458,21 @@ pub class GuiStage over Layout {
     }
 
     pub over onSliding(mut self, _: vec2, _: vec2, _: u8) {
-        if self._grabbed { self._moved:.emit(self._manager.getMousePosition()); }
+        if self._grabbed {
+            self._aligns = GuiStage::isShiftHeld();
+            self._moved:.emit(self._manager.getMousePosition());
+        }
+    }
+
+    /**
+     * Shift pressed or released during a drag changes it at once, the cursor staying where it is
+     * */
+    pub over onTick(mut self, delta: Duration) {
+        self.__super__:.onTick(delta);
+        if self._grabbed && self._aligns != GuiStage::isShiftHeld() {
+            self._aligns = !self._aligns;
+            self._moved:.emit(self._manager.getMousePosition());
+        }
     }
 
     pub over onSlidingEnd(mut self, _: u8) {
@@ -452,6 +516,13 @@ pub class GuiStage over Layout {
  * The stages in a .gui file
  * */
 pub mod GuiStage {
+
+    /**
+     * @returns: true iif a key Shift is held
+     * */
+    pub fn isShiftHeld()-> bool {
+        (SDL_GetModState() & SDL_KMOD_SHIFT) != 0u16
+    }
 
     /**
      * @returns: the schema of the stages previewing a .gui file, taking no attribute and no children

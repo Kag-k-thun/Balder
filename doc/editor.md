@@ -409,6 +409,10 @@ widgets and the fields of the one selected (`GuiStructure`).
   bottom, as the children of the other layouts are. A drag starting in the widget selected moves it whatever it holds there,
   a click selecting the innermost one. The widget is drawn where it goes, the status bar telling its place, and Escape gives
   the drag up; dropping it makes a single change.
+- **Alignment.** With Shift held, the child of a floating layout dragged aligns its sides and its centre with those of the
+  other children and of the layout, once they are 8 pixels away or less; a handle aligns the side it drags. A line goes
+  through the widgets aligned. Shift can be pressed or released in the middle of a drag. The alignment is not kept: a widget
+  put in the middle is written at a distance of a side, and is not centred on a screen of another ratio.
 - **Place.** The sizes are written in the pixels of the screen the file is made for, whatever the size of the preview, a
   percentage staying one, in the rule of the widget alone (see *New rules*), made when it has none or when another one would
   override it. *Held by* chooses the sides of the floating layout a child keeps its distance from, left, right or both, top,
