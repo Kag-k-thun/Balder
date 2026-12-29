@@ -1,0 +1,162 @@
+in game_flow;
+
+use balder::core::error;
+use balder::core::application::input::action_state;
+use balder::game::requests;
+use balder::game::flow::{flow_script, game_flow};
+use balder::scene::screens;
+use balder::scene::node::node3D::game_screen;
+
+use integration::scene::actors::fixtures;
+use integration::utils::root;
+
+/**
+ * A scene with a door, a lever and a menu, and the flow of a game in it
+ * */
+@final
+class Stage {
+    pub let dmut root: &Root           = copy Root();
+    pub let dmut screens: &ScreenStack = copy ScreenStack();
+    pub let dmut door: &TestDoor;
+    pub let dmut lever: &TestSwitch;
+    pub let dmut menu: &GameScreen;
+    pub let dmut flow: &GameFlow;
+    pub let dmut actions: &ActionState = copy ActionState();
+
+    pub self (text: [c8], played: [c8] = "")
+        with self(text, played, copy Root(), copy ScreenStack())
+        throws BalderError
+    {}
+
+    self (text: [c8], played: [c8], dmut root: &Root, dmut screens: &ScreenStack)
+        with root = alias root
+        , screens = alias screens
+        , door = copy TestDoor("door", alias root)
+        , lever = copy TestSwitch("lever", alias root)
+        , menu = copy GameScreen("menu", alias root)
+        , flow = copy GameFlow(copy FlowScript(text, "game.flow"), alias root, alias screens, played-> played)
+        throws BalderError
+    {
+        self.screens:.register(alias self.menu);
+    }
+
+    /**
+     * A tick of the flow
+     * @returns: the state it is in
+     * */
+    pub fn tick(mut self, seconds: f32 = 0.1f, isChanging: bool = false)-> [c8] {
+        self.flow:.advance(seconds, alias self.actions, isChanging);
+        self.flow.state
+    }
+}
+
+__test a_signal_takes_a_transition_and_its_actions {
+    let dmut s = copy Stage(
+        "start idle; state idle { on lever.pressed -> next { door.take-hit(2.5); } }"
+        ~ "state next { enter { door.open; } leave { door.take-hit(1); } on lever.pressed -> idle; }",
+    );
+    assert(s:.tick() == "idle" && s:.tick() == "idle");
+
+    s.lever.pressed:.emit();
+    assert(s:.tick() == "next" && s.door.opened && s.door.hits == 2.5f);
+    assert(s:.tick() == "next");
+
+    // the state is left, its transition doing nothing more
+    s.lever.pressed:.emit();
+    assert(s:.tick() == "idle" && s.door.hits == 3.5f && s.flow.problem == "");
+}
+
+__test a_button_chooses_by_the_values_of_the_signal {
+    let dmut s = copy Stage(
+        "start title; state title { enter { open(\"menu\"); } leave { close(\"menu\"); }"
+        ~ "on menu.chosen(\"play\") -> playing; on menu.chosen(\"quit\") -> gone; } state playing {} state gone {}",
+    );
+    assert(s:.tick() == "title" && s.menu.opened);
+    s.menu:.choose("options");
+    assert(s:.tick() == "title");
+    s.menu:.choose("play");
+    assert(s:.tick() == "playing" && !s.menu.opened);
+}
+
+__test some_time_and_any_state_take_a_transition {
+    let dmut s = copy Stage(
+        "start a; state a { after 0.25s -> b; } state b {} state hurt {} any { on lever.struck(3) -> hurt; }",
+    );
+    assert(s:.tick() == "a" && s:.tick() == "a" && s:.tick() == "a" && s:.tick() == "b");
+    s.lever:.struckSignal():.emit(2.0f);
+    assert(s:.tick() == "b");
+    s.lever:.struckSignal():.emit(3.0f);
+    assert(s:.tick() == "hurt");
+}
+
+__test the_actions_wait_and_the_next_state_with_them {
+    let dmut s = copy Stage(
+        "start a; state a { on lever.pressed -> b { wait(0.25); door.open; } } state b { enter { door.take-hit(1); } }",
+    );
+    s:.tick();
+    s.lever.pressed:.emit();
+    assert(s:.tick() == "" && s:.tick() == "" && !s.door.opened);
+    s:.tick();
+    assert(s:.tick() == "b" && s.door.opened && s.door.hits == 1.0f);
+}
+
+__test the_flow_waits_for_the_scene_to_be_changed {
+    clearGameRequests();
+    let dmut s = copy Stage(
+        "start title; state title { enter { change-scene(\"title\"); door.take-hit(1); } on lever.pressed -> playing; }"
+        ~ "state playing { enter { change-scene(\"arena\"); door.open; } on lever.pressed -> title; }",
+        played-> "title",
+    );
+
+    // the scene played as the game starts is not loaded again
+    assert(s:.tick() == "title" && s.door.hits == 1.0f && !asksScene());
+
+    s.lever.pressed:.emit();
+    assert(s:.tick() == "playing" && (takeSceneRequest() ?? "") == "arena" && !s.door.opened);
+
+    // what the scene leaving says is not heard
+    s.lever.pressed:.emit();
+    assert(s:.tick(isChanging-> true) == "playing" && !s.door.opened);
+    assert(s:.tick() == "playing" && s.door.opened);
+
+    s.lever.pressed:.emit();
+    assert(s:.tick() == "title" && (takeSceneRequest() ?? "") == "title");
+}
+
+__test the_node_of_another_scene_is_listened_to {
+    let dmut s = copy Stage("start a; state a { on lever.pressed -> b; } state b { on late.pressed -> a; }");
+    s:.tick();
+    s.lever:.dispose();
+    s:.tick();
+    let dmut lever = copy TestSwitch("lever", alias s.root);
+    s:.tick();
+    lever.pressed:.emit();
+    assert(s:.tick() == "b");
+
+    let dmut late = copy TestSwitch("late", alias s.root);
+    s:.tick();
+    late.pressed:.emit();
+    assert(s:.tick() == "a");
+
+    s.flow:.close();
+    lever.pressed:.emit();
+    assert(s.flow.state == "a");
+}
+
+__test an_action_that_cannot_be_done_stops_the_flow_at_its_line {
+    let dmut s = copy Stage("start a;\nstate a {\n    enter { open(\"nothing\"); }\n    on lever.pressed -> "
+                            ~ "b;\n}\nstate b {}");
+    s:.tick();
+    assert(s.flow.problem == "game.flow:3:13: Open a screen: the scene has no screen 'nothing'");
+    s.lever.pressed:.emit();
+    assert(s:.tick() == "a");
+
+    let dmut t = copy Stage("start a; state a { enter { door.fly; } }");
+    t:.tick();
+    assert(t.flow.problem == "game.flow:1:28: Call a slot: 'door' has no slot 'fly'");
+
+    let dmut u = copy Stage("start a; state a { enter { door.open(1); } }");
+    u:.tick();
+    assert(u.flow.problem == "game.flow:1:28: Call a slot: the slot 'open' of 'door' does not take (1)"
+           && !u.door.opened);
+}
