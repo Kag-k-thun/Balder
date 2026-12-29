@@ -49,6 +49,7 @@ name = "My game"
 main-scene = "main"
 loading-screen = "res:/ui/loading.gui"  # what covers the image as a scene is loaded, none when left out
 flow = "res:/game.flow"           # the states of the game, none when left out (see doc/flow.md)
+user-folder = "my-game"           # the folder of the saves and the settings of the player, made from the name when left out
 
 [scenes]
 main = "res:/scenes/main.scene"
