@@ -635,6 +635,27 @@ draw nothing. `changeScene` drops the scenes added.
 
 What goes from a scene to the next (a title, the levels, the end) can be written in a script, without code: see `doc/flow.md`.
 
+## The files of the player
+
+What the game keeps for its player (its settings, its saves) goes in the folder `user:/` names, as toml
+(`balder::game::user_files`):
+
+```
+let dmut settings = copy Dict();
+settings["volume"] = (0.8f).to!{&Config} ();
+writeUserFile("settings.toml", settings);
+
+if let Ok(s) = readUserFile("settings.toml") { … }   // none when it was never written
+```
+
+`writeUserFile` never waits for the disk: a game can write whenever something happens, a file asked for again before it was
+written being written once. A crash or a power cut leaves the file as it was or the new one, never a part of it. A file that
+cannot be written is logged and told by `takeUserFileFailures`; `readUserFile` throws for a file that is not a toml.
+
+The folder is `~/.local/share/<user-folder>` (`$XDG_DATA_HOME` when it is set) for a game run by itself, `user-folder` being
+told by `project.toml` or made from the name of the project: a game renamed keeps its saves by telling the folder it had.
+Played from the editor, the game uses `target/user` of its project instead, which can be removed to start afresh.
+
 ## Random choices
 
 What a game draws at random comes from its run (`balder::game::run`): a seed, and a stream of numbers for each use, by
