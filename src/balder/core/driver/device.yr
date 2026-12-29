@@ -4,11 +4,16 @@ use balder::core::{_, driver::_, memory};
 use balder::core::application::window;
 use balder::utils::log;
 
-use std::{conv, io, time};
+use std::{algorithm::comparison, conv, io, time};
 
 use ::sdl3;
 
 use ::vulkan::core;
+
+/**
+ * The resources of a stage kept for what is not in an array of textures: the buffers, the images it writes...
+ * */
+def OTHER_RESOURCES = 64u32;
 
 /**
  * A vulkan device used to manage vulkan rendering tools
@@ -62,6 +67,10 @@ pub class VulkanDevice {
 
         // True when compute shaders can store in the formats of fewer channels or bits (r8, rg16f...)
         let mut _extendedStorage: bool = false;
+
+        // The largest array of textures a shader can index by a value changing from a fragment to the next, 0 when the
+        // device cannot (Vulkan 1.2 shaderSampledImageArrayNonUniformIndexing)
+        let mut _maxTextureArray: u32 = 0u32;
     }
 
     prot {
@@ -246,6 +255,14 @@ pub class VulkanDevice {
      * */
     pub fn isExtendedStorage(self)-> bool {
         self._extendedStorage
+    }
+
+    /**
+     * @returns: the largest array of textures a shader can index by a value changing from a fragment to the next (the
+     * material of an instance), 0 when the device lacks the feature or the configuration disables it
+     * */
+    pub fn getMaxTextureArray(self)-> u32 {
+        self._maxTextureArray
     }
 
     /**
@@ -937,15 +954,20 @@ pub class VulkanDevice {
         logFeatures = self:.enableMultiDraw(logFeatures);
         logFeatures = self:.enableExtendedStorage(logFeatures);
 
+        let supported12    = self.supportedFeatures12();
         let mut features12 = VkPhysicalDeviceVulkan12Features();
         features12.sType = VkStructureType::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-        features12.drawIndirectCount = if self:.enableDrawIndirectCount() { VK_TRUE } else { VK_FALSE };
+        features12.drawIndirectCount = if self:.enableDrawIndirectCount(supported12) { VK_TRUE } else { VK_FALSE };
+        if self:.enableTextureArray(supported12) {
+            logFeatures.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
+            features12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        }
 
         let extensions = copy [std::conv::toStringZ(i) for i in self._requiredExtensions];
 
         let mut createInfo = VkDeviceCreateInfo();
         createInfo.sType = VkStructureType::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-        if self._drawIndirectCount {
+        if self._drawIndirectCount || self._maxTextureArray != 0u32 {
             createInfo.pNext = cast!{*void} (&features12);
         }
 
@@ -1023,31 +1045,67 @@ pub class VulkanDevice {
     }
 
     /**
-     * Find whether the commands of a multi-draw can be counted in a buffer, the instance and the physical device being
-     * of Vulkan 1.2 at least and the physical device having the drawIndirectCount feature
-     * @assume: the multi-draw was enabled
-     * @returns: true iif the feature has to be enabled on the logical device
+     * @returns: the features of Vulkan 1.2 the physical device has, none when it, or the instance, is of an older version
      * */
-    fn enableDrawIndirectCount(mut self)-> bool {
+    fn supportedFeatures12(self)-> VkPhysicalDeviceVulkan12Features {
         let dmut properties = VkPhysicalDeviceProperties();
         vkGetPhysicalDeviceProperties(self._physicalDevice, alias &properties);
 
-        self._drawIndirectCount = false;
-        if self._multiDraw && self._cfg.vulkan.version >= VK_API_VERSION_1_2
-           && properties.apiVersion >= cast!u32(VK_API_VERSION_1_2) {
-            let dmut supported12 = VkPhysicalDeviceVulkan12Features();
-            supported12.sType = VkStructureType::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-
+        let dmut supported12 = VkPhysicalDeviceVulkan12Features();
+        supported12.sType = VkStructureType::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        if self._cfg.vulkan.version >= VK_API_VERSION_1_2 && properties.apiVersion >= cast!u32(VK_API_VERSION_1_2) {
             let dmut supported = VkPhysicalDeviceFeatures2();
             supported.sType = VkStructureType::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
             supported.pNext = cast!{*void} (&supported12);
             vkGetPhysicalDeviceFeatures2(self._physicalDevice, alias &supported);
-
-            self._drawIndirectCount = supported12.drawIndirectCount != 0u32;
         }
+
+        supported12
+    }
+
+    /**
+     * Find whether the commands of a multi-draw can be counted in a buffer, the physical device having the
+     * drawIndirectCount feature
+     * @assume: the multi-draw was enabled
+     * @params:
+     *    - supported: the features of Vulkan 1.2 the physical device has
+     * @returns: true iif the feature has to be enabled on the logical device
+     * */
+    fn enableDrawIndirectCount(mut self, supported: VkPhysicalDeviceVulkan12Features)-> bool {
+        self._drawIndirectCount = self._multiDraw && supported.drawIndirectCount != 0u32;
 
         log::debug #("Device", "Draw indirect count :", self._drawIndirectCount);
         self._drawIndirectCount
+    }
+
+    /**
+     * Find the largest array of textures a shader can index by a value changing from a fragment to the next, unless the
+     * configuration disables it
+     * @params:
+     *    - supported: the features of Vulkan 1.2 the physical device has
+     * @returns: true iif the features have to be enabled on the logical device
+     * */
+    fn enableTextureArray(mut self, supported: VkPhysicalDeviceVulkan12Features)-> bool {
+        let dmut features   = VkPhysicalDeviceFeatures();
+        let dmut properties = VkPhysicalDeviceProperties();
+        vkGetPhysicalDeviceFeatures(self._physicalDevice, alias &features);
+        vkGetPhysicalDeviceProperties(self._physicalDevice, alias &properties);
+
+        self._maxTextureArray = 0u32;
+        if self._cfg.vulkan.textureArray && features.shaderSampledImageArrayDynamicIndexing != 0u32
+           && supported.shaderSampledImageArrayNonUniformIndexing != 0u32 {
+            // a texture of the array counts as an image and as a sampler, for a set and for a stage
+            let limits  = properties.limits;
+            let images  = min(limits.maxPerStageDescriptorSampledImages, limits.maxDescriptorSetSampledImages);
+            let sampler = min(limits.maxPerStageDescriptorSamplers, limits.maxDescriptorSetSamplers);
+            let largest = min(min(images, sampler), limits.maxPerStageResources);
+
+            // the other resources of the shader count too
+            self._maxTextureArray = if largest > OTHER_RESOURCES { largest - OTHER_RESOURCES } else { 0u32 };
+        }
+
+        log::debug #("Device", "Texture array :", self._maxTextureArray, "textures");
+        self._maxTextureArray != 0u32
     }
 
     /*!
