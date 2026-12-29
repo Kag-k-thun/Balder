@@ -1,7 +1,7 @@
 in runner;
 
 use balder::blueprint::problem;
-use balder::blueprint::run::{call, input, owner, plan, plan_node, step, thread, variables};
+use balder::blueprint::run::{call, input, owner, plan, plan_node, step, thread, trace, variables};
 use balder::scene::property::value;
 use balder::utils::log;
 
@@ -18,6 +18,8 @@ def THREADS = 1000us;
  * - an event started again while it waits is run beside itself, each with the values of its own nodes
  * - an event started, or a signal received, by a node being run waits for the nodes being run to be over, or to wait
  * - an error stops the run, telling the node (see problem), and is logged; so does a loop that neither ends nor waits
+ * - a run traced tells what it did, and is held before the nodes having a breakpoint, what is started meanwhile being run
+ *   once it goes on (see BlueprintTrace)
  * @example:
  * ```
  * let dmut run = copy BlueprintRun(plan, alias owner);
@@ -38,6 +40,9 @@ pub class BlueprintRun {
     // What the events started and that is not over, and those of them to run now
     let dmut _threads: [&BlueprintThread] = [];
     let dmut _ready: [&BlueprintThread]   = [];
+
+    // What it did, none when it is not traced
+    let dmut _trace: (&BlueprintTrace)? = none;
 
     // True while nodes are run
     let mut _isRunning: bool = false;
@@ -70,6 +75,37 @@ pub class BlueprintRun {
     @field
     pub fn problem(self)-> (BlueprintProblem)? {
         self._problem
+    }
+
+    /**
+     * @returns: what the run did since it is traced, none when it is not
+     * */
+    @field
+    pub fn trace(mut self)-> dmut (&BlueprintTrace)? {
+        alias self._trace
+    }
+
+    /**
+     * Trace what the run does, from now on
+     * */
+    @field
+    pub fn trace(mut self, dmut trace: &BlueprintTrace) {
+        self._trace = (alias trace)?;
+    }
+
+    /**
+     * @returns: the ids of the nodes that wait, each once
+     * */
+    pub fn waiting(self)-> [u32] {
+        let mut res: [u32] = [];
+        for t in self._threads {
+            if let Ok(at) = t.waitingAt() {
+                let id = self._plan.nodes[at].id;
+                if !(id in res) { res ~= [id]; }
+            }
+        }
+
+        res
     }
 
     /**
@@ -109,7 +145,7 @@ pub class BlueprintRun {
                 return;
             }
 
-            let dmut t = copy BlueprintThread();
+            let dmut t = copy BlueprintThread(i);
             self:.keep(alias t, i, values);
             for j in 0us .. n.after.len {
                 if let Ok(next) = n.after[n.after.len - 1us - j] { t:.push(BlueprintStep(next)); }
@@ -126,6 +162,7 @@ pub class BlueprintRun {
      * Some time went by: the nodes that waited for it go on
      * */
     pub fn update(mut self, seconds: f32) {
+        if let Ok(dmut w) = alias self._trace { w:.advance(seconds); }
         for dmut t in alias self._threads if t:.advance(seconds) { self._ready ~= [alias t]; }
         self:.runReady();
     }
@@ -165,19 +202,27 @@ pub class BlueprintRun {
      */
 
     /**
-     * Run the nodes ready to be, until they are over or wait, those a node makes ready being run after them
+     * Run the nodes ready to be, until they are over or wait, those a node makes ready being run after them, or until the run
+     * is held at one
      * */
     fn runReady(mut self) {
         if self._isRunning { return; }
 
         self._isRunning = true;
         let mut left = STEPS;
-        while self._ready.len != 0us {
+        while self._ready.len != 0us && !self.isHeld() {
             let dmut t                        = alias self._ready[0];
             let dmut rest: [&BlueprintThread] = [];
             for i, dmut r in alias self._ready if i != 0us { rest ~= [alias r]; }
             self._ready = alias rest;
             self:.runThread(alias t, ref left);
+            if self.isHeld() {
+                // the node it is held at is the first run once it goes on
+                let dmut first: [&BlueprintThread] = [];
+                first ~= [alias t];
+                for dmut r in alias self._ready { first ~= [alias r]; }
+                self._ready = alias first;
+            }
         }
 
         let dmut kept: [&BlueprintThread] = [];
@@ -192,8 +237,22 @@ pub class BlueprintRun {
      *    - left: how many nodes can still be run
      * */
     fn runThread(mut self, dmut t: &BlueprintThread, ref mut left: u32) {
+        if let Ok(event) = t:.takeEvent() {
+            if self:.holdsAt(event) {
+                t:.putEvent(event);
+                return;
+            }
+
+            if let Ok(dmut w) = alias self._trace { w:.ran(self._plan.nodes[event].id); }
+        }
+
         while !self._problem.hasValue && !t.isWaiting() {
             let s = if let Ok(s) = t:.pop() { s } else { return; };
+            if self:.holdsAt(s.node) {
+                t:.push(s);
+                return;
+            }
+
             let n = self._plan.nodes[s.node];
             if left == 0u32 {
                 self:.fail(n, "", "in a loop that neither ends nor waits");
@@ -203,6 +262,22 @@ pub class BlueprintRun {
             left -= 1u32;
             self:.runNode(alias t, s, n);
         }
+    }
+
+    /**
+     * @returns: true iif the run is held at a node, nothing being run until it goes on
+     * */
+    fn isHeld(self)-> bool {
+        if let Ok(w) = self._trace { w.held.hasValue } else { false }
+    }
+
+    /**
+     * The run comes to a node, by its place in the plan
+     * @returns: true iif it is held before it
+     * */
+    fn holdsAt(mut self, place: usize)-> bool {
+        if let Ok(dmut w) = alias self._trace { return w:.holdsAt(self._plan.nodes[place].id); }
+        false
     }
 
     /**
@@ -248,6 +323,7 @@ pub class BlueprintRun {
             if let Ok(v) = self:.valueOf(alias t, n, i, alias read) { inputs ~= [(i.name, v)]; } else { return none; }
         }
 
+        if let Ok(dmut w) = alias self._trace { w:.ran(n.id); }
         let dmut c = copy BlueprintCall(alias self._owner, alias self._variables, inputs, turn);
         if let Ok(action) = n.action { action(alias c); }
         if c.failure.len != 0us {
@@ -255,6 +331,7 @@ pub class BlueprintRun {
             return none;
         }
 
+        if n.isValue { self:.tell(n, c.outputs); }
         (alias c)?
     }
 
@@ -308,9 +385,17 @@ pub class BlueprintRun {
      * Keep the values given to the outputs of a node
      * */
     fn keep(mut self, dmut t: &BlueprintThread, place: usize, values: [([c8], PropertyValue)]) {
+        self:.tell(self._plan.nodes[place], values);
         for v in values {
             for j, o in self._plan.nodes[place].kind.outputs if o.name == v._0 { t:.setOutput(place, j, v._1); }
         }
+    }
+
+    /**
+     * Tell the trace the values a node gave
+     * */
+    fn tell(mut self, n: BlueprintPlanNode, values: [([c8], PropertyValue)]) {
+        if let Ok(dmut w) = alias self._trace { for v in values { w:.gave(n.id, v._0, v._1); } }
     }
 
     /**
