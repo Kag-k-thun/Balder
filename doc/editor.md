@@ -414,6 +414,8 @@ game watched, to choose among those having the blueprint, and tells whether it i
   this node, in orange. **Resume** (F5) and **Step** (F6) go on from it, in this tab too; those held at the same tick are
   shown one after the other. The rest of the tick is played before the game waits.
 - They are kept by the tab: they are not in the file, and go away as it is closed.
+- The state a behaviour is in stays green, the side naming it, and a transition is lit as it is taken. A breakpoint on a
+  transition holds the game before it is taken, one on a state before it is entered.
 - The game plays the file saved, which the side recalls while the blueprint has unsaved changes.
 
 ### The interfaces
