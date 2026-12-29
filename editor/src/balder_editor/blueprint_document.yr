@@ -1,0 +1,257 @@
+in blueprint_document;
+
+use balder::blueprint::{change, graph, state};
+use balder::core::error;
+use balder::math::vector;
+use balder::scene::editable;
+use balder::utils::path;
+
+use balder_editor::{document, history};
+use balder_editor::command::blueprint_edit;
+
+use std::fs;
+
+/**
+ * A blueprint opened in the editor, in a tab of its own (see BlueprintPanel): its graph, read with the library of the kind
+ * its file says, and the history of its changes
+ * @info:
+ * The canvas changes the graph, the document keeping each change in its history (see keep). Its library may be one of the
+ * game: as the library of the game is closed the document keeps the text its file would have (see forget), read again with
+ * the kinds registered next (see restore), its history starting again; while it cannot be read it only tells why (see
+ * problem), and saves that text.
+ * */
+pub class BlueprintDocument over Document {
+
+    // The graph edited, none while it cannot be read, and the label of its kind
+    let dmut _graph: (&Blueprint)? = none;
+    let mut _label: [c8]           = "";
+
+    // The nodes and the links as the history knows them
+    let mut _kept: BlueprintState = BlueprintState();
+
+    // The text of the file while it cannot be read, and why it cannot
+    let mut _text: [c8]    = "";
+    let mut _problem: [c8] = "";
+
+    // Where the canvas was left, none before it was shown (see BlueprintView::getView)
+    let mut _view: ((vec2, f32))? = none;
+
+    // The history of its changes
+    let dmut _history: &EditHistory = copy EditHistory();
+
+    /**
+     * @params:
+     *    - file: the project path of the .blueprint file
+     * @throws: BalderError when the file cannot be read; one that is not a blueprint, or of a kind not registered, is
+     * opened, telling why it cannot be shown
+     * */
+    pub self (file: [c8])
+        throws BalderError
+    {
+        self._path = file;
+        self._text = {
+            readFile(projectPath(file))
+        } catch {
+            err => { throw copy BalderError(f"Failed to read the blueprint ${file}: ${err}"); }
+        };
+
+        self:.restore();
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GETTERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the graph edited, none while it cannot be read
+     * */
+    pub fn graph(mut self)-> dmut (&Blueprint)? {
+        alias self._graph
+    }
+
+    /**
+     * @returns: the label of its kind, empty before it was read
+     * */
+    @field
+    pub fn label(self)-> [c8] {
+        self._label
+    }
+
+    /**
+     * @returns: why the blueprint cannot be shown, empty when it is
+     * */
+    @field
+    pub fn problem(self)-> [c8] {
+        self._problem
+    }
+
+    /**
+     * @returns: where the canvas was left, none before it was shown
+     * */
+    @field
+    pub fn view(self)-> ((vec2, f32))? {
+        self._view
+    }
+
+    /**
+     * Keep where the canvas is, as another document is shown
+     * */
+    pub fn keepView(mut self, view: (vec2, f32)) {
+        self._view = (view)?;
+    }
+
+    /**
+     * @returns: the history of its changes
+     * */
+    @field
+    pub fn history(self)-> &EditHistory {
+        self._history
+    }
+
+    @field
+    pub over name(self)-> [c8] {
+        Path(self._path).file()
+    }
+
+    @field
+    pub over title(self)-> [c8] {
+        Document::stem(self._path)
+    }
+
+    @field
+    pub over unsaved(self)-> bool {
+        self._history.unsaved
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CHANGES          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Keep in the history what the canvas changed in the graph since the last change kept
+     * @returns: true iif the graph changed
+     * */
+    pub fn keep(mut self)-> bool {
+        let g     = if let Ok(g) = self._graph { g } else { return false; };
+        let after = g.state();
+        let told  = changeOf(self._kept, after, g.library());
+        if told.len == 0us { return false; }
+
+        let before = self._kept;
+        self._kept = after;
+        self._history:.push(copy BlueprintCommand(alias self, before, after, told));
+        self._history:.endMerge();
+        self._history:.setChange(told);
+        true
+    }
+
+    /**
+     * Give the graph the nodes and the links of a state, out of the history (see BlueprintCommand)
+     * */
+    pub fn take(mut self, state: BlueprintState) {
+        if let Ok(dmut g) = alias self._graph { g:.restore(state); }
+        self._kept = state;
+    }
+
+    /**
+     * Revert the last change of the graph
+     * @returns: true iif there was one
+     * */
+    pub fn undo(mut self, dmut scene: &EditableScene)-> bool {
+        let dmut command = if let Ok(dmut c) = alias self._history:.back() { alias c } else { return false; };
+        command:.revert(alias scene);
+        self._history:.setChange("Undone: " ~ command.describe());
+        true
+    }
+
+    /**
+     * Make again the last change of the graph that was undone
+     * @returns: true iif there was one
+     * @throws: BalderError if the change cannot be made again
+     * */
+    pub fn redo(mut self, dmut scene: &EditableScene)-> bool
+        throws BalderError
+    {
+        let dmut command = if let Ok(dmut c) = alias self._history:.next() { alias c } else { return false; };
+        if !command:.apply(alias scene) { return false; }
+
+        self._history:.forward();
+        self._history:.setChange("Redone: " ~ command.describe());
+        true
+    }
+
+    /**
+     * Write the blueprint in its file
+     * @throws: BalderError when the file cannot be written
+     * */
+    pub fn save(mut self)
+        throws BalderError
+    {
+        let text = self.content();
+        {
+            writeFile(projectPath(self._path), text);
+        } catch {
+            err => { throw copy BalderError(f"Failed to write the blueprint ${self._path}: ${err}"); }
+        }
+
+        self._history:.markSaved();
+    }
+
+    /**
+     * @returns: the text its file would have
+     * */
+    fn content(self)-> [c8] {
+        if let Ok(g) = self._graph { return g.text(); }
+        self._text
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          LIBRARY          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Forget what may be of the library of the game, which is about to be closed: the blueprint is kept as the text of its
+     * file
+     * */
+    pub fn forget(mut self) {
+        if !self._graph.hasValue { return; }
+
+        let unsaved = self._history.unsaved;
+        self._text = dcopy self.content();
+        self._graph = none;
+        self._kept = BlueprintState();
+        self._label = dcopy self._label;
+        self._problem = "The library of the game is not loaded";
+        self._history:.restart();
+        if unsaved { self._history:.markUnsaved(); }
+    }
+
+    /**
+     * Read the blueprint kept as a text (see forget) with the library of its kind, the document telling why when it cannot be
+     * */
+    pub fn restore(mut self) {
+        if self._graph.hasValue { return; }
+        {
+            let dmut g = alias Blueprint::parse(self._text, self._path);
+            self._label = g.library().label;
+            self._kept = g.state();
+            self._graph = (alias g)?;
+            self._problem = "";
+            self._text = "";
+        } catch {
+            err: &BalderError => { self._problem = err.msg; }
+        }
+    }
+}
