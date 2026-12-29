@@ -1,0 +1,165 @@
+in flow_graph;
+
+use balder::blueprint::{graph, pin_ref, states};
+use balder::core::error;
+use balder::game::flow::{flow_action, flow_calls, flow_program, flow_script, flow_transition, flow_values};
+use balder::math::vector;
+use balder::scene::property::kind;
+
+// The places of the states on the canvas: how many in a row, and the space between them
+def COLUMNS = 3us;
+def STEP    = makeVec2(320.0f, 180.0f);
+
+// The space between the nodes of the graph of a state or of a transition
+def NODE_STEP = makeVec2(260.0f, 160.0f);
+
+/**
+ * The machine of states a script stands for (see BlueprintStates): its states and its transitions, their graphs holding what
+ * they do
+ * */
+@final
+pub class FlowGraph {
+
+    // The machine
+    let dmut _graph: &Blueprint = copy Blueprint(flowProgram().library);
+
+    // Where the nodes are written, by their ids: the line and the column
+    let mut _places: [(u32, usize, usize)] = [];
+
+    /**
+     * @throws: BalderError when the machine cannot be made, which a script read does not cause
+     * */
+    pub self (script: &FlowScript)
+        throws BalderError
+    {
+        let mut ids: [([c8], u32)] = [];
+        for i, s in script.states {
+            let at = makeVec2(
+                cast!f32(cast!u32(i % COLUMNS)) * STEP.x + 260.0f,
+                cast!f32(cast!u32(i / COLUMNS)) * STEP.y + 80.0f,
+            );
+            let any    = s.name == "";
+            let kind   = if any { BlueprintStates::ANY } else { BlueprintStates::STATE };
+            let values = if any { [] } else { copy [(BlueprintStates::NAME, s.name)] };
+            let id     = self._graph:.addNode(kind, at, values-> values);
+            self._places ~= [(id, s.line, s.col)];
+            ids ~= [(s.name, id)];
+            if s.enter.len != 0us { self:.addActions(id, BlueprintStates::ENTER, s.enter, 0.0f); }
+            if s.leave.len != 0us { self:.addActions(id, BlueprintStates::LEAVE, s.leave, NODE_STEP.y); }
+        }
+
+        self._graph:.seed();
+        for n in self._graph.nodesIn(0u32) if n.kind == BlueprintStates::ENTRY {
+            self._graph:.addTransition(n.id, idOf(ids, script.start));
+        }
+
+        for s in script.states {
+            for i, t in s.transitions { self:.addTransition(idOf(ids, s.name), idOf(ids, t.to), t, i); }
+        }
+    }
+
+    /**
+     * @returns: the machine
+     * */
+    @field
+    pub fn graph(self)-> &Blueprint {
+        self._graph
+    }
+
+    /**
+     * @returns: the line and the column a node comes from, those of the node whose graph it is in when it is written nowhere
+     * of its own, none for the entry
+     * */
+    pub fn placeOf(self, id: u32)-> (usize, usize)? {
+        for i in copy [id] ~ self._graph.ownersOf(id) {
+            for p in self._places if p._0 == i { return ((p._1, p._2))?; }
+        }
+
+        none
+    }
+
+    /**
+     * Add a transition, its condition and what it does, taken after those written before it
+     * */
+    fn addTransition(mut self, from: u32, to: u32, t: FlowTransition, order: usize)
+        throws BalderError
+    {
+        let id = self._graph:.addTransition(from, to);
+        self._places ~= [(id, t.line, t.col)];
+
+        let at = makeVec2(40.0f, 80.0f);
+        let condition = match t.event {
+            FlowEvent::SIGNAL => {
+                self._graph:.addNode(
+                    FlowNodes::SIGNAL,
+                    at,
+                    values-> copy [("node", t.node), ("signal", t.name), ("values", FlowValues::write(t.values))],
+                    within-> id,
+                )
+            }
+            FlowEvent::ACTION => {
+                self._graph:.addNode(FlowNodes::ACTION, at, values-> copy [("action", t.name)], within-> id)
+            }
+            _ => {
+                self._graph:.addNode(
+                    FlowNodes::AFTER,
+                    at,
+                    values-> copy [("seconds", FlowValues::number(t.seconds))],
+                    within-> id,
+                )
+            }
+        };
+
+        for n in self._graph.nodesIn(id) if n.kind == BlueprintStates::TAKE {
+            self._graph:.setValue(n.id, "order", f"${order}");
+            self:.link(condition, "out", n.id, "if");
+        }
+
+        if t.actions.len != 0us { self:.addActions(id, BlueprintStates::TAKEN, t.actions, NODE_STEP.y * 2.0f); }
+    }
+
+    /**
+     * Add actions one after the other, after an event of the graph of a state or of a transition
+     * */
+    fn addActions(mut self, within: u32, event: [c8], actions: [FlowAction], y: f32)
+        throws BalderError
+    {
+        let mut at   = makeVec2(40.0f, y + 80.0f);
+        let mut last = self._graph:.addNode(event, at, within-> within);
+        for a in actions {
+            at.x += NODE_STEP.x;
+            let mut kind                   = a.name;
+            let mut values: [([c8], [c8])] = [];
+            if a.node != "" {
+                kind = FlowNodes::SLOT;
+                values = copy [("node", a.node), ("slot", a.name), ("values", FlowValues::write(a.values))];
+            } else if let Ok(p) = FlowCalls::paramOf(a.name) {
+                let v = a.values[0];
+                values = copy [
+                    (p._0, if p._1 == PropertyKind::NUMBER { FlowValues::number(v.number) } else { v.text }),
+                ];
+            }
+
+            let id = self._graph:.addNode(kind, at, values-> values, within-> within);
+            self._places ~= [(id, a.line, a.col)];
+            self:.link(last, "then", id, "in");
+            last = id;
+        }
+    }
+
+    fn link(mut self, from: u32, output: [c8], to: u32, input: [c8])
+        throws BalderError
+    {
+        if !self._graph:.connect(BlueprintPinRef(from, output, true), BlueprintPinRef(to, input, false)) {
+            throw copy BalderError(f"The output ${output} of a flow is not taken by ${input}");
+        }
+    }
+}
+
+/**
+ * @returns: the id of the node of a state, by its name, 0 when there is none
+ * */
+fn idOf(ids: [([c8], u32)], name: [c8])-> u32 {
+    for i in ids if i._0 == name { return i._1; }
+    0u32
+}

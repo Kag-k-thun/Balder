@@ -1,0 +1,221 @@
+in game_flow;
+
+use balder::blueprint::run::{machine, plan, runner};
+use balder::core::error;
+use balder::core::application::signal;
+use balder::core::application::input::action_state;
+use balder::game::{project, scene_flow};
+use balder::game::flow::{flow_graph, flow_owner, flow_program, flow_script, flow_signal, flow_transition};
+use balder::scene;
+use balder::scene::{node, screens};
+use balder::utils::log;
+
+/**
+ * The flow of a game run beside its scenes, which it outlives: the state the game is in, what is done as it goes to another
+ * one, told by a script (see FlowScript)
+ * @info:
+ * - advanced at each tick of the scene before its nodes, whether the game waits for a screen or not
+ * - while the scene is replaced, by the flow or by the game, the flow waits: `change-scene("arena"); open("intro");` opens
+ *   the screen of the arena, and the signals of the scene leaving are not heard
+ * - the nodes a script names are looked for from the root of the scene played, again once it changed
+ * - an action that cannot be done stops the flow, not the game, the log telling its line
+ * @example:
+ * ```
+ * let dmut flow = copy GameFlow(script, alias scene:.getRootNode(), alias scene:.getScreens(), "title");
+ * flow:.advance(seconds, alias actions, scenes.isChanging);   // at each tick
+ * ```
+ * */
+@final
+pub class GameFlow {
+
+    // The script, and the machine made of it
+    let _script: &FlowScript;
+    let _graph: &FlowGraph;
+    let dmut _owner: &FlowOwner;
+    let dmut _run: &BlueprintRun;
+    let dmut _machine: &BlueprintMachine;
+
+    // The signals the script names, and the mailbox they are received in
+    let dmut _signals: [&FlowSignal] = [];
+    let dmut _box: &SlotEmitter      = copy SlotEmitter();
+
+    // The state whose nodes were looked for last, and true once what stopped the flow is told
+    let mut _checked: u32 = 0u32;
+    let mut _told: bool   = false;
+
+    /**
+     * @params:
+     *    - script: the script of the flow
+     *    - root: the root of the scene played
+     *    - screens: the screens of this scene
+     *    - played: the name of the scene played already as the flow starts, which the script does not load again then
+     * @throws: BalderError when the machine of the script cannot be made
+     * */
+    pub self (script: &FlowScript, dmut root: &Node, dmut screens: &ScreenStack, played: [c8] = "")
+        with self(script, copy FlowGraph(script), copy FlowOwner(alias root, alias screens, played))
+        throws BalderError
+    {}
+
+    self (script: &FlowScript, graph: &FlowGraph, dmut owner: &FlowOwner)
+        with self(script, graph, alias owner, copy BlueprintPlan(script.file, graph.graph, flowProgram()))
+    {}
+
+    self (script: &FlowScript, graph: &FlowGraph, dmut owner: &FlowOwner, plan: &BlueprintPlan)
+        with self(script, graph, alias owner, plan, copy BlueprintRun(plan, alias owner))
+    {}
+
+    self (
+        script: &FlowScript,
+        graph: &FlowGraph,
+        dmut owner: &FlowOwner,
+        plan: &BlueprintPlan,
+        dmut run: &BlueprintRun,
+    )
+        with _script = script
+        , _graph = graph
+        , _owner = alias owner
+        , _run = alias run
+        , _machine = copy BlueprintMachine(alias run, plan)
+    {
+        for s in script.states {
+            for t in s.transitions if t.event == FlowEvent::SIGNAL && !self.listens(t) {
+                self._signals ~= [copy FlowSignal(t.node, t.name, alias owner)];
+            }
+        }
+    }
+
+    /**
+     * @returns: the name of the state the game is in, empty between two
+     * */
+    @field
+    pub fn state(self)-> [c8] {
+        if self._machine.state == 0u32 { "" } else { self._graph.graph.titleOf(self._machine.state) }
+    }
+
+    /**
+     * @returns: what stopped the flow, the file and the line first, empty while it goes on
+     * */
+    @field
+    pub fn problem(self)-> [c8] {
+        if let Ok(p) = self._run.problem {
+            if let Ok(at) = self._graph.placeOf(p.node) {
+                return f"${self._script.file}:${at._0}:${at._1}: ${p.message}";
+            }
+
+            return f"${self._script.file}: ${p.message}";
+        }
+
+        ""
+    }
+
+    /**
+     * Some time went by in the game
+     * @params:
+     *    - seconds: the time since the last tick
+     *    - actions: the input actions of the tick
+     *    - isChanging: true while the scene played is replaced (see SceneFlow.isChanging)
+     * */
+    pub fn advance(mut self, seconds: f32, dmut actions: &ActionState, isChanging: bool) {
+        if isChanging {
+            // what the scene leaving says no longer matters
+            self._box:.clear();
+            return;
+        }
+
+        for dmut s in alias self._signals { s:.follow(alias self._box); }
+        self._box:.emit();
+        self._owner:.setActions(alias actions);
+        self:.check();
+
+        let before = self._machine.state;
+        self._run:.update(seconds);
+        self._machine:.advance();
+        self._owner:.begin();
+        self._owner:.forget();
+        if self._machine.state != before && self._machine.state != 0u32 {
+            log::info #("Flow", f"The game is in the state '${self.state}'");
+        }
+
+        if !self._told && self._run.problem.hasValue {
+            self._told = true;
+            log::error #("Flow", self.problem);
+        }
+    }
+
+    /**
+     * Stop the flow, the signals no longer listened to
+     * */
+    pub fn close(mut self) {
+        for dmut s in alias self._signals { s:.drop(self._box); }
+        self._box:.clear();
+        self._run:.stop();
+    }
+
+    /**
+     * @returns: true iif the signal of a transition is one listened to
+     * */
+    fn listens(self, t: FlowTransition)-> bool {
+        for s in self._signals if s.node == t.node && s.name == t.name { return true; }
+        false
+    }
+
+    /**
+     * Warn once of the nodes a state waits for that the scene does not have, as the scene of the state is played
+     * */
+    fn check(mut self) {
+        if self._machine.state == self._checked || self._run.isWaiting { return; }
+
+        self._checked = self._machine.state;
+        let name = self.state;
+        for s in self._script.states if s.name == name && name != "" {
+            for t in s.transitions if t.event == FlowEvent::SIGNAL {
+                for f in self._signals if f.node == t.node && f.name == t.name && !f.isFound {
+                    let at = f"${self._script.file}:${t.line}:${t.col}";
+                    log::warn #("Flow", f"${at}: the state '${name}' waits for a node the scene does not have, ${t.node}");
+                }
+            }
+        }
+    }
+}
+
+/**
+ * The flow of a project
+ * */
+@companion
+pub mod GameFlow {
+
+    /**
+     * Run the flow of a project at each tick of a scene, until stop is called
+     * @params:
+     *    - project: the project, installed
+     *    - scene: the scene the game is played in
+     *    - scenes: the scenes the game asks for
+     *    - played: the name of the scene played first
+     * @returns: the flow, none when the project has none, or it is played from another scene than its main one, to be tried
+     * alone
+     * @throws: BalderError when the script cannot be read, or names a scene the project does not have
+     * */
+    pub fn start(project: &Project, dmut scene: &Scene, dmut scenes: &SceneFlow, played: [c8])-> dmut (&GameFlow)?
+        throws BalderError
+    {
+        if project.flow.len == 0us || played != project.mainScene { return none; }
+
+        let script   = copy FlowScript::read(project.flow);
+        let problems = script.problems(project);
+        if problems.len != 0us { throw copy BalderError(problems[0]); }
+
+        let dmut flow = copy GameFlow(script, alias scene:.getRootNode(), alias scene:.getScreens(), played-> played);
+        scene:.setDirector(
+            (copy |seconds, dmut actions| => { flow:.advance(seconds, alias actions, scenes.isChanging); })?,
+        );
+        (alias flow)?
+    }
+
+    /**
+     * Stop the flow of a scene
+     * */
+    pub fn stop(dmut flow: &GameFlow, dmut scene: &Scene) {
+        scene:.setDirector(none);
+        flow:.close();
+    }
+}

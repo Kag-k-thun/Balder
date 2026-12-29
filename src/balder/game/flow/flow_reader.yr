@@ -1,0 +1,331 @@
+in flow_reader;
+
+use balder::game::flow::{flow_action, flow_calls, flow_state, flow_transition, flow_values};
+use balder::scene::property::value;
+use balder::utils::syntax::{scanner, span, token};
+
+use std::{conv, syntax};
+
+/**
+ * Reader of the scripts of the flows (see FlowScript)
+ * @info:
+ * ```
+ * script     = "start" name ";" { state | any } ;
+ * state      = "state" name "{" { "enter" block | "leave" block | transition } "}" ;
+ * any        = "any" "{" { transition } "}" ;
+ * transition = ( "on" event | "after" number "s" ) "->" name ( ";" | block ) ;
+ * event      = path "." name [ "(" values ")" ]      (* a signal of a node, with its first values *)
+ *            | name ;                                (* an input action *)
+ * block      = "{" { action } "}" ;
+ * action     = [ path "." ] name [ "(" values ")" ] ";" ;
+ * path       = ( name | string ) { "/" ( name | string ) } ;
+ * ```
+ * */
+@final
+pub class FlowReader {
+
+    // The scanner of the text
+    let dmut _scanner: &Scanner;
+
+    // The offset after the last token read
+    let mut _end: usize = 0us;
+
+    /**
+     * @params:
+     *    - content: the text of the script
+     * */
+    pub self (content: [c8])
+        with _scanner = copy Scanner(content)
+    {}
+
+    /**
+     * @returns: the name of the state the flow starts in, and the states in their order
+     * @throws: SyntaxError at the first thing that is not one of a script, or that names a state there is not
+     * */
+    pub fn read(mut self)-> ([c8], [FlowState])
+        throws SyntaxError
+    {
+        self:.keyword("start");
+        let start = self:.name("the name of a state");
+        self:.expect(";");
+
+        let mut states: [FlowState] = [];
+        while self._scanner:.peek().kind != TokenKind::EOF {
+            let s = self:.state();
+            for o in states if o.name == s.name {
+                let what = if s.name == "" { "'any' is written" } else { f"the state '${s.name}' is" };
+                throw copy SyntaxError(f"${what} twice", s.line, s.col);
+            }
+            states ~= [s];
+        }
+
+        if !FlowReader::has(states, start.text) {
+            throw copy SyntaxError(f"there is no state '${start.text}'", start.line, start.col);
+        }
+
+        for s in states {
+            for t in s.transitions if !FlowReader::has(states, t.to) {
+                throw copy SyntaxError(f"there is no state '${t.to}'", t.line, t.col);
+            }
+        }
+
+        (start.text, states)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          STATES          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    fn state(mut self)-> FlowState
+        throws SyntaxError
+    {
+        let first    = self:.take();
+        let mut name = "";
+        if first.kind == TokenKind::IDENT && first.text == "state" {
+            name = self:.name("the name of the state").text;
+        } else if first.kind != TokenKind::IDENT || first.text != "any" {
+            throw self._scanner.expected(first, "'state' or 'any'");
+        }
+
+        let from = self:.expect("{").end;
+        let mut enter: [FlowAction] = [], mut leave: [FlowAction] = [];
+        let mut hasEnter = false, mut hasLeave = false;
+        let mut transitions: [FlowTransition] = [];
+        while !self._scanner:.isDelim("}") {
+            let t = self:.take();
+            if t.kind == TokenKind::IDENT && t.text == "enter" && name != "" && !hasEnter {
+                enter = self:.block();
+                hasEnter = true;
+            } else if t.kind == TokenKind::IDENT && t.text == "leave" && name != "" && !hasLeave {
+                leave = self:.block();
+                hasLeave = true;
+            } else if t.kind == TokenKind::IDENT && t.text == "on" {
+                transitions ~= [self:.onEvent(t)];
+            } else if t.kind == TokenKind::IDENT && t.text == "after" {
+                transitions ~= [self:.afterTime(t)];
+            } else {
+                throw self._scanner.expected(
+                    t,
+                    if name == "" { "'on' or 'after'" } else { "'enter' or 'leave' once, 'on' or 'after'" },
+                );
+            }
+        }
+
+        let to = self:.expect("}").start;
+        FlowState(
+            name,
+            enter-> enter,
+            leave-> leave,
+            transitions-> transitions,
+            line-> first.line,
+            col-> first.col,
+            span-> Span(first.start, self._end),
+            body-> Span(from, to),
+        )
+    }
+
+    /**
+     * Read a transition after its `on`
+     * */
+    fn onEvent(mut self, on: Token)-> FlowTransition
+        throws SyntaxError
+    {
+        let (node, name)                = self:.member("a node and its signal, or an input action");
+        let mut values: [PropertyValue] = [];
+        if node != "" && self._scanner:.isDelim("(") { values = self:.values(); }
+
+        let (to, actions) = self:.target();
+        FlowTransition(
+            if node == "" { FlowEvent::ACTION } else { FlowEvent::SIGNAL },
+            node-> node,
+            name-> name,
+            values-> values,
+            to-> to,
+            actions-> actions,
+            line-> on.line,
+            col-> on.col,
+            span-> Span(on.start, self._end),
+        )
+    }
+
+    /**
+     * Read a transition after its `after`
+     * */
+    fn afterTime(mut self, after: Token)-> FlowTransition
+        throws SyntaxError
+    {
+        let time        = self:.take();
+        let mut seconds = -1.0f;
+        if time.kind == TokenKind::NUMBER && time.unit == "s" {
+            if let Ok(s) = (to!{f32} (time.text))? { seconds = s; }
+        }
+        if seconds < 0.0f { throw self._scanner.expected(time, "a time in seconds (3s)"); }
+
+        let (to, actions) = self:.target();
+        FlowTransition(
+            FlowEvent::AFTER,
+            seconds-> seconds,
+            to-> to,
+            actions-> actions,
+            line-> after.line,
+            col-> after.col,
+            span-> Span(after.start, self._end),
+        )
+    }
+
+    /**
+     * Read the state a transition goes to, and what it does
+     * */
+    fn target(mut self)-> ([c8], [FlowAction])
+        throws SyntaxError
+    {
+        self:.expect("->");
+        let to = self:.name("the name of a state").text;
+        if self._scanner:.isDelim("{") { return (to, self:.block()); }
+
+        self:.expect(";");
+        (to, [])
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          ACTIONS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    fn block(mut self)-> [FlowAction]
+        throws SyntaxError
+    {
+        self:.expect("{");
+        let mut res: [FlowAction] = [];
+        while !self._scanner:.isDelim("}") { res ~= [self:.action()]; }
+
+        self:.expect("}");
+        res
+    }
+
+    fn action(mut self)-> FlowAction
+        throws SyntaxError
+    {
+        let first                       = self._scanner:.peek();
+        let (node, name)                = self:.member("an action");
+        let mut values: [PropertyValue] = [];
+        if self._scanner:.isDelim("(") { values = self:.values(); }
+        self:.expect(";");
+
+        if node == "" {
+            let why = if FlowCalls::isCall(name) { FlowCalls::refusal(name, values) } else {
+                f"there is no action '${name}', the actions being ${FlowCalls::names()}, and the slots of the nodes "
+                ~ "(door.open)"
+            };
+            if why != "" { throw copy SyntaxError(why, first.line, first.col); }
+        }
+
+        FlowAction(
+            node,
+            name,
+            values-> values,
+            line-> first.line,
+            col-> first.col,
+            span-> Span(first.start, self._end),
+        )
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          PARTS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Read a member of a node, `arena/player.died`, or a name alone
+     * @returns: the path of the node, empty for a name alone, and the name
+     * */
+    fn member(mut self, what: [c8])-> ([c8], [c8])
+        throws SyntaxError
+    {
+        let first = self:.take();
+        if first.kind != TokenKind::IDENT && first.kind != TokenKind::STRING {
+            throw self._scanner.expected(first, what);
+        }
+
+        let mut path = first.text;
+        while self._scanner:.isDelim("/") {
+            self:.take();
+            let part = self:.take();
+            if part.kind != TokenKind::IDENT && part.kind != TokenKind::STRING {
+                throw self._scanner.expected(part, "the name of a node");
+            }
+            path = path ~ "/" ~ part.text;
+        }
+
+        // a path, or a text, is a node: its member follows
+        if first.kind == TokenKind::IDENT && path == first.text && !self._scanner:.isDelim(".") { return ("", path); }
+
+        self:.expect(".");
+        (path, self:.name("the name of a signal or of a slot").text)
+    }
+
+    fn values(mut self)-> [PropertyValue]
+        throws SyntaxError
+    {
+        self:.expect("(");
+        let res = FlowValues::read(alias self._scanner);
+        self:.expect(")");
+        res
+    }
+
+    fn keyword(mut self, word: [c8])
+        throws SyntaxError
+    {
+        let t = self:.take();
+        if t.kind != TokenKind::IDENT || t.text != word { throw self._scanner.expected(t, f"'${word}'"); }
+    }
+
+    fn name(mut self, what: [c8])-> Token
+        throws SyntaxError
+    {
+        let t = self:.take();
+        if t.kind != TokenKind::IDENT { throw self._scanner.expected(t, what); }
+        t
+    }
+
+    fn expect(mut self, delim: [c8])-> Token
+        throws SyntaxError
+    {
+        let t = self._scanner:.expect(delim);
+        self._end = t.end;
+        t
+    }
+
+    fn take(mut self)-> Token
+        throws SyntaxError
+    {
+        let t = self._scanner:.next();
+        self._end = t.end;
+        t
+    }
+}
+
+/**
+ * The helpers of the reader
+ * */
+@companion
+pub mod FlowReader {
+
+    /**
+     * @returns: true iif a state is among others, by its name
+     * */
+    pub fn has(states: [FlowState], name: [c8])-> bool {
+        for s in states if s.name == name { return true; }
+        false
+    }
+}
