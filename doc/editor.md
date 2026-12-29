@@ -401,6 +401,20 @@ from being used, a problem clicked showing its node.
 - **Compile.** The library of the game may declare kinds: as it is loaded again the document keeps its text, reads it with
   the kinds then registered, its history starting again, and tells why when it cannot, the text being kept as it was.
 
+#### The blueprints watched
+
+Showing the tab of a blueprint leaves the game going on. While it is played, the tab shows what the blueprint does
+(`BlueprintWatch`, mounted as `watch`), ten times a second: the nodes run in the last 0.4 second of the game in green, those
+that wait in blue, the links followed wider, and the last values on the links. *Play*, on the right, names the node of the
+game watched, to choose among those having the blueprint, and tells whether it is running, held, or why it stopped.
+
+- **Breakpoints.** F9, or *Breakpoint*, gives one to the nodes selected, or takes theirs away: a red disc in their title. The
+  game coming to one is paused before the node is run, whichever node of the game it is for, and the blueprint is shown at
+  this node, in orange. **Resume** (F5) and **Step** (F6) go on from it, in this tab too; those held at the same tick are
+  shown one after the other. The rest of the tick is played before the game waits.
+- They are kept by the tab: they are not in the file, and go away as it is closed.
+- The game plays the file saved, which the side recalls while the blueprint has unsaved changes.
+
 ### The interfaces
 
 A `.gui` file is a document too (`GuiDocument`), made by *New interface* in the menu of the Files panel, opened from this
@@ -887,7 +901,8 @@ is the order of the nodes (`Node::getChildrenInOrder`), which the outline shows 
 | `projection`, `fov`, `size`, `near`, `far`, `active` | camera | `perspective` or `orthographic`; the vertical field of view of a perspective camera in degrees, the height of the view of an orthographic one; its planes; whether it is the active camera of the scene (`true`, one camera of the file at most) |
 | `radius`, `height`, `up`, `slope-limit`, `step-offset`, `snap-distance`, `skin`, `coyote-time`, `push-mass`, `max-slides`, `depenetrations` | character | its capsule (0.4 and 1.8 by default), then as `CharacterSettings` has them, the slope limit in degrees |
 
-An asset is `asset <key> mesh "<path>";`, `asset <key> material "<path>";`, `asset <key> data "<path>";` (a data asset) or
+An asset is `asset <key> mesh "<path>";`, `asset <key> material "<path>";`, `asset <key> data "<path>";` (a data asset),
+`asset <key> blueprint "<path>";` (the logic of a node, see `doc/blueprints.md`) or
 `asset <key> animation "<path>";` (a file of clips, possibly a model file declared as a mesh too), the path a `res:/…`, an absolute one, a
 built-in mesh (`engine:/meshes/cube`) or a material embedded in a model file (`res:/models/table.glb#0`), named by the
 `mesh` and the `materials` of a mesh node and the `model` of a body, each reading assets of its kind. A file

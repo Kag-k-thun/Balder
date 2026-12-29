@@ -7,7 +7,8 @@ classes (`balder::scene::actors`, `nodeClasses`), beside the built-in ones (a li
 scene files save its nodes, the editor adds them, edits their properties and connects their signals to the slots of
 other actors, and the game builds them and makes their connections.
 
-This page walks through a door opened by a lever; `doc/editor.md` tells the editor and the scene files.
+This page walks through a door opened by a lever; `doc/editor.md` tells the editor and the scene files. The logic of a
+node can also be drawn as a graph rather than written, see *The logic of a node* in `doc/blueprints.md`.
 
 ## 1. A project
 

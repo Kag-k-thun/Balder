@@ -308,6 +308,9 @@ Image "res:/images/logo.png";
   `valueOf` what enters an input, `problems` what is missing. `example/blueprint` writes a fragment shader that way.
   A link is dragged from a pin to another pin or to a box, `::hint` telling why a pin refuses it, and to an empty place to
   choose the node it goes to; a link in place is dragged by its closest end, or dropped on an empty place to be removed.
+  While a program runs the blueprint, `setMarks` shows what it does: the nodes run a moment ago (`::node:ran`), those that
+  wait (`:waiting`) and the one it is held at (`:held`), the links followed, the last value of each output on its links
+  (`::value`), and the breakpoints (`::breakpoint`).
   The right and the middle buttons move the canvas, the wheel zooms, and a right click opens the palette. The fields are
   input texts of the classes `blueprint-edit` and `blueprint-search`.
 - **A button writes its shortcut after its text.** The `shortcut` of a `PushButton` or a `MenuButton`
@@ -1027,7 +1030,7 @@ The attributes of a type are set in the block of a node, `max-length: 64;`, its 
 - **Attributes of the children:** none
 - **Signals:** `on-click` (u8), `on-focus`, `on-blur`, `on-edit`, `on-select` (u32)
 - **States:** `hover`, `focus`
-- **Parts:** `grid`, `node` (states `selected`, `error`), `title`, `pin`, `field`, `marquee`, `hint`, `palette`, `entry` (states `selected`)
+- **Parts:** `grid`, `node` (states `selected`, `error`, `ran`, `waiting`, `held`), `title`, `pin`, `field`, `marquee`, `hint`, `palette`, `entry` (states `selected`), `value`, `breakpoint`
 - **Properties:** none
 
 ### `Box`
