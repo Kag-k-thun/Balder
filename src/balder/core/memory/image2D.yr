@@ -39,6 +39,9 @@ pub class Image2D {
     // The format of the image
     let _format: VkFormat;
 
+    // The number of levels of detail of the image, each half as large as the one before it
+    let _levels: u32;
+
     // False when the memory of the image is shared with other images, released by its owner (see
     // MemoryAllocator::bindImage2D)
     let _ownsMemory: bool;
@@ -64,6 +67,7 @@ pub class Image2D {
      *    - size: the size of the allocation
      *    - usage: the usage of the memory that will be allocated
      *    - ownsMemory: false when the memory is shared with other images, released by its owner
+     *    - levels: the number of levels of detail the image was created with
      */
     pub self (
         width: u32,
@@ -73,6 +77,7 @@ pub class Image2D {
         memAlloc: MemoryAllocation,
         dmut image: VkImage,
         ownsMemory: bool = true,
+        levels: u32 = 1u32,
     )
         with _allocator = alias alloc
         , _width = width
@@ -82,6 +87,7 @@ pub class Image2D {
         , _image = alias image
         , _memAlloc = memAlloc
         , _ownsMemory = ownsMemory
+        , _levels = levels
     {}
 
     /*!
@@ -127,6 +133,13 @@ pub class Image2D {
         self._format
     }
 
+    /**
+     * @returns: the number of levels of detail of the image
+     * */
+    pub fn getLevels(self)-> u32 {
+        self._levels
+    }
+
     /*!
      * ====================================================================================================
      * ====================================================================================================
@@ -136,7 +149,7 @@ pub class Image2D {
      */
 
     /**
-     * Copy the buffer 'src' into the self buffer
+     * Copy the buffer 'src' into the first level of the image, the others made from it
      * @params:
      *    - src: the buffer to copy from
      */
@@ -160,7 +173,11 @@ pub class Image2D {
             &copyRegion,
         );
 
-        self:.transitionToRead(cmd, aspect);
+        if self._levels > 1u32 {
+            self:.makeLevels(cmd, aspect);
+        } else {
+            self:.transitionToRead(cmd, aspect);
+        }
     }
 
     /**
@@ -192,6 +209,90 @@ pub class Image2D {
     }
 
     /**
+     * Make each level of the image from the one before it, filtered linearly (in a linear space, whatever the space the
+     * texels are stored in), the image left readable by the shaders
+     * @assume: the first level was just written by a transfer, every level being in the layout of a transfer destination,
+     * and the commands are run by a queue with graphics
+     * */
+    fn makeLevels(mut self, cmd: VkCommandBuffer, aspect: VkImageAspectFlags) {
+        let mut barrier = VkImageMemoryBarrier();
+        barrier.sType = VkStructureType::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrier.oldLayout = VkImageLayout::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.newLayout = VkImageLayout::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = alias self._image;
+        barrier.subresourceRange.aspectMask = aspect;
+        barrier.subresourceRange.levelCount = 1;
+        barrier.subresourceRange.layerCount = 1;
+        barrier.srcAccessMask = VkAccessFlagBits::VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VkAccessFlagBits::VK_ACCESS_TRANSFER_READ_BIT;
+
+        // the last level is read by no blit, its transition only leaves every level in the same layout
+        for level in 0u32 .. self._levels {
+            if level != 0u32 { self:.blitLevel(cmd, aspect, level); }
+
+            barrier.subresourceRange.baseMipLevel = level;
+            vkCmdPipelineBarrier(
+                cmd,
+                VkPipelineStageFlagBits::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VkPipelineStageFlagBits::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                0,
+                null,
+                0,
+                null,
+                1,
+                &barrier,
+            );
+        }
+
+        self._currentAccess = VkAccessFlagBits::VK_ACCESS_TRANSFER_READ_BIT;
+        self._currentLayout = VkImageLayout::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        self._currentStage = VkPipelineStageFlagBits::VK_PIPELINE_STAGE_TRANSFER_BIT;
+        self:.transitionToRead(cmd, aspect);
+    }
+
+    /**
+     * Write a level of the image from the one before it
+     * */
+    fn blitLevel(mut self, cmd: VkCommandBuffer, aspect: VkImageAspectFlags, level: u32) {
+        let mut blit = VkImageBlit();
+        blit.srcSubresource.aspectMask = aspect;
+        blit.srcSubresource.mipLevel = level - 1u32;
+        blit.srcSubresource.layerCount = 1;
+        blit.srcOffsets = [VkOffset3D(), self.levelEnd(level - 1u32)];
+        blit.dstSubresource.aspectMask = aspect;
+        blit.dstSubresource.mipLevel = level;
+        blit.dstSubresource.layerCount = 1;
+        blit.dstOffsets = [VkOffset3D(), self.levelEnd(level)];
+
+        vkCmdBlitImage(
+            cmd,
+            self._image,
+            VkImageLayout::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            self._image,
+            VkImageLayout::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1u32,
+            &blit,
+            VkFilter::VK_FILTER_LINEAR,
+        );
+    }
+
+    /**
+     * @returns: the corner of a level of the image opposite to its origin
+     * */
+    fn levelEnd(self, level: u32)-> VkOffset3D {
+        let (w, h) = Image2D::levelSize(self._width, self._height, level);
+
+        let mut res = VkOffset3D();
+        res.x = cast!i32(w);
+        res.y = cast!i32(h);
+        res.z = 1;
+        res
+    }
+
+    /**
      * Transition the image to be used to write content in the texture from a copy transfer
      * */
     pub fn transitionToTransfer(mut self, cmd: VkCommandBuffer, aspect: VkImageAspectFlags) {
@@ -206,7 +307,7 @@ pub class Image2D {
         barrier.image = alias self._image;
         barrier.subresourceRange.aspectMask = aspect;
         barrier.subresourceRange.baseMipLevel = 0;
-        barrier.subresourceRange.levelCount = 1;
+        barrier.subresourceRange.levelCount = self._levels;
         barrier.subresourceRange.baseArrayLayer = 0;
         barrier.subresourceRange.layerCount = 1;
 
@@ -237,7 +338,7 @@ pub class Image2D {
         barrier.image = alias self._image;
         barrier.subresourceRange.aspectMask = aspect;
         barrier.subresourceRange.baseMipLevel = 0;
-        barrier.subresourceRange.levelCount = 1;
+        barrier.subresourceRange.levelCount = self._levels;
         barrier.subresourceRange.baseArrayLayer = 0;
         barrier.subresourceRange.layerCount = 1;
 
@@ -267,7 +368,7 @@ pub class Image2D {
         barrier.image = alias self._image;
         barrier.subresourceRange.aspectMask = aspect;
         barrier.subresourceRange.baseMipLevel = 0;
-        barrier.subresourceRange.levelCount = 1;
+        barrier.subresourceRange.levelCount = self._levels;
         barrier.subresourceRange.baseArrayLayer = 0;
         barrier.subresourceRange.layerCount = 1;
 
@@ -315,4 +416,45 @@ pub class Image2D {
         }
     }
 #end
+}
+
+/**
+ * The levels of detail of the images
+ * */
+@companion
+pub mod Image2D {
+
+    /**
+     * @returns: the number of levels of detail of an image of a size, down to a single texel
+     * */
+    pub fn levelsOf(width: u32, height: u32)-> u32 {
+        let mut size = if width > height { width } else { height }, mut res = 1u32;
+        while size > 1u32 {
+            size /= 2u32;
+            res += 1u32;
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the width and the height of a level of an image of a size, at least one texel
+     * */
+    pub fn levelSize(width: u32, height: u32, level: u32)-> (u32, u32) {
+        let w = width >> level, h = height >> level;
+        (if w == 0u32 { 1u32 } else { w }, if h == 0u32 { 1u32 } else { h })
+    }
+
+    /**
+     * @returns: the number of texels of an image of a size with all its levels
+     * */
+    pub fn texelsOf(width: u32, height: u32)-> u64 {
+        let mut res = 0u64;
+        for l in 0u32 .. Image2D::levelsOf(width, height) {
+            let (w, h) = Image2D::levelSize(width, height, l);
+            res += cast!u64(w) * cast!u64(h);
+        }
+
+        res
+    }
 }
