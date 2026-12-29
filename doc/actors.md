@@ -374,6 +374,9 @@ pub let mut attack: [c8] = "Attack";            // one of the clips of that mesh
 let lasts = mesh:.play(self.attack, looping-> false, speed-> 1.0f, fade-> 0.1f, layer-> 0us);
 ```
 
+A mesh may run a state machine made in the editor instead, `mesh:.setNumber("speed", speed)` giving it what it follows (see
+*The states of an animation* in `doc/blueprints.md`).
+
 `clip` names the property of the actor giving the mesh, its path or its id. It holds for a list of texts and for the
 fields of a structure too, the property being one of the actor.
 

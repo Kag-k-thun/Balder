@@ -195,7 +195,9 @@ telling so.
 
 A skinned mesh node owns the player of its skeleton (`MeshInstance3D.animation`), advanced while the scene is played.
 Its *Animation* section gives the clip it starts with, among those of its files, and its speed; edited, the mesh holds
-the first pose of that clip.
+the first pose of that clip. *State machine* names a blueprint of the kind *Animation states* run instead of this clip, going from
+a clip to another one and blending them (see *The states of an animation* in `doc/blueprints.md`); saved, it is read again by the meshes running it, the scene
+played or not, each going on in the state it was in.
 
 **Clip preview** (`AnimationPanel`), shown for a skinned mesh selected (the one under an actor is previewed in the tab of the actor),
 poses the mesh at a time of any of its clips without playing the scene: *Play* plays the clip in a loop, the slider holds
@@ -418,6 +420,8 @@ game watched, to choose among those having the blueprint, and tells whether it i
 - The state a behaviour is in stays green, the side naming it, and a transition is lit as it is taken. A breakpoint on a
   transition holds the game before it is taken, one on a state before it is entered.
 - The game plays the file saved, which the side recalls while the blueprint has unsaved changes.
+- **An animation.** The meshes of the game running the state machine shown are listed, the state of the one chosen lit, with the
+  values of the parameters it follows. Its states and its transitions take no breakpoint.
 
 The script of the flow of the game, a `.flow` file, is opened by the same document as the graph it stands for, its text being
 what is edited and saved (see *The script as a graph* in `doc/flow.md`). It has nothing of the library of the game, which can be
@@ -896,7 +900,7 @@ is the order of the nodes (`Node::getChildrenInOrder`), which the outline shows 
 | `parent` | every node | the id of the node it is under, `#<uuid>`, none under the root |
 | `position`, `rotation`, `scale` | every node | three numbers, in the space of the parent, the rotation in degrees |
 | `mesh`, `materials`, `lods`, `shadows` | mesh | the mesh asset drawn (`@<key>`, required); the material of each part, an asset of the file (`@<key>`), a material local to it (`#<uuid>`) or `none` for the part's own (`materials: none @brick;`); whether the levels of detail of a model file are built (`true`); whether it casts shadows (`true`) |
-| `animations`, `clip`, `clip-speed` | mesh, skinned | the files of its clips besides its model file, assets of the kind `animation` (`animations: @moves;`); the name of the clip it starts with, played in a loop (none: its rest pose); how fast it plays its clips (1) |
+| `animations`, `clip`, `machine`, `clip-speed` | mesh, skinned | the files of its clips besides its model file, assets of the kind `animation` (`animations: @moves;`); the name of the clip it starts with, played in a loop (none: its rest pose); the blueprint of the state machine it runs instead (`machine: @states;`); how fast it plays its clips (1) |
 | `light`, `color`, `intensity`, `direction`, `range`, `inner-angle`, `outer-angle`, `shadows` | light | `direction`, `point` or `spot`, then as `Light` has them |
 | `purpose`, `tags` | marker | `generic`, `spawn`, `waypoint` or `socket`; strings (`tags: "enemy" "boss";`) |
 | `joint` | marker, `socket` | the name of the joint it follows, of the skinned mesh it is right under (`joint: "handslot.r";`) |

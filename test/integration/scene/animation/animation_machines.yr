@@ -1,0 +1,333 @@
+in animation_machines;
+
+use balder::blueprint::{graph, library, pin_ref};
+use balder::core::error;
+use balder::math::vector;
+use balder::scene::actors::builtin_signals;
+use balder::scene::animation::condition_kind;
+use balder::scene::animation::machine::library;
+use balder::scene::asset::{assets, machine_asset};
+use balder::scene::node::node3D::mesh_instance;
+use balder::scene::property::value;
+
+use integration::utils::root;
+
+use std::{fs, time};
+
+// The fox of the glTF samples, skinned, with three clips: Survey, Walk and Run
+def FOX = "res:/models/fox/Fox.gltf";
+
+/**
+ * The machine of a fox, made as the canvas does: it stands, walks and runs by its speed, and looks around once triggered
+ * */
+class Moves {
+
+    pub let dmut graph: &Blueprint;
+    pub let mut moves: u32  = 0u32;
+    pub let mut look: u32   = 0u32;
+    pub let mut blend: u32  = 0u32;
+    pub let mut starts: u32 = 0u32;
+    pub let mut ends: u32   = 0u32;
+
+    pub self ()
+        with graph = copy Blueprint(animationLibrary())
+        throws BalderError, AssertError
+    {
+        self.graph:.seed();
+        self.moves = self:.state("Move");
+        self.blend = self:.node(AnimationNodes::BLEND, self.moves);
+        for c in copy [("Survey", "0"), ("Walk", "1"), ("Run", "4")] { self:.place(c._0, c._1); }
+        self:.link(self.blend, "motion", self.only(AnimationNodes::PLAY, self.moves), "motion");
+
+        self.look = self:.state("Look");
+        let clip = self:.node(AnimationNodes::CLIP, self.look, values-> copy [("clip", "Survey")]);
+        let play = self.only(AnimationNodes::PLAY, self.look);
+        self:.link(clip, "motion", play, "motion");
+        self.graph:.setValue(play, "looping", "false");
+
+        self.graph:.addTransition(self.only("entry", 0u32), self.moves);
+        self.starts = self.graph:.addTransition(self.moves, self.look);
+        let trigger = self:.node(AnimationNodes::TRIGGERED, self.starts, values-> copy [("parameter", "look")]);
+        self:.link(trigger, "holds", self.only("take", self.starts), "if");
+        self.ends = self.graph:.addTransition(self.look, self.moves);
+        self.graph:.setValue(self.only("take", self.ends), "played", "0.5");
+    }
+
+    fn state(mut self, name: [c8])-> u32
+        throws BalderError
+    {
+        self.graph:.addNode("state", vec2(), values-> copy [("name", name)])
+    }
+
+    pub fn node(mut self, kind: [c8], within: u32, values: [([c8], [c8])] = [])-> u32
+        throws BalderError
+    {
+        self.graph:.addNode(kind, vec2(), values-> values, within-> within)
+    }
+
+    /**
+     * Give the blend another clip
+     * */
+    pub fn place(mut self, clip: [c8], at: [c8])-> u32
+        throws BalderError, AssertError
+    {
+        let id = self:.node(AnimationNodes::PLACE, self.moves, values-> copy [("clip", clip), ("at", at)]);
+        self:.link(id, "place", self.blend, "clips");
+        id
+    }
+
+    pub fn link(mut self, from: u32, output: [c8], to: u32, input: [c8])
+        throws AssertError
+    {
+        assert(self.graph:.connect(BlueprintPinRef(from, output, true), BlueprintPinRef(to, input, false)));
+    }
+
+    /**
+     * @returns: the node of a kind in a graph
+     * */
+    pub fn only(self, kind: [c8], within: u32)-> u32 {
+        for n in self.graph.nodesIn(within) if n.kind == kind { return n.id; }
+        0u32
+    }
+
+    /**
+     * @returns: what is wrong with the machine, a line for each problem
+     * */
+    pub fn wrong(self)-> [c8] {
+        let mut res = "";
+        for p in self.graph.problems() { res ~= f"${p.node}.${p.pin} ${p.message}\n"; }
+        res
+    }
+}
+
+/**
+ * @returns: a fox in no scene
+ * */
+fn fox()-> dmut &MeshInstance3D
+    throws BalderError
+{
+    let dmut root = copy Root();
+    copy MeshInstance3D::fromFile("fox", alias root, FOX, lods-> false)
+}
+
+/**
+ * @returns: the name of the state a mesh is in, empty when it runs no machine
+ * */
+fn stateOf(m: &MeshInstance3D)-> [c8] {
+    if let Ok(s) = m.machineState { s.name } else { "" }
+}
+
+/**
+ * @returns: the clip weighing the most in what a mesh plays
+ * */
+fn leading(dmut m: &MeshInstance3D)-> [c8] {
+    if let Ok(dmut a) = alias m:.animation() {
+        if let Ok(s) = a.layers[0us].current { return s.motion.leadingClip(a:.parameters()).name; }
+    }
+
+    ""
+}
+
+__test an_input_of_many_links_keeps_them_all {
+    let dmut m = copy Moves();
+    let clips  = BlueprintPinRef(m.blend, "clips", false);
+    assert(m.graph.linksOf(clips).len == 3us);
+
+    // the same link again is still one
+    let l = m.graph.linksOf(clips)[0us];
+    assert(m.graph:.connect(BlueprintPinRef(l.from, l.fromPin, true), clips));
+    assert(m.graph.linksOf(clips).len == 3us);
+
+    // the input of a single one gives its link up
+    let clip = m:.node(AnimationNodes::CLIP, m.moves, values-> copy [("clip", "Run")]);
+    let play = m.only(AnimationNodes::PLAY, m.moves);
+    m:.link(clip, "motion", play, "motion");
+    assert(m.graph.linksOf(BlueprintPinRef(play, "motion", false)).len == 1us);
+}
+
+__test a_file_of_states_is_read_and_built_with_the_clips_of_a_mesh {
+    let m = copy Moves();
+    assert(m.wrong() == "");
+    let asset = copy MachineAsset("moves", m.graph);
+    assert(asset.states.len == 2us && asset.numbers == ["speed"] && asset.flags.len == 0us);
+
+    let machine = asset.build(fox().clips());
+    assert(machine.states.len == 2us && machine.states[machine.entry].name == "Move");
+    assert(machine.states[0us].looping && !machine.states[1us].looping);
+    assert(machine.transitions.len == 2us);
+    let looks = machine.transitions[0us], ends = machine.transitions[1us];
+    assert(looks.conditions.len == 1us && looks.conditions[0us].kind == AnimationConditionKind::TRIGGERED);
+    assert(!looks.exitTime.hasValue && ends.conditions.len == 0us && ends.exitTime == (0.5f)?);
+}
+
+__test a_mesh_stands_walks_and_runs_from_its_file {
+    let dmut m = copy Moves();
+    let dir    = tempDirectory(prefix-> "balder_moves_");
+    let file   = dir.push("moves.blueprint").toStr();
+    m.graph.save(file);
+
+    let dmut f = fox();
+    f.machine = file;
+    assert(f.ticked && stateOf(f) == "Move" && leading(alias f) == "Survey");
+    f:.setNumber("speed", 1.0f);
+    f:.onTick(millis(50u64));
+    assert(leading(alias f) == "Walk");
+    f:.setNumber("speed", 3.5f);
+    f:.onTick(millis(50u64));
+    assert(leading(alias f) == "Run" && stateOf(f) == "Move");
+
+    // the trigger is consumed, and half of the clip played before it comes back
+    f:.setTrigger("look");
+    f:.onTick(millis(50u64));
+    assert(stateOf(f) == "Look");
+    f:.onTick(seconds(1u64));
+    assert(stateOf(f) == "Look");
+    f:.onTick(seconds(1u64));
+    assert(stateOf(f) == "Move");
+
+    // a clip takes the place of the machine until it is asked for again, with its parameters
+    f:.play("Walk");
+    assert(stateOf(f) == "");
+    assert(f:.playMachine(fade-> 0.1f) && stateOf(f) == "Move" && leading(alias f) == "Run");
+
+    let copied = copy MeshInstance3D::copyOf("other", alias f, alias f);
+    assert(copied.machine == file && stateOf(copied) == "Move");
+    removeDir(dir, recursive-> true);
+}
+
+__test a_file_changed_is_read_again_where_the_mesh_is {
+    let dmut m = copy Moves();
+    let dir    = tempDirectory(prefix-> "balder_moves_");
+    let file   = dir.push("moves.blueprint").toStr();
+    m.graph.save(file);
+
+    let dmut f = fox();
+    f.machine = file;
+    f:.setNumber("speed", 4.0f);
+    f:.setTrigger("look");
+    f:.onTick(millis(50u64));
+    assert(stateOf(f) == "Look");
+
+    m.graph:.setValue(m.look, "name", "Look");
+    m.graph:.setValue(m.only(AnimationNodes::PLAY, m.look), "speed", "2");
+    m.graph.save(file);
+    Assets::forget(file);
+    assert(MeshInstance3D::reloadMachines(alias f, "res:/other.blueprint") == 0us);
+    assert(MeshInstance3D::reloadMachines(alias f, file) == 1us);
+    let speed = if let Ok(s) = f.machineState { s.speed } else { 0.0f };
+    assert(stateOf(f) == "Look" && speed == 2.0f);
+
+    // its state is gone: from the first one, the parameters kept
+    m.graph:.setValue(m.look, "name", "Watch");
+    m.graph.save(file);
+    Assets::forget(file);
+    MeshInstance3D::reloadMachines(alias f, file);
+    assert(stateOf(f) == "Move" && leading(alias f) == "Run");
+    removeDir(dir, recursive-> true);
+}
+
+__test a_machine_that_cannot_run_leaves_the_mesh_to_its_clip {
+    let dmut m = copy Moves();
+    m:.place("Fly", "9");
+    let dir  = tempDirectory(prefix-> "balder_moves_");
+    let file = dir.push("moves.blueprint").toStr();
+    m.graph.save(file);
+
+    let dmut f = fox();
+    f.startClip = "Walk";
+    f.machine = file;
+    assert(stateOf(f) == "" && leading(alias f) == "Walk" && f.machine == file && !f:.playMachine());
+
+    // the clip of its state is told
+    let told = {
+        Assets::machine(file).build(f.clips());
+        ""
+    } catch {
+        err: &BalderError => { err.msg }
+    };
+    assert(told == f"${file}: the state Move: the mesh has no clip 'Fly'");
+    assert(MeshInstance3D::machineError(file) == "" && MeshInstance3D::machineError("res:/none.blueprint") != "");
+    removeDir(dir, recursive-> true);
+}
+
+__test conditions_are_met_together_or_any_of_them {
+    let dmut m = copy Moves();
+    let take   = m.only("take", m.starts);
+    let all = m:.node(AnimationNodes::ALL, m.starts), any = m:.node(AnimationNodes::ANY, m.starts);
+    let off  = m:.node(AnimationNodes::IS_OFF, m.starts, values-> copy [("parameter", "busy")]);
+    let slow = m:.node(AnimationNodes::BELOW, m.starts, values-> copy [("parameter", "speed"), ("than", "0.5")]);
+    let look = m.only(AnimationNodes::TRIGGERED, m.starts);
+    m:.link(slow, "holds", any, "of");
+    m:.link(look, "holds", any, "of");
+    m:.link(off, "holds", all, "of");
+    m:.link(any, "holds", all, "of");
+    m:.link(all, "holds", take, "if");
+    assert(m.wrong() == "");
+
+    let asset = copy MachineAsset("moves", m.graph);
+    assert(asset.flags == ["busy"]);
+    let ways = asset.transitions[0us].ways;
+    assert(ways.len == 2us && ways[0us].len == 2us && ways[1us].len == 2us);
+    assert(ways[0us][0us].parameter == "busy" && ways[0us][1us].kind == AnimationConditionKind::BELOW);
+    assert(ways[1us][1us].kind == AnimationConditionKind::TRIGGERED);
+    assert(asset.build(fox().clips()).transitions.len == 3us);
+}
+
+__test the_transitions_are_tried_by_their_orders {
+    let dmut m = copy Moves();
+    let second = m.graph:.addTransition(m.moves, m.look);
+    m.graph:.setValue(m.only("take", second), "played", "1");
+    m.graph:.setValue(m.only("take", second), "order", "-1");
+    let asset = copy MachineAsset("moves", m.graph);
+    assert(copy [t.id for t in asset.transitions] == [second, m.starts, m.ends]);
+}
+
+__test what_keeps_a_machine_from_being_built_is_told_at_its_node {
+    let dmut m = copy Moves();
+    let twice  = m:.place("Run", "4");
+    m.graph:.setValue(m.only(AnimationNodes::CLIP, m.look), "clip", "");
+    m.graph:.setValue(m.only(AnimationNodes::PLAY, m.look), "speed", "fast");
+    let any = m.graph:.addNode("any-state", vec2());
+    let leaves = m.graph:.addTransition(any, m.look), at = m.only("take", leaves);
+    let wrong = m.wrong();
+    for told in copy [
+        f"${twice}. Clip at a number: Run is at the same place",
+        f"${m.only(AnimationNodes::CLIP, m.look)}.clip Clip: clip wants the name of a clip",
+        f"${m.only(AnimationNodes::PLAY, m.look)}.speed Play: speed is not a number: 'fast'",
+        f"${at}.if Take it: it would be taken at once: link a condition, or give the part of the motion played",
+    ] {
+        assert(BlueprintLibrary::holds(wrong, told));
+    }
+
+    m.graph:.setValue(at, "played", "1");
+    assert(BlueprintLibrary::holds(m.wrong(), "what leaves any state does not wait for a motion"));
+    let thrown = {
+        (copy MachineAsset("moves", m.graph)).build(fox().clips());
+        false
+    } catch {
+        _: &BalderError => { true }
+    };
+    assert(thrown);
+}
+
+__test a_graph_calls_the_slots_of_a_mesh {
+    let dmut f            = fox();
+    let mut names: [[c8]] = [];
+    for s in builtinSlotsOf(f) {
+        let slot = if let Ok(r) = builtinSlotOf(alias f, s.name) { r } else { continue; };
+        let took = if s.name == "animation-number" {
+            slot.call(copy [PropertyValue::text("speed"), PropertyValue::number(2.0f)])
+        } else if s.name == "animation-flag" {
+            slot.call(copy [PropertyValue::text("busy"), PropertyValue::flag(true)])
+        } else {
+            slot.call(copy [PropertyValue::text("look")])
+        };
+        if took { names ~= [s.name]; }
+    }
+
+    assert(names == ["animation-number", "animation-flag", "animation-trigger"]);
+    if let Ok(dmut a) = alias f:.animation() {
+        let p = a:.parameters();
+        assert(p.value("speed") == 2.0f && p.flag("busy") && p.triggered("look"));
+    }
+}
