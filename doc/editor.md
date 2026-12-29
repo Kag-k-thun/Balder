@@ -348,7 +348,8 @@ the assets, shared by every mesh node drawing it, so a change is seen at once in
   colour picker yet, BAL-130), the metalness, the roughness and the specular with their map, the normal strength and
   the normal map, the occlusion, the emissive colour and its HDR strength, and the tiling and the offset of the texture
   coordinates. A map is a path, applied when Enter is pressed, chosen by … or removed by ×. The steps of one field are
-  undone as one change (`MaterialCommand`).
+  undone as one change (`MaterialCommand`). *Graph* names the blueprint giving the surface, and has a row for each of its
+  parameters (see `doc/assets.md`).
 - **Information.** The shader the material is drawn with and why, its textures (their size, the format of their file,
   the colour space they are read in, the memory they take, `TextureInfo`), what looks wrong with them (a file missing,
   a normal map stored in sRGB, a grey metallic/roughness map, one file read as colours and as data, maps of different
@@ -422,6 +423,12 @@ game watched, to choose among those having the blueprint, and tells whether it i
 - The game plays the file saved, which the side recalls while the blueprint has unsaved changes.
 - **An animation.** The meshes of the game running the state machine shown are listed, the state of the one chosen lit, with the
   values of the parameters it follows. Its states and its transitions take no breakpoint.
+
+- **The graph of a material** is compiled rather than run: its tab shows it on a sphere, a cube or a plane instead
+  (`SurfacePanel`, mounted as `surface`), compiled again at each change, the last one that compiled staying while it has a
+  problem. The node selected is shown alone, its first output as light; selecting *Surface*, or nothing, shows the whole. What
+  `glslc` refuses is listed with the problems, at its node. Saving draws the materials of the scenes with it. It takes no
+  breakpoint.
 
 The script of the flow of the game, a `.flow` file, is opened by the same document as the graph it stands for, its text being
 what is edited and saved (see *The script as a graph* in `doc/flow.md`). It has nothing of the library of the game, which can be
