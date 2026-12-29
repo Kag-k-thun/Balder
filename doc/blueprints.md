@@ -97,6 +97,9 @@ run:.start("tick");
 - **The conditions** are read at each step, from the one after the state is entered: a transition is taken at most, the one
   of the lowest `order` among those that are true, then the first made. *Time in the state* gives the seconds since it was
   entered. A condition only reads values: what a signal says is kept in a variable by the graph of the state.
+- **What a transition does.** A program whose transitions act (`addStates (…, acting-> true)`) has the event *On take* in
+  their graphs, which then hold nodes of flow too: it is started once the state is left, and the next state is entered once its
+  nodes are over, those that wait included. The behaviours do not have it, the flow of a game does (`doc/flow.md`).
 - **Any state** does not lead to the state the machine is in, which would be entered again at each step.
 - **The variables** are those of the run, shared by the states and the conditions. One read before it is set stops the
   machine, so the first state sets them as it is entered.
