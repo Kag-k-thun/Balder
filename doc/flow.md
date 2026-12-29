@@ -60,6 +60,9 @@ of the line, or between `/*` and `*/`.
 | `change-scene("arena")` | plays another scene of the project (see *Asking the runtime* in `doc/actors.md`) |
 | `add-scene("cave")`, `remove-scene("cave")` | adds a scene to the one played, removes it |
 | `drop-persistent` | the persistent nodes go with the others at the next change of scene: the game starts again |
+| `save-game("1")` | saves the game in a slot (see *Saves* in `doc/actors.md`) |
+| `load-game("1")` | loads the game saved in a slot, what follows waiting for its scene; the flow stops when there is no such save |
+| `forget("foe")` | the nodes of a type are as their scenes describe them again, once entered |
 | `start-run` | starts another run, its seed drawn from the one before; the program starts the first one itself, with the seed it is given |
 | `open("pause")`, `close("pause")`, `close-all` | the screens of the scene |
 | `wait(1.5)` | waits before what follows, in seconds |

@@ -656,6 +656,43 @@ The folder is `~/.local/share/<user-folder>` (`$XDG_DATA_HOME` when it is set) f
 told by `project.toml` or made from the name of the project: a game renamed keeps its saves by telling the folder it had.
 Played from the editor, the game uses `target/user` of its project instead, which can be removed to start afresh.
 
+## Saves
+
+An actor marks the properties that change as the game is played; how it is tuned stays in the scene files, so that an update
+of the game reaches the players who have a save:
+
+```
+#[export (saved-> true)]
+pub let mut opened: bool = false;     // kept
+
+#[export (min-> 0.0f)]
+pub let mut speed: f32 = 2.0f;        // the one of the scene, always
+```
+
+A scene left (`changeScene`, `removeScene`) then entered again is as the player left it: the values marked, and the nodes
+removed. A node with *Place kept by the saves* (group *Scenes* of the inspector, `saved` in the code) keeps its position and
+its rotation too, and one the game added is kept only when it has it (an item dropped, not a projectile): an instance of a
+prefab, or an actor. The rest starts again as the scene tells it: the clips, the blueprints, the velocities, the physics.
+
+The game saves and loads whenever it asks (`balder::game::requests`), from an actor, from a node of its blueprint (*Save the
+game*, after any signal) or from the flow of the game (see `doc/flow.md`):
+
+```
+#[slot]
+fn onOpened(mut self) { saveGame("1"); }        // as often as something happens
+
+if hasSave("1") { loadGame("1"); }              // the scene it was saved in is loaded, as changeScene does
+setGameValue("boss", "beaten".to!{&Config} ()); // what is of no node; gameValue("boss") reads it
+forgetState("foe");                             // the foes are back once their scene is entered again, the doors staying open
+```
+
+The state is taken between two updates, once a second at most, and written in the background; the save waiting is made before
+the scene changes and before the game ends. `saveSlots()` lists the saves with their dates, `removeSave` removes one
+(`balder::game::saves::save_slots`). They are in `user:/saves/<slot>.toml` (see *The files of the player*).
+
+Another run (`startRun`) forgets the state of the scenes and the values of the game: a new game starts with one. A save made
+before an update gives back what the scenes still have; one made by a later version of the engine is refused.
+
 ## Random choices
 
 What a game draws at random comes from its run (`balder::game::run`): a seed, and a stream of numbers for each use, by
