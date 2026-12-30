@@ -320,9 +320,10 @@ the smallest. They are packed along a Morton curve from the top left corner, the
 The views are written at each tick in two uniform buffers, at once: the cameras the shadow pipelines draw them with, and
 the views and the shadows the composition reads. A light finds its views through the index of its shadow
 (`Light::getShadowIndex`, written in the content of the light the composition reads, 64 lights at most): the first one
-and their number, none when the frame does not shadow it. The subpass is recorded again only when the tiles change;
-each view culls its casters through the hierarchy of the boxes of the scene, as the cascades do, when the views or the
-instances changed.
+and their number, none when the frame does not shadow it. Each view culls its casters through the hierarchy of the boxes
+of the scene, as the cascades do, when the views or the instances changed. A cascade lays every caster out, those it does
+not see drawing nothing; a view of the atlas lays out those it sees alone, 96 views times the casters of the scene being
+too many, so the subpass is recorded again when the tiles change and when a caster enters a view.
 
 The composition looks a point up in the view seeing it, the face along the largest coordinate of the direction from a
 point light, moved along its normal (`Light::shadowNormalOffset`, 1.5 texels) and toward the light (`Light::shadowBias`,
