@@ -204,6 +204,10 @@ keep their views; the export of a game compiles the shaders it ships without it 
 `doc/editor.md`). The CPU side does not change: `Camera.debugView` stays a field the release shaders do not read, the
 `Outline` binding a binding the SPIR-V does not use, valid for its descriptor set layout.
 
+The two high bits of the material word of an object are flags, not part of the index of its material: `OBJECT_OUTLINED`, and
+`OBJECT_DIMMED` for an instance the composition greys (`VisualInstance3D::setDimmed`, the scenes the editor shows around the one
+edited), under `BALDER_DEBUG` too.
+
 ## The maps of the materials
 
 The materials of a scene are drawn by one shader (`pbr.toml`), whatever their maps: one multi-draw for the rigid meshes,

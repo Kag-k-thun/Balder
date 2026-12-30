@@ -179,6 +179,12 @@ nodes come back once the game stops; `quitGame` stops it. Nothing is played whil
 Play starts a run (`startRun`, see `doc/actors.md`), its seed told in the log: the one of the project settings (`[play] seed`),
 the same random choices being made each time, or a new one when it is empty. To play a run again, type the seed of its log.
 
+A **zone of a world** (see *Worlds* below) is played in its world, what the world follows put in it: at the spawn point of the
+zone the closest to what the viewport looks at, or, when the zone has none, on the surface the viewport looks at, in the middle
+of the zone when that is out of it (`ZonesMenu::startIn`, `World3D::moveFollowed`). The scenes of the other tabs are played as
+they are edited, saved or not (`SceneFlow::useEdited`). A zone whose world has no node to follow is played from where the world
+starts, the log telling it.
+
 ### Live tuning
 
 A node played, selected in the outline, shows its values in the inspector as the game changes them, read ten times a
@@ -527,6 +533,7 @@ played, back once it is stopped.
     the same state as *View → Hide the grid* and *Hide the icons* and the box of the hulls panel, each following the
     others. The menu stays open while its boxes are checked. The colliders are drawn with the icons only: hiding the
     icons hides them too, and hiding the colliders leaves the icons;
+  - *Zones*, for a scene of a world only, chooses the other scenes shown around it (see *Worlds* below);
   - *Maximize* (Shift+Space) maximizes the viewport, the docks and their rails out of the way, what they show kept, and
     restores them as they were; its icon and its name tell what it does next. Ctrl+F (the filter of the inspector)
     restores the docks to show the inspector, and so does a material shown.
@@ -606,6 +613,14 @@ played, back once it is stopped.
 - **Worlds**: a *world* (`World3D`) loads and releases its *zones* (`Zone3D`), scenes of the project, around a node while the
   scene is played (see *Worlds and zones* in `doc/actors.md`). *Add ▸ World ▸ Zone* puts a zone under the world selected, or the one
   of the zone selected; it is sized as a volume, and the nodes put under it are its stand-in.
+  A zone is edited in its tab **among the others**: they are shown around it at their place, greyed, so that the two sides of
+  a door are aligned by eye (`ScenesAround`, `ZonesMenu`). *Zones*, in the bar of the viewport, shows its neighbours (the
+  default: those it names, those naming it, and the scene of the world, with its lights), every zone, those checked one by one,
+  or nothing. They are read in the background, as their tab holds them when it is open; they are neither in the outline nor
+  saved, and a click selects nothing in them. A double click on one goes to edit it, the eye of the viewport staying where it
+  is: each zone has its file, its tab and its history. *Edit its neighbours in the world*, in the same menu, opens the world and
+  selects the zone in it, its `neighbours` being in the inspector; from the world, *Edit the zone selected* goes back. The
+  world edited shows no zone around it until *Every zone* or boxes are chosen, the stand-ins then being drawn over the zones.
 - **Physics bodies**: a *body* (`PhysicsBody3D`) is the parent of what it moves, the meshes under it drawing it: its
   collider is a box, a sphere, a capsule, a cylinder or a plane of its sizes, the hulls or the triangles of the model
   under it, or the compound of the volumes under it, each placed where it is (`PhysicsBody3D::reshape`, the shape

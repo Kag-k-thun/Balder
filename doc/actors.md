@@ -674,6 +674,9 @@ A zone entered before all its nodes are there, its colliders included, is **late
 rest is built faster, rather than letting the player fall through the ground. Seeing it happen means that the zones are too
 small for the speed of the player, or that a neighbour is missing. The first zones are loaded under the loading screen.
 
+`moveFollowed(place)` puts the node followed somewhere else in the world, in another zone maybe, whose scene is then waited for
+as one entered late: `standing-> true` when the place is a surface it stands on, rather than where its origin goes.
+
 What is saved of a zone is kept when it is released, and given back when it is loaded again (see *Saves*).
 
 ## The files of the player
