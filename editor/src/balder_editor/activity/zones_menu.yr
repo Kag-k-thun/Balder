@@ -1,0 +1,507 @@
+in zones_menu;
+
+use balder::core::application::signal;
+use balder::core::error;
+use balder::interface::loader::registry::behaviors;
+use balder::interface::widget::button::{check, dropdown, push};
+use balder::interface::widget::layout::linear;
+use balder::interface;
+use balder::math::vector;
+use balder::scene::description;
+use balder::scene::edit::world_map;
+use balder::scene::node::node3D::{marker, world, zone};
+use balder::utils::{log, path};
+
+use balder_editor::{command, naming, scenes_around};
+use balder_editor::activity::{documents, editor_context, zone_start};
+
+use std::fs;
+
+use ::sdl3::mouse;
+
+// The menu of the toolbar, the choice of the scenes shown, their boxes, and the item going from a zone to its world
+def ZONES_MENU = "BODY/MAIN/TOOLS/ZONES";
+def CHOICE     = "BODY/MAIN/TOOLS/ZONES/CHOICE";
+def LIST       = "BODY/MAIN/TOOLS/ZONES/LIST";
+def WORLD_ITEM = "BODY/MAIN/TOOLS/ZONES/WORLD";
+
+// The class of a widget taking no room
+def ABSENT = "absent";
+
+/**
+ * The Zones menu of the toolbar of the viewport, mounted under the behavior 'zones': the other scenes of the world the scene
+ * edited is of shown around it (see ScenesAround), by neighbourhood, all of them or one by one; absent for a scene of no world
+ * @info:
+ * The world is the one of a scene of the project having the scene edited as the one of a zone, its main scene looked at
+ * first, or the scene edited itself (see WorldMap). A double click on what is shown around goes to edit its scene, the eye
+ * staying where it is; the menu goes from a zone to its node in the world, its neighbours edited there. A zone is played in
+ * its world, from the zone (see startIn).
+ * */
+#[behavior]
+pub class ZonesMenu over Behavior {
+
+    // What the behaviors of the editor share, and the documents opened
+    let dmut _ctx: &EditorContext;
+    let dmut _docs: &Documents;
+
+    // The scenes shown around the one edited, once bound
+    let dmut _around: (&ScenesAround)? = none;
+
+    // The world of the scene edited, none for a scene of no world, and the path of the scene it was looked for
+    let mut _map: (WorldMap)? = none;
+    let mut _path: ([c8])?    = none;
+
+    // Which scenes are shown, and those chosen one by one
+    let mut _choice: AroundChoice = AroundChoice::NEIGHBOURS;
+    let mut _chosen: [[c8]]       = [];
+
+    // What the scenes shown and the boxes of the menu were made from last, made again once it changes
+    let mut _shown: [[c8]]  = [];
+    let mut _listed: [[c8]] = [];
+
+    /**
+     * @params:
+     *    - ctx: what the behaviors of the editor share
+     *    - docs: the documents opened
+     * */
+    pub self (dmut ctx: &EditorContext, dmut docs: &Documents)
+        with _ctx = alias ctx
+        , _docs = alias docs
+    {}
+
+    /**
+     * Follow the documents shown and the double clicks of the viewport, once the interface is loaded
+     * */
+    pub fn bind(mut self) {
+        let dmut e = if let Ok(dmut e) = alias self._ctx.editor { alias e } else { return; };
+        self._around = (copy ScenesAround(alias self._ctx.window, alias e.scene))?;
+        self._docs:.shown():.connect(&self:.onShown);
+        e:.edited():.connect(alias self._ctx.box, &self:.onEdited);
+        self._docs:.dropped():.connect(&self:.forget);
+        if let Ok(dmut v) = alias self._ctx.viewport {
+            v:.aroundClicked():.connect(alias self._ctx.box, &self:.onClicked);
+            v:.aroundEntered():.connect(alias self._ctx.box, &self:.onEntered);
+        }
+
+        if let Ok(dmut d: &Dropdown) = self._ctx.gui:.find(CHOICE) {
+            d:.setItems(copy ["Nothing around", "The neighbours", "Every zone", "Those checked"]);
+        }
+
+        self:.refresh();
+    }
+
+    /**
+     * Go on with the scenes shown around, at each update of the editor
+     * */
+    pub fn update(mut self) {
+        let played = if let Ok(e) = self._ctx.editor { e.played } else { return; };
+        if let Ok(dmut a) = alias self._around {
+            let told = a:.update(played);
+            if told.len != 0us { self._ctx:.setStatus(told); }
+        }
+    }
+
+    /**
+     * Take the scenes shown around out of the scene, about to be played, until it no longer is
+     * */
+    pub fn park(mut self) {
+        if let Ok(dmut a) = alias self._around { a:.park(); }
+    }
+
+    /**
+     * Drop the nodes shown around, the library of the game about to be closed; they are read again afterwards
+     * */
+    pub fn forget(mut self) {
+        if let Ok(dmut a) = alias self._around { a:.forget(); }
+    }
+
+    /**
+     * Show nothing around any longer, the editor closing
+     * */
+    pub fn close(mut self) {
+        if let Ok(dmut a) = alias self._around {
+            a:.show("", []);
+            a:.forget();
+        }
+
+        self._around = none;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          SLOTS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Nothing, the neighbours, every zone or those checked are shown, in the order of AroundChoice
+     * */
+    #[slot(name-> "choice")]
+    fn onChoice(mut self, index: usize) {
+        let choices = [AroundChoice::NONE, AroundChoice::NEIGHBOURS, AroundChoice::ALL, AroundChoice::CHOSEN];
+        if index >= choices.len { return; }
+
+        // those shown are the ones checked at first
+        if choices[index] == AroundChoice::CHOSEN && self._choice != AroundChoice::CHOSEN {
+            self._chosen = self._shown;
+        }
+        self._choice = choices[index];
+        self:.refresh();
+    }
+
+    /**
+     * The box of a scene was toggled: it is shown or not, those shown being chosen one by one from now on
+     * */
+    #[slot(name-> "zone")]
+    fn onZone(mut self, name: [c8], on: bool) {
+        if on == (name in self._shown) { return; }
+
+        let others = copy [s for s in self._shown if s != name];
+        self._chosen = if on { others ~ [name] } else { others };
+        self._choice = AroundChoice::CHOSEN;
+        self:.refresh();
+    }
+
+    /**
+     * From a zone, go to its node in the world, where its place and its neighbours are edited; from the world, go to edit
+     * the zone selected
+     * */
+    #[slot(name-> "world")]
+    fn onWorld(mut self, b: u8) {
+        if b != SDL_BUTTON_LEFT { return; }
+
+        let edited = self.editedName();
+        let map    = if let Ok(m) = self._map { m } else { return; };
+        if edited != map.scene {
+            if self:.goTo(map.scene) { self:.selectZone(edited); }
+            return;
+        }
+
+        for n in self._ctx:.selectedNodes() if let z: &Zone3D = n {
+            if z.scene.len != 0us {
+                self:.goTo(z.scene);
+                return;
+            }
+        }
+
+        self._ctx:.setStatus("Select a zone having a scene to edit it");
+    }
+
+    /**
+     * What is shown around was clicked: it is told how to edit it
+     * */
+    fn onClicked(mut self, name: [c8]) {
+        self._ctx:.setStatus(f"This is of the scene '${name}', a double click edits it");
+    }
+
+    fn onEntered(mut self, name: [c8]) {
+        self:.goTo(name);
+    }
+
+    /**
+     * The world edited changed, its zones maybe; the world of a zone cannot change while the zone is edited
+     * */
+    fn onEdited(mut self, _: &EditCommand) {
+        if let Ok(m) = self._map && m.scene != self.editedName() { return; }
+        self:.refresh();
+    }
+
+    fn onShown(mut self, _: [c8]) {
+        self:.refresh();
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          SCENES          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Edit another scene of the project, in its tab, the eye of the viewport staying where it is
+     * @returns: true iif the scene is edited
+     * */
+    pub fn goTo(mut self, name: [c8])-> bool {
+        let path   = if let Ok(p) = self._ctx.project { p.scenePath(name) ?? "" } else { "" };
+        let dmut v = if let Ok(dmut v) = alias self._ctx.viewport { alias v } else { return false; };
+        if path.len == 0us {
+            self._ctx:.setStatus(f"The project has no scene '${name}'");
+            return false;
+        }
+
+        let eye = v.orbit, pace = v.flightPace;
+        self._docs:.openScene(path);
+        if self.editedName() != name { return false; }
+
+        v.orbit = eye;
+        v.flightPace = pace;
+        true
+    }
+
+    /**
+     * Select the zone of a scene in the world edited
+     * */
+    fn selectZone(mut self, name: [c8]) {
+        let dmut e = if let Ok(dmut e) = alias self._ctx.editor { alias e } else { return; };
+        for dmut w in alias e.scene:.worlds() if ScenesAround::sceneOf(w).len == 0us {
+            for dmut z in alias w:.zones() if z.scene == name {
+                e.scene.selection:.select(alias z);
+                return;
+            }
+        }
+    }
+
+    /**
+     * Look for the world of the scene edited, then show around it the scenes chosen, and tell them in the menu
+     * */
+    fn refresh(mut self) {
+        let dmut e = if let Ok(dmut e) = alias self._ctx.editor { alias e } else { return; };
+        let dmut a = if let Ok(dmut a) = alias self._around { alias a } else { return; };
+        if e.played { return; }
+
+        self:.findWorld();
+        let edited  = self.editedName();
+        let shown   = if let Ok(m) = self._map { m.around(edited, self._choice, self._chosen) } else { [] };
+        let changed = self._path != (e.document.path)?;
+        self._path = (e.document.path)?;
+        if changed || shown != self._shown {
+            self._shown = shown;
+            let mut scenes: [AroundScene] = [];
+            for name in shown {
+                let path = if let Ok(p) = self._ctx.project { p.scenePath(name) ?? "" } else { "" };
+                if path.len == 0us {
+                    self._ctx:.setStatus(f"The project has no scene '${name}', a zone of its world");
+                    continue;
+                }
+
+                scenes ~= [AroundScene(name-> name, path-> path, edited-> self:.unsavedScene(path))];
+            }
+
+            a:.show(edited, scenes);
+        }
+
+        self:.showMenu(edited);
+    }
+
+    /**
+     * Look for the world of the scene edited: its own, read again as it changes, or the one of another scene of the project,
+     * looked for once
+     * */
+    fn findWorld(mut self) {
+        let dmut e = if let Ok(dmut e) = alias self._ctx.editor { alias e } else { return; };
+        let edited = self.editedName();
+        if edited.len == 0us {
+            self._map = none;
+            return;
+        }
+
+        let dmut own: [&World3D] = [];
+        for dmut w in alias e.scene:.worlds() if ScenesAround::sceneOf(w).len == 0us { own ~= [alias w]; }
+        let map = WorldMap(edited, alias own);
+        if map.zones.len != 0us {
+            self._map = map?;
+            return;
+        }
+
+        if self._path == (e.document.path)? && self._map.hasValue {
+            if let Ok(m) = self._map && m.scene != edited { return; }
+        }
+
+        self._map = self:.worldHolding(edited);
+    }
+
+    /**
+     * @returns: the world of the project having a scene as the one of a zone, none when none has
+     * */
+    fn worldHolding(mut self, name: [c8])-> (WorldMap)? {
+        let project                        = if let Ok(p) = self._ctx.project { p } else { return none; };
+        let mut candidates: [([c8], [c8])] = [];
+        for s in project.scenes if s._0 == project.mainScene { candidates ~= [s]; }
+        for s in project.scenes if s._0 != project.mainScene { candidates ~= [s]; }
+        for s in candidates if s._0 != name {
+            let content = self:.contentOf(s._1);
+            if !WorldMap::mayHoldWorld(content) { continue; }
+
+            {
+                let map = WorldMap(s._0, (copy SceneDescription(content, file-> s._1, lenient-> true)).nodes);
+                if map.isZone(name) { return map?; }
+            } catch {
+                err: &BalderError => { log::warn #("Editor", f"The zones of ${s._1} are not read", err); }
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the content of a scene, as its tab holds it or as its file does, empty when it cannot be read
+     * */
+    fn contentOf(mut self, path: [c8])-> [c8] {
+        {
+            if let Ok(d) = self:.unsavedScene(path) { return d.content(); }
+            let dmut f = File::open(projectPath(path));
+            return f:.readAll();
+        } catch {
+            _ => { return ""; }
+        }
+    }
+
+    /**
+     * @returns: a scene as another tab holds it, its changes not saved yet, none when its file is the same
+     * */
+    fn unsavedScene(mut self, path: [c8])-> (&SceneDescription)? {
+        let dmut e = if let Ok(dmut e) = alias self._ctx.editor { alias e } else { return none; };
+        for dmut d in alias self._docs:.scenes() if d.path == path && d.unsaved && !(d is e.document) {
+            {
+                let description = copy SceneDescription(d:.describeParked(), file-> d.name, lenient-> true);
+                return description?;
+            } catch {
+                err: &BalderError => { log::warn #("Editor", f"${d.name} is taken as it was saved", err); }
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the name in the project of the scene edited, empty for a scene that is not of the project
+     * */
+    fn editedName(self)-> [c8] {
+        let path = self._docs.shownPath();
+        if path.len == 0us { return ""; }
+        if let Ok(p) = self._ctx.project { p.sceneNamed(path) ?? "" } else { "" }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          PLAYING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: where the game starts when the scene edited is a zone of a world: in the world, at the spawn point of the
+     * zone the closest to what the viewport looks at, or on the surface it looks at when the zone has none; none for another
+     * scene, played alone
+     * @throws:
+     *    - &BalderError: if the world cannot be read
+     * */
+    pub fn startIn(mut self)-> (ZoneStart)?
+        throws BalderError
+    {
+        let dmut e = if let Ok(dmut e) = alias self._ctx.editor { alias e } else { return none; };
+        let map    = if let Ok(m) = self._map { m } else { return none; };
+        let zone   = self.editedName();
+        let path   = if let Ok(p) = self._ctx.project { p.scenePath(map.scene) ?? "" } else { "" };
+        if !map.isZone(zone) || path.len == 0us { return none; }
+
+        let world = if let Ok(d) = self:.unsavedScene(path) { d } else { copy SceneDescription::fromFile(path) };
+        let target              = if let Ok(v) = self._ctx.viewport { v.orbit.target } else { vec3() };
+        let mut marked: (vec3)? = none;
+        for n in editedNodes(alias e.scene:.getRootNode()) if let m: &Marker3D = n {
+            if m.purpose != MarkerPurpose::SPAWN { continue; }
+            let at         = World3D::placeOf(m);
+            let mut nearer = true;
+            if let Ok(s) = marked { nearer = (at - target).length() < (s - target).length(); }
+            if nearer { marked = at?; }
+        }
+
+        ZoneStart(
+            world-> map.scene,
+            description-> world,
+            zone-> zone,
+            place-> marked ?? e:.placement(target),
+            isSpawn-> marked.hasValue,
+        )?
+    }
+
+    /**
+     * @returns: the scenes of the project the other tabs hold with changes not saved yet, by their names
+     * */
+    pub fn unsavedScenes(mut self)-> [([c8], &SceneDescription)] {
+        let mut res: [([c8], &SceneDescription)] = [];
+        let project                              = if let Ok(p) = self._ctx.project { p } else { return res; };
+        for s in project.scenes {
+            if let Ok(d) = self:.unsavedScene(s._1) { res ~= [(s._0, d)]; }
+        }
+
+        res
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          MENU          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Tell the scenes shown in the menu, absent for a scene of no world
+     * */
+    fn showMenu(mut self, edited: [c8]) {
+        let dmut gui           = alias self._ctx.gui;
+        let mut others: [[c8]] = [];
+        let mut world          = "";
+        if let Ok(m) = self._map {
+            others = m.others(edited);
+            world = m.scene;
+        }
+
+        if let Ok(dmut w) = alias gui:.find(ZONES_MENU) {
+            w:.setClasses(if others.len == 0us { copy ["tool-menu", ABSENT] } else { copy ["tool-menu"] });
+        }
+
+        if others.len == 0us { return; }
+        let listed = others ~ [world];
+        if listed != self._listed {
+            self._listed = listed;
+            self:.listScenes(others, world);
+        }
+
+        for i, name in others {
+            if let Ok(dmut c: &CheckBox) = alias gui:.find(f"${LIST}/Z${i}") { c:.setChecked(name in self._shown); }
+        }
+
+        if let Ok(dmut d: &Dropdown) = alias gui:.find(CHOICE) {
+            d:.setSelected(match self._choice {
+                AroundChoice::NONE       => { 0us }
+                AroundChoice::NEIGHBOURS => { 1us }
+                AroundChoice::ALL        => { 2us }
+                _                        => { 3us }
+            });
+        }
+
+        if let Ok(dmut b: &PushButton) = alias gui:.find(WORLD_ITEM) {
+            b:.setText(if edited == world { "Edit the zone selected" } else { "Edit its neighbours in the world" });
+        }
+    }
+
+    /**
+     * Make the box of each scene of the world but the one edited
+     * */
+    fn listScenes(mut self, names: [[c8]], world: [c8]) {
+        let dmut gui = alias self._ctx.gui;
+        gui:.holdLayout();
+        {
+            if let Ok(dmut l: &LinearLayout) = alias gui:.find(LIST) { l:.removeChilds(); }
+            for i, name in names {
+                gui:.instantiate(
+                    "ZoneCheck",
+                    if name == world { name ~ " (the world)" } else { name },
+                    parent-> LIST,
+                    id-> f"Z${i}",
+                    attributes-> f"on-toggle: zones::zone(${WidgetManager::quoted(name)});",
+                );
+            }
+        } catch {
+            err: &BalderError => { log::error #("Editor", "Failed to list the zones", err); }
+        }
+
+        gui:.releaseLayout();
+    }
+}
