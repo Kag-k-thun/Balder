@@ -1,0 +1,327 @@
+in world;
+
+use balder::math::vector;
+use balder::scene::node::node3D::{icon, zone};
+use balder::scene::property::{group, node_schema, range, typed_property};
+use balder::utils::log;
+
+use std::uuid;
+
+/**
+ * A world made of zones, too large to be loaded at once: the zones under it (see Zone3D) are loaded and released around a
+ * node it follows, without a loading screen
+ * @info:
+ * The zones loaded are the one the node followed is in and those next to it, by what they tell, never by what the camera
+ * sees: a quick turn would show a zone not there yet. A zone is left once the node is out of it by a margin, so that
+ * walking along a border does not load a zone and release it in turn. In none of them, the last one it was in stays the one
+ * it is in, the closest one at first.
+ *
+ * The zones no longer needed are released at once, or kept while the memory of the GPU stays under a budget, the furthest
+ * released first. The program running the game loads and releases them (see SceneFlow), a few nodes at each update; the game
+ * waits when the node followed enters a zone whose nodes are not all there, rather than letting it fall through its floor.
+ * @example:
+ * ```
+ * let dmut world = copy World3D("world", alias root);
+ * world.target = player.guid;
+ * ```
+ * */
+pub class World3D over Node3D {
+
+    // The node followed, the camera of the scene for a nil id
+    let mut _target: Uuid = Uuid::nil();
+
+    // How far out of a zone the node followed leaves it, in the units of the world
+    let mut _margin: f32 = 4.0f;
+
+    // The memory of the GPU under which the zones no longer needed are kept, in megabytes, 0 to release them at once
+    let mut _budget: u32 = 0u32;
+
+    // The node of the id, once it was found, and true once it was not, told once
+    let dmut _followed: (&Node3D)? = none;
+    let mut _isMissing: bool       = false;
+
+    /**
+     * @params:
+     *    - name: the name of the node
+     *    - parent: the node the world is attached to
+     * */
+    pub self (name: [c8], dmut parent: &Node)
+        with super(name, alias parent)
+    {}
+
+    pub over onEnter(mut self, dmut scene: &Scene) {
+        scene:.registerWorld(alias self);
+    }
+
+    pub over onExit(mut self, dmut scene: &Scene) {
+        scene:.removeWorld(self);
+        self._followed = none;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GET/SET          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the id of the node followed, nil for the camera of the scene
+     * */
+    @field
+    pub fn target(self)-> Uuid {
+        self._target
+    }
+
+    /**
+     * Follow a node by its id (see Node3D.guid), or the camera of the scene for a nil one
+     * */
+    @field
+    pub fn target(mut self, id: Uuid) {
+        self._target = id;
+        self._followed = none;
+        self._isMissing = false;
+    }
+
+    /**
+     * @returns: how far out of a zone the node followed leaves it
+     * */
+    @field
+    pub fn margin(self)-> f32 {
+        self._margin
+    }
+
+    /**
+     * Change how far out of a zone the node followed leaves it
+     * */
+    @field
+    pub fn margin(mut self, margin: f32) {
+        self._margin = margin;
+    }
+
+    /**
+     * @returns: the memory of the GPU under which the zones no longer needed are kept, in megabytes, 0 when they are
+     * released at once
+     * */
+    @field
+    pub fn budget(self)-> u32 {
+        self._budget
+    }
+
+    /**
+     * Keep the zones no longer needed while the memory of the GPU is under a budget, in megabytes, or release them at once for
+     * 0
+     * @info: the zones needed are loaded whatever they take
+     * */
+    @field
+    pub fn budget(mut self, budget: u32) {
+        self._budget = budget;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          ZONES          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the zones under the world, those under a zone, in its stand-in, left out
+     * */
+    pub fn zones(mut self)-> dmut [&Zone3D] {
+        let dmut res: [&Zone3D] = [];
+        World3D::zonesUnder(alias self, ref res);
+        alias res
+    }
+
+    /**
+     * @returns: where the node followed is, none while there is none in the scene
+     * */
+    pub fn followedPlace(mut self)-> (vec3)? {
+        if let Ok(dmut n) = alias self:.followedNode() { return World3D::placeOf(n)?; }
+        none
+    }
+
+    /**
+     * Follow the node to a place: the zones it is in are told so (see Zone3D.occupied)
+     * @returns: the zones needed, those it is in first, then those next to them, the closest first
+     * */
+    pub fn enter(mut self, place: vec3)-> dmut [&Zone3D] {
+        let dmut zones = alias self:.zones();
+        let occupied   = copy [z.distanceTo(place) <= (if z.occupied {self._margin} else {0.0f}) for z in zones];
+        let mut any    = false;
+        let mut held   = false;
+        for o in occupied if o { any = true; }
+        for z in zones if z.occupied { held = true; }
+
+        if any {
+            for i, dmut z in alias zones { z.occupied = occupied[i]; }
+        } else if !held {
+            if let Ok(dmut c) = alias World3D::closest(alias zones, place) { c.occupied = true; }
+        }
+
+        let dmut inside: [&Zone3D] = [], dmut next: [&Zone3D] = [];
+        for dmut z in alias zones {
+            if z.occupied {
+                inside ~= [alias z];
+            } else if World3D::isNextToOccupied(z, zones) {
+                next ~= [alias z];
+            }
+        }
+
+        World3D::sorted(alias inside, place) ~ World3D::sorted(alias next, place)
+    }
+
+    /**
+     * @returns: the node followed, looked for again once it left the scene
+     * */
+    fn followedNode(mut self)-> dmut (&Node3D)? {
+        let dmut scene = if let Ok(dmut s) = alias self:.getScene() { alias s } else { return none; };
+        if self._target.isNil() {
+            if let Ok(dmut c) = alias scene:.getActiveCamera() { return (alias c)?; }
+            return none;
+        }
+
+        if let Ok(dmut f) = alias self._followed {
+            if f:.getScene().hasValue { return (alias f)?; }
+        }
+
+        self._followed = none;
+        let dmut all: [&Node] = [];
+        for dmut n in alias (alias scene:.getRootNode()):.getAllNodes(ref all) {
+            if let dmut d: &Node3D = alias n {
+                if d.guid.opCmp(self._target) == 0 {
+                    self._followed = (alias d)?;
+                    return (alias d)?;
+                }
+            }
+        }
+
+        if !self._isMissing {
+            self._isMissing = true;
+            log::warn #("World3D", f"${self.name.file()} follows a node its scene does not have:", self._target);
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the glyph of a world, four zones side by side
+     * */
+    pub over editorIcon(self)-> (NodeIcon)? {
+        NodeIcon::world()?
+    }
+}
+
+/**
+ * The properties of the worlds, and what tells their zones apart
+ * */
+pub mod World3D {
+
+    /**
+     * The group of the properties of a world, its section of the inspector
+     * */
+    pub def GROUP = "World";
+
+    /**
+     * @returns: the schema of the worlds: the node they follow, the margin and the memory of their zones
+     * */
+    pub fn schema()-> &NodeSchema {
+        copy NodeSchema(
+            "world",
+            groups-> copy [PropertyGroup(name-> GROUP)],
+            properties-> copy [
+                copy Property!{&World3D, Uuid} (
+                    "target",
+                    Uuid::nil(),
+                    |dmut w| => w.target,
+                    set-> (|dmut w, v| => { w.target = v; })?,
+                    label-> "Follows",
+                    group-> GROUP,
+                ),
+                copy Property!{&World3D, f32} (
+                    "margin",
+                    4.0f,
+                    |dmut w| => w.margin,
+                    set-> (|dmut w, v| => { w.margin = v; })?,
+                    label-> "Leaves a zone after",
+                    group-> GROUP,
+                    range-> NumberRange(min-> 0.0f, max-> 1000.0f, step-> 0.5f, decimals-> 1u32),
+                ),
+                copy Property!{&World3D, u32} (
+                    "budget",
+                    0u32,
+                    |dmut w| => w.budget,
+                    set-> (|dmut w, v| => { w.budget = v; })?,
+                    label-> "Keeps zones under (MB)",
+                    group-> GROUP,
+                    range-> NumberRange(min-> 0.0f, max-> 65536.0f, step-> 64.0f, decimals-> 0u32),
+                ),
+            ],
+        )
+    }
+
+    /**
+     * Find the zones under a node, not looking under them
+     * */
+    pub fn zonesUnder(dmut node: &Node, ref dmut zones: [&Zone3D]) {
+        for dmut c in alias node:.getChildrenInOrder() {
+            if let dmut z: &Zone3D = alias c {
+                zones ~= [alias z];
+            } else {
+                World3D::zonesUnder(alias c, ref zones);
+            }
+        }
+    }
+
+    /**
+     * @returns: the place of a node in the world
+     * */
+    pub fn placeOf(node: &Node3D)-> vec3 {
+        (node.transformation * makeVec4(0.0f, 0.0f, 0.0f, 1.0f)).xyz
+    }
+
+    /**
+     * @returns: true iif a zone the node followed is in names a zone as one next to it
+     * */
+    pub fn isNextToOccupied(zone: &Zone3D, zones: [&Zone3D])-> bool {
+        if zone.scene.len == 0us { return false; }
+        for z in zones if z.occupied && zone.scene in z.neighbours { return true; }
+        false
+    }
+
+    /**
+     * @returns: the zone the closest to a place, none without a zone
+     * */
+    pub fn closest(dmut zones: [&Zone3D], place: vec3)-> dmut (&Zone3D)? {
+        let dmut res = alias World3D::sorted(alias zones, place);
+        if res.len == 0us { none } else { (alias res[0])? }
+    }
+
+    /**
+     * @returns: zones by how far they are from a place, the closest first
+     * */
+    pub fn sorted(dmut zones: [&Zone3D], place: vec3)-> dmut [&Zone3D] {
+        let dmut res: [&Zone3D] = [];
+        for dmut z in alias zones {
+            let far    = z.distanceTo(place);
+            let mut at = res.len;
+            for i in 0us .. res.len {
+                if res[i].distanceTo(place) > far {
+                    at = i;
+                    break;
+                }
+            }
+
+            let dmut next: [&Zone3D] = [];
+            for i in 0us .. at { next ~= [alias res[i]]; }
+            next ~= [alias z];
+            for i in at .. res.len { next ~= [alias res[i]]; }
+            res = alias next;
+        }
+
+        alias res
+    }
+}
