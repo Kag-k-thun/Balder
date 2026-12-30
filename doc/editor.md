@@ -19,6 +19,7 @@ target/bin/balder-editor --project path/to/game                # the editor, on 
 target/bin/balder-editor --project path/to/game --scene res:/scenes/level.scene
 target/bin/balder-editor --engine-dir path/to/balder           # run from elsewhere than the engine's directory
 target/bin/balder-editor --project path/to/game --export path/to/folder  # export the game, without a window
+target/bin/balder-editor --project path/to/game --bake-navigation  # bake its navigation meshes (doc/navigation.md)
 ```
 
 | Directory | Holds |
