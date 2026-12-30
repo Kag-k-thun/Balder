@@ -94,8 +94,8 @@ layout (std430, set = 0, binding = 7) readonly buffer Materials {
     Material materials [];
 };
 
-// The bit of the material word set when the object is outlined, the other bits holding its material
-const uint OUTLINED = 0x80000000u;
+// The bits of the material word set when the object is outlined, and dimmed, the other bits holding its material
+const uint OBJECT_FLAGS = 0xC0000000u;
 
 #ifdef BALDER_DEBUG
 // The first debug view of a channel of the materials (see DebugView), shaded by the composition from the materials
@@ -451,7 +451,7 @@ vec3 debugColor () {
 void main() {
     crossFade ();
 
-    Material mat = materials [inMaterial & ~OUTLINED];
+    Material mat = materials [inMaterial & ~OBJECT_FLAGS];
     vec2 uv = inUV * mat.tiling + mat.offset;
 
     uvAcross = dFdx (uv);
