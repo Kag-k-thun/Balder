@@ -1,0 +1,241 @@
+in plugins;
+
+use balder::core::error;
+use balder::game::{class_library, game_library, plugin, plugin_problem, project};
+use balder::utils::{log, path};
+
+use std::fs;
+use std::algorithm::sorting;
+
+/**
+ * The plugins of a project (the table [plugins] of its project.toml, see Plugin), their libraries loaded in the program
+ * before the one of the game, which may use their classes, and closed after it
+ * @info:
+ * A plugin that cannot be loaded is left out and told by its name, the others and the game going on without it: the nodes of
+ * its classes are kept in the scene files as unknown ones. A game whose library uses one left out does not load.
+ * ```
+ * for p in Plugins::load(project) { log::error #("Game", f"Plugin ${p.plugin}: ${p.message}"); }
+ * GameLibrary::load(GameLibrary::ofProject(project.directory));
+ * // …
+ * Plugins::unload();
+ * ```
+ * */
+pub mod Plugins {
+
+    /**
+     * Load the libraries of the plugins of a project, those loaded before closed first, with the library of the game using
+     * them
+     * @returns: why the plugins left out are, and the classes refused, logged too
+     * */
+    pub fn load(project: &Project)-> [PluginProblem] {
+        Plugins::unload();
+
+        let (found, missing)   = Plugins::of_(project);
+        let (ordered, unmet)   = Plugins::ordered(found);
+        let mut problems       = missing ~ unmet;
+        let mut loaded: [[c8]] = [];
+        let mut compiler: [c8] = "";
+        {
+            compiler = Plugin::compilerOf(getEnginePath().toStr());
+        } catch {
+            _: &BalderError => {}
+        }
+
+        for p in ordered {
+            {
+                for n in p.needs if n !in loaded {
+                    throw copy BalderError(f"it needs the plugin ${n}, which is not loaded");
+                }
+
+                if !p.hasLibrary {
+                    loaded ~= [p.name];
+                    continue;
+                }
+
+                let own = Plugin::compilerOf(p.directory);
+                if own.len != 0us && compiler.len != 0us && own != compiler {
+                    throw copy BalderError(f"it is built by the compiler ${own}, the engine by ${compiler}");
+                }
+
+                let dmut library = alias ClassLibrary::open(p.library(), "its library", global-> true);
+                __LIBRARIES__ ~= [alias library];
+                loaded ~= [p.name];
+                for c in library:.refuse(&p.accepts) {
+                    problems ~= [
+                        PluginProblem(
+                            plugin-> p.name,
+                            message-> f"its class '${c}' is refused: the classes of a plugin are named after it, '${p.name}-…'",
+                        ),
+                    ];
+                }
+            } catch {
+                err: &BalderError => {
+                    problems ~= [PluginProblem(plugin-> p.name, message-> err.msg)];
+                }
+            }
+        }
+
+        for p in problems {
+            let told = f"The plugin ${p.plugin}: ${p.message}";
+            log::error #("Game", told);
+        }
+
+        problems
+    }
+
+    /**
+     * Close the library of the game, then those of the plugins, the last loaded first; nothing when none is loaded
+     * */
+    pub fn unload() {
+        GameLibrary::unload();
+
+        let dmut libraries = alias __LIBRARIES__;
+        __LIBRARIES__ = [];
+        for i in 0us .. libraries.len {
+            libraries[$ - 1us - i]:.close();
+        }
+    }
+
+    /**
+     * @returns: the libraries of the plugins loaded, in the order they were
+     * */
+    pub fn loaded()-> [&ClassLibrary] {
+        __LIBRARIES__
+    }
+
+    /**
+     * @returns: the plugins coming with the engine, those of its plugins/ directory, in the order of their names; one that
+     * cannot be read is left out, logged
+     * */
+    pub fn available()-> [&Plugin] {
+        let dmut res: [&Plugin] = [];
+        let directory           = getEnginePath().push(Project::PLUGINS);
+        if !isDir(directory) { return res; }
+
+        {
+            for e in readDir(directory) if isFile(e.path.push(Plugin::FILE)) {
+                {
+                    res ~= [copy Plugin(e.path.toStr())];
+                } catch {
+                    err: &BalderError => {
+                        log::warn #("Game", err.msg);
+                    }
+                }
+            }
+        } catch {
+            err: &FsError => {
+                log::warn #("Game", f"The plugins of ${directory.toStr()} are not read: ${err.msg}");
+            }
+        }
+
+        sort(alias res, |x, y| => { x.name < y.name });
+        res
+    }
+
+    /**
+     * @returns: a plugin after those it needs, each once, those that are not among some plugins left out
+     * @params:
+     *    - plugin: the plugin
+     *    - among: the plugins those it needs are looked for in
+     * */
+    pub fn withNeeds(plugin: &Plugin, among: [&Plugin])-> [&Plugin] {
+        let mut wanted: [&Plugin] = copy [plugin];
+        let mut next              = 0us;
+        while next < wanted.len {
+            for n in wanted[next].needs {
+                let known = copy [w.name for w in wanted];
+                if n !in known {
+                    for a in among if a.name == n { wanted ~= [a]; }
+                }
+            }
+
+            next += 1us;
+        }
+
+        // one needing another the engine does not have is still wanted: loading it tells what is missing
+        let ordered = Plugins::ordered(wanted)._0;
+        if ordered.len == wanted.len { ordered } else { wanted }
+    }
+
+    /**
+     * @returns: the plugins of a project whose plugin.toml can be read, in the order of their names, and why the others
+     * cannot
+     * */
+    pub fn of_(project: &Project)-> ([&Plugin], [PluginProblem]) {
+        let mut found: [&Plugin]          = [];
+        let mut problems: [PluginProblem] = [];
+        for listed in project.plugins {
+            let (name, directory) = listed;
+            {
+                let p = copy Plugin(directory);
+                if p.name != name {
+                    throw copy BalderError(f"the plugin of ${directory} is named ${p.name}: list it by this name");
+                }
+
+                found ~= [p];
+            } catch {
+                err: &BalderError => {
+                    problems ~= [PluginProblem(plugin-> name, message-> err.msg)];
+                }
+            }
+        }
+
+        (found, problems)
+    }
+
+    /**
+     * @returns: plugins in the order they are loaded, each after those it needs, and why the others cannot be: one it needs
+     * is not among them, or needs it in turn
+     * */
+    pub fn ordered(plugins: [&Plugin])-> ([&Plugin], [PluginProblem]) {
+        let mut res: [&Plugin]  = [];
+        let mut names: [[c8]]   = [];
+        let mut left: [&Plugin] = plugins;
+        let mut moved           = true;
+        while moved {
+            let mut kept: [&Plugin] = [];
+            moved = false;
+            for p in left {
+                if missingOf(p, names).len == 0us {
+                    res ~= [p];
+                    names ~= [p.name];
+                    moved = true;
+                } else {
+                    kept ~= [p];
+                }
+            }
+
+            left = kept;
+        }
+
+        let all                           = copy [p.name for p in plugins];
+        let mut problems: [PluginProblem] = [];
+        for p in left {
+            let absent = missingOf(p, all);
+            problems ~= [
+                PluginProblem(
+                    plugin-> p.name,
+                    message-> if absent.len != 0us {
+                        f"it needs the plugin ${absent[0]}, which the project does not have"
+                    } else {
+                        f"it needs the plugin ${missingOf(p, names)[0]}, which cannot be loaded before it"
+                    },
+                ),
+            ];
+        }
+
+        (res, problems)
+    }
+}
+
+/**
+ * @returns: the plugins a plugin needs that are not among some names
+ * */
+fn missingOf(plugin: &Plugin, names: [[c8]])-> [[c8]] {
+    copy [n for n in plugin.needs if n !in names]
+}
+
+/**
+ * The libraries of the plugins loaded, in the order they were
+ * */
+lazy dmut __LIBRARIES__: [&ClassLibrary] = [];
