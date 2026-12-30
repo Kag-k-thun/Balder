@@ -10,6 +10,8 @@ other actors, and the game builds them and makes their connections.
 This page walks through a door opened by a lever; `doc/editor.md` tells the editor and the scene files. The logic of a
 node can also be drawn as a graph rather than written, see *The logic of a node* in `doc/blueprints.md`.
 
+Actors shared by several games go in a plugin, see `doc/plugins.md`.
+
 ## 1. A project
 
 Create the project in the project manager of the editor (*New project…*): `My Game` gives the folder `my_game`, and

@@ -54,6 +54,9 @@ user-folder = "my-game"           # the folder of the saves and the settings of 
 [scenes]
 main = "res:/scenes/main.scene"
 
+[plugins]                         # the directories of the plugins, by their names (see doc/plugins.md)
+terrain = "engine"
+
 [window]                          # the tables BalderConfig reads: [window], [vulkan], [timer], [shadow], [physics]
 name = "My game"
 width = {relative = 0.8, min = 1280}
@@ -266,6 +269,7 @@ export/my_game/
     my_game                  # balder-runtime, renamed after the game; finds the rest next to it
     project.toml             # the one of the project, naming the library: library = "lib/libmy_game.so"
     lib/libmy_game.so        # the release build of the library of the game
+    plugins/terrain/…        # a plugin of the project: its library and its files (see doc/plugins.md)
     res/…                    # the files of the project the scenes name, and the [export] includes
     engine/res/…             # the files of the engine the runtime reads, and the shaders compiled for release
 ```
@@ -285,7 +289,7 @@ the last folder written staying; a build cancelled leaves the library loaded as 
 ## The runtime
 
 `balder-runtime` (the target `runtime` of `gyllir.toml`, `runtime/`, linked with its symbols exported as the editor is)
-plays a game: it reads its `project.toml`, installs it, loads the library of the game (`GameLibrary::ofProject`: the
+plays a game: it reads its `project.toml`, installs it, loads its plugins (`Plugins`, see `doc/plugins.md`), then the library of the game (`GameLibrary::ofProject`: the
 `library` the file names, else the shared target of its `gyllir.toml`), opens its window and plays its main scene in a
 Scene3D filling it (`engine:/config/game.gui`) at the resolution of `[render]`, its active camera, or its first camera,
 drawing it (`GameActivity`). The scenes the game asks for (`changeScene`, `addScene`, `removeScene`) are read in
