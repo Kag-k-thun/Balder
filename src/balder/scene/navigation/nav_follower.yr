@@ -1,0 +1,178 @@
+in nav_follower;
+
+use balder::math::vector;
+use balder::scene::navigation::{nav_graph, nav_path};
+
+use std::algorithm::comparison;
+
+/**
+ * How a path is followed
+ * */
+@data
+pub record NavFollowing {
+
+    // How far of its end the follower stops, and over how much more it slows down before, in metres
+    let mut stop: f32 = 0.1f;
+    let mut slow: f32 = 0.0f;
+
+    // How close a corner is passed, and how far of the path the follower is before another one is looked for, in metres
+    let mut corner: f32 = 0.2f;
+    let mut stray: f32  = 1.5f;
+
+    // The time between two searches while the target moves, and while no path goes to it, which costs more, in seconds
+    let mut again: f32 = 0.4f;
+    let mut retry: f32 = 2.0f;
+
+    // How far the target goes from the end of the path before another one is looked for, in metres
+    let mut moved: f32 = 0.5f;
+}
+
+/**
+ * Who walks to a target that may move, along the paths of a scene: it tells the way to go at each tick, and looks for another
+ * path when the target moved, when it was pushed off its path, or when the ground changed, a zone being loaded or released
+ * @info: it moves nothing, the game giving the way a speed and moving its character by it, through its controller. The points
+ * are those of the ground: the feet of a character, not the centre of its capsule
+ * @example:
+ * ```
+ * let way = self._follower:.steer(scene:.navigation(), feet, target, seconds);
+ * velocity = self:.moveAndSlide(makeVec3(way.x * speed, fall, way.z * speed), delta);
+ * ```
+ * */
+pub class NavFollower {
+
+    // How the path is followed
+    pub let mut settings: NavFollowing;
+
+    // The path followed, the corner walked to, and where the target was when it was looked for
+    let mut _path: NavPath = NavPath();
+    let mut _next: usize   = 1us;
+    let mut _asked: vec3   = vec3();
+
+    // The time left before another path may be looked for, and the version of the ground of the one followed
+    let mut _wait: f32    = 0.0f;
+    let mut _version: u32 = 0u32;
+
+    // True once the end of the path is reached
+    let mut _arrived: bool = false;
+
+    pub self (settings: NavFollowing = NavFollowing())
+        with settings = settings
+    {}
+
+    /**
+     * @returns: the path followed, empty before one is found
+     * */
+    @field
+    pub fn path(self)-> NavPath {
+        self._path
+    }
+
+    /**
+     * @returns: true iif the last step found the follower at the end of its path: at the target when the path is whole, else as
+     * close to it as the ground goes
+     * */
+    @field
+    pub fn arrived(self)-> bool {
+        self._arrived
+    }
+
+    /**
+     * Forget the path, another one looked for at the next step
+     * */
+    pub fn forget(mut self) {
+        self._path = NavPath();
+        self._next = 1us;
+        self._wait = 0.0f;
+        self._arrived = false;
+    }
+
+    /**
+     * Go on along the path to a target
+     * @params:
+     *    - graph: the ground
+     *    - from: where the follower stands
+     *    - to: where it goes
+     *    - seconds: the time since the last step
+     * @returns: the way to go, level, of a length of 1, less while it slows down to its end, null once it arrived or without
+     * a ground to walk
+     * */
+    pub fn steer(mut self, graph: &NavGraph, from: vec3, to: vec3, seconds: f32)-> vec3 {
+        self._wait -= seconds;
+        if self.isStale(graph, from, to) { self:.search(graph, from, to); }
+
+        let points = self._path.points;
+        self._arrived = false;
+        if points.len == 0us { return vec3(); }
+
+        while self._next + 1us < points.len && self.isPast(from) { self._next += 1us; }
+        if self._next >= points.len {
+            self._arrived = true;
+            return vec3();
+        }
+
+        let gap  = level(points[self._next] - from);
+        let far  = gap.length();
+        let last = self._next + 1us == points.len;
+        if last && far <= self.settings.stop {
+            self._arrived = true;
+            return vec3();
+        }
+
+        if far < 1.0e-4f { return vec3(); }
+        let left = far - self.settings.stop;
+        let pace = if last && left < self.settings.slow { left / self.settings.slow } else { 1.0f };
+        gap * (pace / far)
+    }
+
+    /**
+     * @returns: true iif another path is to be looked for: at once when the ground changed, else no more often than the
+     * settings tell
+     * */
+    fn isStale(self, graph: &NavGraph, from: vec3, to: vec3)-> bool {
+        if graph.version != self._version { return true; }
+        if self._wait > 0.0f { return false; }
+        if self._path.points.len == 0us || !self._path.whole { return true; }
+        (to - self._asked).length() > self.settings.moved || self.offPath(from) > self.settings.stray
+    }
+
+    fn search(mut self, graph: &NavGraph, from: vec3, to: vec3) {
+        self._path = graph.findPath(from, to);
+        self._next = 1us;
+        self._asked = to;
+        self._version = graph.version;
+        self._wait = if self._path.whole { self.settings.again } else { self.settings.retry };
+    }
+
+    /**
+     * @returns: true iif the corner walked to is reached, or was passed by, the next one to be walked to
+     * */
+    fn isPast(self, from: vec3)-> bool {
+        let corner = self._path.points[self._next];
+        let gap    = level(corner - from);
+        if gap.length() <= self.settings.corner { return true; }
+
+        let along = level(corner - self._path.points[self._next - 1us]);
+        gap.length() <= self.settings.stray && gap.dot(along) <= 0.0f
+    }
+
+    /**
+     * @returns: how far of the part of the path walked a point is, seen from above
+     * */
+    fn offPath(self, from: vec3)-> f32 {
+        let points = self._path.points;
+        if self._next >= points.len { return level(points[$ - 1us] - from).length(); }
+
+        let a = points[self._next - 1us];
+        let along = level(points[self._next] - a), gap = level(from - a);
+        let far = along.dot(along);
+        let t   = if far > 1.0e-8f { comparison::clamp(gap.dot(along) / far, 0.0f, 1.0f) } else { 0.0f };
+        (gap - along * t).length()
+    }
+}
+
+/**
+ * @returns: a way without its height
+ * */
+fn level(v: vec3)-> vec3 {
+    makeVec3(v.x, 0.0f, v.z)
+}

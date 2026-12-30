@@ -62,8 +62,24 @@ A `NavPath` holds the corners of the way, the start and the end included, on the
 corners. A path to a place that cannot be reached looks at the whole ground reached before it is told: ask for it now and then,
 not at each tick.
 
+## Following a path
+
+A `NavFollower` tells a character which way to go at each tick to reach a target that may move. It moves nothing: the game gives
+the way a speed, and moves its character through its controller, which keeps it out of what the mesh does not know.
+
+```
+let feet = self.position - makeVec3(0.0f, self.shape.height / 2.0f, 0.0f);
+let way  = self._follower:.steer(scene:.navigation(), feet, target, seconds);
+self._fall = self:.moveAndSlide(makeVec3(way.x * speed, self._fall, way.z * speed), delta).y;
+```
+
+It looks for another path when the target moved, when it was pushed off its path, and at once when the ground changed, a zone
+being loaded or released; `NavFollowing` tells how often, how close it stops (`stop`) and over how much it slows down (`slow`).
+Without a whole path it goes as close to the target as the ground does, and tries again every `retry` seconds.
+
 ## Not done yet
 
 - the links jumped or climbed, and the areas costing more than others;
 - the paths found on another thread;
+- the followers avoiding each other: only their colliders keep them apart;
 - the bodies that move: a door closed does not cut a path.
