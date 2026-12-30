@@ -1,7 +1,8 @@
 in scene_building;
 
 use balder::core::error;
-use balder::core::application::signal;
+use balder::core::application::{refcount, signal};
+use balder::core::shader::texture;
 use balder::scene::_;
 use balder::scene::actors::wiring;
 use balder::scene::asset::{assets, material_asset};
@@ -16,10 +17,19 @@ use balder::utils::log;
 use std::uuid;
 
 /**
- * The building of a scene read, one node under its root after the other, in place of the nodes of the scene played or beside
- * them
- * @info: a scene added is built while the game goes on: its actors come last and together, so that they tick once the
- * scene is whole
+ * A node to build, and the one it is built under
+ * */
+@data
+record PendingNode {
+    pub let node: NodeDescription;
+    pub let dmut parent: &Node;
+}
+
+/**
+ * The building of a scene read, its images given to the GPU then its nodes built, one after the other, in place of the nodes
+ * of the scene played or beside them
+ * @info: a scene added is built while the game goes on, over as many updates as it takes: nothing ticks in it until it is
+ * whole (see Scene::sleep)
  * */
 pub class SceneBuilding {
 
@@ -35,13 +45,17 @@ pub class SceneBuilding {
     // The node the nodes are built under
     let dmut _under: &Node;
 
-    // The nodes left to build one by one, then those built together at the end
-    let mut _nodes: [NodeDescription] = [];
-    let mut _last: [NodeDescription]  = [];
+    // The images left to give to the GPU, then those given, held until the nodes drawing them are there
+    let mut _images: [([c8], bool)]            = [];
+    let dmut _textures: [&RefCount!{&Texture}] = [];
 
-    // The nodes built, connected once they all are, and the number of those there were to build
+    // The nodes left to build, the next one last
+    let dmut _pending: [PendingNode] = [];
+
+    // The nodes built under the one of the scene, connected once they all are, and the number of steps made and left
     let dmut _built: [&Node3D] = [];
     let mut _done: usize       = 0us;
+    let mut _left: usize       = 0us;
     let mut _finished: bool    = false;
 
     /**
@@ -53,12 +67,20 @@ pub class SceneBuilding {
      *    - name: the name of the scene read in the project
      *    - description: what was read
      *    - added: true for a scene added to the one played
+     *    - images: the images its nodes draw that the window does not hold (see SceneLoading::images)
      * */
-    pub self (dmut scene: &Scene, name: [c8], description: &SceneDescription, added: bool)
+    pub self (
+        dmut scene: &Scene,
+        name: [c8],
+        description: &SceneDescription,
+        added: bool,
+        images: [([c8], bool)] = [],
+    )
         with _scene = alias scene
         , name = name
         , added = added
         , _under = alias scene:.getRootNode()
+        , _images = images
     {
         // a material the cache holds may be the one of a document opened in the editor
         for m in description.materials {
@@ -67,28 +89,26 @@ pub class SceneBuilding {
 
         if added {
             self._under = copy Empty3D(name, alias scene:.getRootNode());
-            for n in description.nodes {
-                if SceneBuilding::holdsActor(n) {
-                    self._last ~= [SceneBuilding::unwatched(n)];
-                } else {
-                    self._nodes ~= [SceneBuilding::unwatched(n)];
-                }
-            }
-
+            scene:.sleep(alias self._under);
+            self:.push(copy [SceneBuilding::unwatched(n) for n in description.nodes], alias self._under);
+            self._left = SceneBuilding::countOf(description.nodes) + images.len;
             return;
         }
 
         SceneBuilding::drop(alias scene, persistent-> false);
-        let dmut root = alias scene:.getRootNode();
+        let dmut root                   = alias scene:.getRootNode();
+        let mut news: [NodeDescription] = [];
         for n in description.nodes {
             if let Ok(dmut k: &Node3D) = alias root:.getChilds()[n.name] {
                 SceneBuilding::keep(alias k, n);
                 self._built ~= [alias k];
-                self._done += 1us;
             } else {
-                self._nodes ~= [n];
+                news ~= [n];
             }
         }
+
+        self:.push(news, alias root);
+        self._left = SceneBuilding::countOf(news) + images.len;
     }
 
     /**
@@ -100,30 +120,40 @@ pub class SceneBuilding {
     }
 
     /**
-     * @returns: the part of the nodes built, from 0 to 1
+     * @returns: the part of the steps made, from 0 to 1
      * */
     @field
     pub fn progress(self)-> f32 {
-        let all = self._done + self._nodes.len + self._last.len;
+        let all = self._done + self._left;
         if all == 0us { 1.0f } else { cast!f32(cast!u32(self._done)) / cast!f32(cast!u32(all)) }
     }
 
     /**
-     * Build the next node, or the last ones, then connect the signals of the nodes and choose a camera
+     * Give the next image to the GPU, or build the next node; once they all are, connect the signals of the nodes and choose
+     * a camera
      * @throws:
      *    - &BalderError: if a node cannot be built
      * */
     pub fn next(mut self)
         throws BalderError
     {
-        if self._nodes.len != 0us {
-            self:.build(self._nodes[0]);
-            self._nodes = self._nodes[1us .. $];
+        if self._images.len != 0us {
+            let image = self._images[0];
+            self._images = self._images[1us .. $];
+            self:.stepped(1us);
+            self:.upload(image._0, image._1);
             return;
         }
 
-        for n in self._last { self:.build(n); }
-        self._last = [];
+        if self._pending.len != 0us {
+            let dmut p = alias self._pending[$ - 1us];
+            self._pending = alias self._pending[0us .. $ - 1us];
+            self:.build(p.node, alias p.parent);
+            return;
+        }
+
+        self:.releaseImages();
+        if self.added { self._scene:.wake(self._under); }
         for e in connectActors(
             alias self._built,
             alias self._scene:.getRootNode(),
@@ -144,13 +174,62 @@ pub class SceneBuilding {
     }
 
     /**
-     * Build a node with those under it
+     * Give up what is not built, the nodes built staying
      * */
-    fn build(mut self, n: NodeDescription)
+    pub fn giveUp(mut self) {
+        self:.releaseImages();
+        self._pending = [];
+        if self.added { self._scene:.wake(self._under); }
+    }
+
+    /**
+     * Build a node, those under it being the next ones, or built with it when it needs them
+     * */
+    fn build(mut self, n: NodeDescription, dmut parent: &Node)
         throws BalderError
     {
-        self._built ~= [alias n.build(alias self._under)];
-        self._done += 1us;
+        let whole     = n.needsChildren;
+        let dmut node = if whole { n.build(alias parent) } else { n.buildAlone(alias parent) };
+        if parent.uid == self._under.uid { self._built ~= [alias node]; }
+
+        self:.stepped(if whole { SceneBuilding::countOf(copy [n]) } else { 1us });
+        if !whole { self:.push(n.children, alias node); }
+    }
+
+    /**
+     * Give an image to the GPU, one that cannot be read being told by the material drawing it
+     * */
+    fn upload(mut self, path: [c8], linear: bool) {
+        {
+            let dmut t = self._scene:.getWindow():.loadResource!{&Texture2D} (path, linear);
+            self._textures ~= [alias t];
+        } catch {
+            _: &BalderError => {}
+        }
+    }
+
+    /**
+     * Let the images go, those the nodes draw being held by their materials
+     * */
+    fn releaseImages(mut self) {
+        for dmut t in alias self._textures { t:.dispose(); }
+        self._textures = [];
+        self._images = [];
+    }
+
+    /**
+     * Put nodes before those left to build, in their order
+     * */
+    fn push(mut self, nodes: [NodeDescription], dmut parent: &Node) {
+        for i in 0us .. nodes.len { self._pending ~= [PendingNode(node-> nodes[$ - 1us - i], parent-> alias parent)]; }
+    }
+
+    /**
+     * Count steps made
+     * */
+    fn stepped(mut self, count: usize) {
+        self._done += count;
+        self._left = if self._left > count { self._left - count } else { 0us };
     }
 }
 
@@ -249,12 +328,12 @@ pub mod SceneBuilding {
     }
 
     /**
-     * @returns: true iif a node, or a node under it, is an actor
+     * @returns: the number of nodes, those under them included
      * */
-    fn holdsActor(n: NodeDescription)-> bool {
-        if n.kind == NodeKind::ACTOR { return true; }
-        for c in n.children if SceneBuilding::holdsActor(c) { return true; }
-        false
+    pub fn countOf(nodes: [NodeDescription])-> usize {
+        let mut res = nodes.len;
+        for n in nodes { res += SceneBuilding::countOf(n.children); }
+        res
     }
 
     /**
