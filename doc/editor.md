@@ -599,6 +599,9 @@ played, back once it is stopped.
   selected alone, a white square on each face drags the face along its normal, the opposite face staying where it is (a
   sphere and the sides of a capsule growing about their centre). A *sensor* (`Sensor3D`) is a volume telling the bodies it
   meets (see *Animated characters*), no part of a compound and not turned into a body.
+- **Worlds**: a *world* (`World3D`) loads and releases its *zones* (`Zone3D`), scenes of the project, around a node while the
+  scene is played (see *Worlds and zones* in `doc/actors.md`). *Add ▸ World ▸ Zone* puts a zone under the world selected, or the one
+  of the zone selected; it is sized as a volume, and the nodes put under it are its stand-in.
 - **Physics bodies**: a *body* (`PhysicsBody3D`) is the parent of what it moves, the meshes under it drawing it: its
   collider is a box, a sphere, a capsule, a cylinder or a plane of its sizes, the hulls or the triangles of the model
   under it, or the compound of the volumes under it, each placed where it is (`PhysicsBody3D::reshape`, the shape

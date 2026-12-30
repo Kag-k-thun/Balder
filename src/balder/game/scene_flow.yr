@@ -2,10 +2,12 @@ in scene_flow;
 
 use balder::core::error;
 use balder::core::application::window;
+use balder::core::shader::texture;
 use balder::game::{project, requests, scene_loading, user_files};
 use balder::game::saves::{save_slots, saved_game, scene_states};
-use balder::game::scene_flow::{flow_step, scene_building};
+use balder::game::scene_flow::{flow_step, scene_building, scene_removal, zone_streaming};
 use balder::interface::widget::range::progress;
+use balder::math::vector;
 use balder::scene;
 use balder::scene::description;
 use balder::scene::description::node_description;
@@ -17,6 +19,9 @@ use std::time;
 
 pub mod ::flow_step;
 pub mod ::scene_building;
+pub mod ::scene_removal;
+pub mod ::zone_plan;
+pub mod ::zone_streaming;
 
 /**
  * The scenes a game plays, one after the other: what the game asks for (changeScene, addScene, removeScene) made by the
@@ -31,6 +36,11 @@ pub mod ::scene_building;
  * nodes are built at once.
  *
  * The nodes under the root of the scene marked persistent stay (see SceneBuilding::keep).
+ *
+ * The zones of the worlds of the scene are added and removed around the nodes they follow (see World3D, ZoneStreaming), the
+ * stand-in of a zone leaving as its nodes are there. The scenes added are built and removed a few nodes at each update, the
+ * game going on; it waits when the node followed is in a zone whose nodes are not all there, the loading screen staying
+ * until then when the scene was just loaded.
  *
  * What the actors mark as saved is kept as a scene is left, and given back as it is entered again (see SceneStates); a game
  * saved holds it for every scene, and a game loaded enters the scene it was saved in (see saveGame, loadGame).
@@ -60,8 +70,14 @@ pub class SceneFlow {
     let dmut _waiting: [&SceneLoading]   = [];
     let dmut _abandoned: [&SceneLoading] = [];
 
-    // The building of the scene read
+    // The building of the scene read, its reading holding the images it takes, and the scenes being removed
     let dmut _building: (&SceneBuilding)? = none;
+    let dmut _built: (&SceneLoading)?     = none;
+    let dmut _removing: [&SceneRemoval]   = [];
+
+    // The zones of the worlds, and true while the game waits for one
+    let dmut _zones: &ZoneStreaming = copy ZoneStreaming();
+    let mut _late: bool             = false;
 
     // The loading screen, while it is drawn
     let dmut _screen: (&HudLayer)? = none;
@@ -176,7 +192,17 @@ pub class SceneFlow {
     }
 
     /**
-     * Remove a scene added, or stop loading it (see removeScene)
+     * Read a scene waiting before the others, the node followed being in its zone already
+     * */
+    fn hurry(mut self, name: [c8]) {
+        let dmut order: [&SceneLoading] = [];
+        for dmut w in alias self._waiting if w.added && w.name == name { order ~= [alias w]; }
+        for dmut w in alias self._waiting if !w.added || w.name != name { order ~= [alias w]; }
+        self._waiting = alias order;
+    }
+
+    /**
+     * Remove a scene added, its nodes leaving a few at each update, or stop loading it (see removeScene)
      * */
     pub fn remove(mut self, name: [c8]) {
         if name !in self._parts { return; }
@@ -187,14 +213,18 @@ pub class SceneFlow {
         self._waiting = alias waiting;
 
         if let Ok(dmut l) = alias self._loading && (l.added && l.name == name) { self:.abandon(); }
-        if let Ok(b) = self._building && (b.added && b.name == name) { self._building = none; }
+        if let Ok(dmut b) = alias self._building && (b.added && b.name == name) {
+            b:.giveUp();
+            self:.endBuilding();
+        }
+
+        self._zones:.released(name);
 
         let dmut root = alias self._scene:.getRootNode();
         if let Ok(dmut n) = alias root:.getChilds()[name] {
             self._states:.leave(alias root, name);
-            self._window:.lockFrame();
-            n:.dispose();
-            self._window:.unlockFrame();
+            self:.showStandIn(name, true);
+            self._removing ~= [copy SceneRemoval(alias self._scene, alias n)];
         }
     }
 
@@ -206,7 +236,7 @@ pub class SceneFlow {
     pub fn update(mut self)-> FlowStep {
         let dmut left: [&SceneLoading] = [];
         for dmut a in alias self._abandoned {
-            if a:.isFinished() { a:.join(); } else { left ~= [alias a]; }
+            if a:.isFinished() { self:.leaveBehind(alias a); } else { left ~= [alias a]; }
         }
 
         self._abandoned = alias left;
@@ -230,8 +260,9 @@ pub class SceneFlow {
             if r._1 { known = self:.add(r._0) && known; } else { self:.remove(r._0); }
         }
 
-        if !known || !self:.save(now-> false) { return FlowStep::FAILED; }
+        if !known || !self:.save(now-> false) || !self:.stream() { return FlowStep::FAILED; }
         if self._building.hasValue { return self:.build(); }
+        if self._removing.len != 0us { return self:.takeDown(); }
         self:.read()
     }
 
@@ -242,6 +273,7 @@ pub class SceneFlow {
     pub fn close(mut self) {
         self:.cancel();
         self._window:.lockFrame();
+        self:.dropRemovals();
         SceneBuilding::drop(alias self._scene, persistent-> true);
         self._window:.unlockFrame();
     }
@@ -255,7 +287,9 @@ pub class SceneFlow {
         self:.save(now-> true);
         self:.giveUp();
         self:.hideScreen();
-        for dmut a in alias self._abandoned { a:.join(); }
+        self:.wait(false);
+        self:.dropRemovals();
+        for dmut a in alias self._abandoned { self:.leaveBehind(alias a); }
         self._abandoned = [];
     }
 
@@ -292,7 +326,7 @@ pub class SceneFlow {
         }
 
         let mut game = self._states.saved(alias self._scene:.getRootNode());
-        game.added = self._parts;
+        game.added = copy [p for p in self._parts if !self._zones.holds(p)];
         writeUserFile(SaveSlots::fileOf(slot), game.toConfig());
         self._savedAt = Instant::now()?;
         true
@@ -341,7 +375,7 @@ pub class SceneFlow {
      * Read the files of a scene in the background, once those before it are built
      * */
     fn load(mut self, name: [c8], path: [c8], added: bool) {
-        self._waiting ~= [copy SceneLoading(name, path, added)];
+        self._waiting ~= [copy SceneLoading(name, path, added, held-> self._window:.loadedResources!{&Texture2D} ())];
         self:.next();
     }
 
@@ -378,6 +412,8 @@ pub class SceneFlow {
         if !l.added {
             self._parts = copy [w.name for w in self._waiting];
             self:.leaveScenes();
+            self:.dropRemovals();
+            self._zones:.clear();
         }
 
         self._described = description.nodes;
@@ -388,9 +424,11 @@ pub class SceneFlow {
             l.name,
             copy SceneDescription(nodes, materials-> description.materials),
             l.added,
+            images-> l:.images(),
         );
         self._window:.unlockFrame();
         self._building = (alias b)?;
+        self._built = (alias l)?;
         self:.build()
     }
 
@@ -401,17 +439,19 @@ pub class SceneFlow {
     fn build(mut self)-> FlowStep {
         let dmut b = if let Ok(dmut b) = alias self._building { alias b } else { return FlowStep::IDLE; };
         let sliced = b.added || self._screen.hasValue;
+        let slice  = if self._late { SceneFlow::LATE_SLICE } else { SceneFlow::SLICE };
         let start  = Instant::now();
         self._window:.lockFrame();
         {
             while !b.isFinished {
                 b:.next();
-                if sliced && (Instant::now() - start).allMillis >= SceneFlow::SLICE { break; }
+                if sliced && (Instant::now() - start).allMillis >= slice { break; }
             }
         } catch {
             err: &BalderError => {
+                b:.giveUp();
                 self._window:.unlockFrame();
-                self._building = none;
+                self:.endBuilding();
                 return self:.failed(b.name, b.added, err.msg);
             }
         }
@@ -422,12 +462,18 @@ pub class SceneFlow {
             return FlowStep::LOADING;
         }
 
-        self._building = none;
+        self:.endBuilding();
         self._states:.entered(b.name, self._described, b.added);
-        if !b.added {
+        if b.added {
+            self._zones:.loaded(b.name);
+            self:.showStandIn(b.name, false);
+        } else {
             if let Ok(g) = self._loaded { for a in g.added { self:.add(a); } }
             self._loaded = none;
-            self:.hideScreen();
+
+            // the screen stays until the zones the player is in are there
+            self:.stream();
+            if !self._late { self:.hideScreen(); }
         }
 
         self._message = if b.added { f"Added the scene '${b.name}'" } else { f"Playing the scene '${b.name}'" };
@@ -440,7 +486,13 @@ pub class SceneFlow {
      * */
     fn failed(mut self, name: [c8], added: bool, why: [c8])-> FlowStep {
         self._message = f"The scene '${name}' cannot be loaded: ${why}";
-        if added { self:.remove(name); } else { self:.hideScreen(); }
+        if added {
+            self._zones:.failed(name);
+            self:.remove(name);
+        } else {
+            self:.hideScreen();
+        }
+
         self:.next();
         FlowStep::FAILED
     }
@@ -450,8 +502,11 @@ pub class SceneFlow {
      * */
     fn giveUp(mut self) {
         if let Ok(b) = self._building && b.added { self:.remove(b.name); }
+        for w in self._waiting { self._zones:.released(w.name); }
+        if let Ok(l) = self._loading { self._zones:.released(l.name); }
         self._waiting = [];
-        self._building = none;
+        if let Ok(dmut b) = alias self._building { b:.giveUp(); }
+        self:.endBuilding();
         self:.abandon();
 
         let children = (alias self._scene:.getRootNode()):.getChilds();
@@ -468,6 +523,116 @@ pub class SceneFlow {
         }
 
         self._loading = none;
+    }
+
+    /**
+     * The nodes of the scene read are built, or never will be: the images nobody took are dropped
+     * */
+    fn endBuilding(mut self) {
+        if let Ok(dmut l) = alias self._built { l:.forgetImages(); }
+        self._built = none;
+        self._building = none;
+    }
+
+    /**
+     * Drop a reading given up, once its thread ended
+     * */
+    fn leaveBehind(mut self, dmut reading: &SceneLoading) {
+        reading:.join();
+        reading:.forgetImages();
+    }
+
+    /**
+     * Give up removing nodes a few at a time, those left being dropped with the others
+     * */
+    fn dropRemovals(mut self) {
+        for dmut r in alias self._removing { r:.giveUp(); }
+        self._removing = [];
+    }
+
+    /**
+     * Remove the next nodes of the scenes removed, for a while at each update
+     * */
+    fn takeDown(mut self)-> FlowStep {
+        let start = Instant::now();
+        self._window:.lockFrame();
+        while self._removing.len != 0us {
+            let dmut r = alias self._removing[0];
+            r:.next();
+            if r.isFinished { self._removing = alias self._removing[1us .. $]; }
+            if (Instant::now() - start).allMillis >= SceneFlow::REMOVAL_SLICE { break; }
+        }
+
+        self._window:.unlockFrame();
+        FlowStep::LOADING
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          ZONES          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Load and release the zones of the worlds around the nodes they follow, the game waiting while one of these nodes is in
+     * a zone not there yet
+     * @returns: false when the project does not have the scene of a zone, told by message
+     * */
+    fn stream(mut self)-> bool {
+        if self.isChanging { return true; }
+
+        let dmut worlds = alias self._scene:.worlds();
+        if worlds.len == 0us {
+            self:.wait(false);
+            return true;
+        }
+
+        let used = self._window:.getVulkanDevice():.getMemoryAllocator().getUsedMemory() / (1024us * 1024us);
+        let mut places: [(vec3)?] = [];
+        for dmut w in alias worlds { places ~= [w:.followedPlace()]; }
+
+        let plan    = self._zones:.plan(alias worlds, places, used);
+        let mut res = true;
+        for r in plan.remove { self:.remove(r); }
+        for a in plan.add {
+            if self:.add(a._0) {
+                if a._1 { self:.hurry(a._0); }
+            } else {
+                self._zones:.failed(a._0);
+                res = false;
+            }
+        }
+
+        self:.wait(plan.late && res);
+        res
+    }
+
+    /**
+     * Make the game wait for a zone, or go on
+     * */
+    fn wait(mut self, late: bool) {
+        if late == self._late { return; }
+
+        self._late = late;
+        if late {
+            self._scene.held = true;
+        } else {
+            self:.hideScreen();
+        }
+    }
+
+    /**
+     * Put the stand-in of the zones of a scene in their world, or take it away
+     * */
+    fn showStandIn(mut self, name: [c8], shown: bool) {
+        self._window:.lockFrame();
+        for dmut w in alias self._scene:.worlds() {
+            for dmut z in alias w:.zones() if z.scene == name { z.loaded = !shown; }
+        }
+
+        self._window:.unlockFrame();
     }
 
     /*!
@@ -535,6 +700,16 @@ pub mod SceneFlow {
      * How long an update builds nodes for, in milliseconds, the node started being finished
      * */
     pub def SLICE = 8u64;
+
+    /**
+     * How long an update builds nodes for while the game waits for them, in milliseconds
+     * */
+    pub def LATE_SLICE = 30u64;
+
+    /**
+     * How long an update removes nodes for, in milliseconds
+     * */
+    pub def REMOVAL_SLICE = 3u64;
 
     /**
      * How long two saves are apart at least, in milliseconds
