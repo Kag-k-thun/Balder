@@ -1,7 +1,7 @@
 in game_export;
 
 use balder::core::error;
-use balder::game::{export_report, export_step, game_library, logged_process, project, resource_set, shader_build};
+use balder::game::{export_report, export_step, game_library, logged_process, plugin, plugins, project, resource_set, shader_build};
 use balder::scene::physics::convex_decomposition;
 use balder::utils::{path, toml_file};
 
@@ -17,6 +17,7 @@ use std::{fs, time};
  *     project.toml             # the one of the project, naming the library: library = "lib/libmy_game.so"
  *     lib/libmy_game.so        # the release build of the shared target of the project
  *     res/…                    # the files of the project the scenes name, and the [export] includes
+ *     plugins/terrain/         # each plugin of the project: its plugin.toml, the release build of its library, its files
  *     engine/res/…             # the files of the engine the runtime reads, and the shaders (see ShaderBuild)
  * <output>/my_game-0.1.0-linux-x86_64.tar.gz
  * ```
@@ -96,9 +97,21 @@ pub class GameExport {
     fn export(mut self)-> [c8]
         throws BalderError
     {
-        let directory            = self._project.directory;
-        let (package, _, gyllir) = GameLibrary::sharedTarget(directory);
-        let log                  = GameExport::logOf(directory);
+        let directory   = self._project.directory;
+        let mut package = Project::folderOf(self._project.name);
+        let mut version = "";
+        if GameLibrary::isIn(directory) {
+            let (target, _, gyllir) = GameLibrary::sharedTarget(directory);
+            package = target;
+            version = toml_file::stringOf(
+                gyllir,
+                "version",
+                Path(directory).push("gyllir.toml").toStr(),
+                optional-> true,
+            );
+        }
+
+        let log = GameExport::logOf(directory);
         {
             makeDir(Path(log).parent());
             writeFile(Path(log), f"The export of ${self._project.name}\n");
@@ -130,7 +143,7 @@ pub class GameExport {
         }
 
         {
-            self:.buildLibrary(staging, package, log);
+            self:.buildLibraries(staging, package, log);
             self:.buildRuntime(staging, package, log);
 
             // a config at a time, the report counting them; the stages they share are compiled once
@@ -167,12 +180,6 @@ pub class GameExport {
         if !self._project.exportSettings.archive { return folder; }
 
         self._report:.begin(ExportStep::ARCHIVE);
-        let mut version = toml_file::stringOf(
-            gyllir,
-            "version",
-            Path(directory).push("gyllir.toml").toStr(),
-            optional-> true,
-        );
         if version.len == 0us { version = "0.0.0"; }
 
         let archive  = Path(self._output).push(f"${package}-${version}-linux-x86_64.tar.gz").toStr();
@@ -229,38 +236,71 @@ pub class GameExport {
     }
 
     /**
-     * Build the library of the game in release, into the lib/ directory of the folder
+     * Build the libraries of the plugins of the project then the one of the game in release, each into the lib/ directory of
+     * its folder, the plugin.toml of a plugin naming its library
      * */
-    fn buildLibrary(mut self, staging: [c8], package: [c8], log: [c8])
+    fn buildLibraries(mut self, staging: [c8], package: [c8], log: [c8])
         throws BalderError
     {
-        self._report:.begin(ExportStep::BUILD_LIBRARY);
-        let directory = self._project.directory;
-        let built     = Path(staging).push(".library").toStr();
+        let (plugins, _) = Plugins::of_(self._project);
+        self._report:.begin(ExportStep::BUILD_LIBRARY, total-> plugins.len + 1us);
+        for p in plugins {
+            let folder = Path(staging).push(Project::PLUGINS).push(p.name).toStr();
+            let library = if p.hasLibrary {
+                self:.buildLibrary(p.directory, folder, f"the plugin ${p.name}", log)
+            } else {
+                ""
+            };
+            writeNaming(library, folder, Plugin::FILE, readText(p.directory, Plugin::FILE));
+            self._report:.advance(p.name);
+        }
+
+        if GameLibrary::isIn(self._project.directory) {
+            self:.buildLibrary(self._project.directory, staging, self._project.name, log);
+        }
+
+        self._report:.advance(package);
+    }
+
+    /**
+     * Build the shared target of a package in release, into the lib/ directory of a folder
+     * @params:
+     *    - directory: the absolute path of the directory of the package
+     *    - folder: the absolute path of the folder
+     *    - name: what the library is of, as an error names it
+     * @returns: the path of the library, relative to the folder
+     * */
+    fn buildLibrary(mut self, directory: [c8], folder: [c8], name: [c8], log: [c8])-> [c8]
+        throws BalderError
+    {
+        let built  = Path(folder).push(".library").toStr();
+        let target = GameLibrary::sharedTarget(directory)._0;
         if self:.runLogged(
                "gyllir",
-               copy ["build", package, "--release", "-v", "--output-dir", built],
+               copy ["build", target, "--release", "-v", "--output-dir", built],
                log,
                cwd-> directory,
            ) != 0 {
-            throw copy BalderError(f"The library of ${self._project.name} does not build in release, see ${log}");
+            throw copy BalderError(f"The library of ${name} does not build in release, see ${log}");
         }
 
         let library = Path(GameLibrary::fileOf(directory)).file();
         let source  = Path(built).push(library);
         if !isFile(source) {
-            throw copy BalderError(f"The release build of the library wrote no ${library} in ${built}");
+            throw copy BalderError(f"The release build of the library of ${name} wrote no ${library} in ${built}");
         }
 
         {
-            makeDir(Path(staging).push(GameExport::LIBRARY_DIR));
-            rename(source, Path(staging).push(GameExport::LIBRARY_DIR).push(library));
+            makeDir(Path(folder).push(GameExport::LIBRARY_DIR));
+            rename(source, Path(folder).push(GameExport::LIBRARY_DIR).push(library));
             removeDir(Path(built), recursive-> true);
         } catch {
             err: &FsError => {
                 throw copy BalderError(f"The library could not be put in the folder of the game: ${reasonOf(err)}");
             }
         }
+
+        Path(GameExport::LIBRARY_DIR).push(library).toStr()
     }
 
     /**
@@ -334,18 +374,12 @@ pub class GameExport {
         }
 
         let directory = self._project.directory;
-        let library   = Path(GameExport::LIBRARY_DIR).push(Path(GameLibrary::fileOf(directory)).file()).toStr();
-        {
-            let content = readFile(Path(directory).push(Project::FILE));
-            writeFile(
-                Path(staging).push(Project::FILE),
-                f"${GameLibrary::KEY} = ${toml_file::quoted(library)}\n" ~ content,
-            );
-        } catch {
-            err: &FsError => {
-                throw copy BalderError(f"The ${Project::FILE} of the game could not be written: ${reasonOf(err)}");
-            }
-        }
+        let library = if GameLibrary::isIn(directory) {
+            Path(GameExport::LIBRARY_DIR).push(Path(GameLibrary::fileOf(directory)).file()).toStr()
+        } else {
+            ""
+        };
+        writeNaming(library, staging, Project::FILE, GameExport::pluginsInside(readText(directory, Project::FILE)));
     }
 
     /**
@@ -426,6 +460,76 @@ pub mod GameExport {
      * */
     pub fn logOf(directory: [c8])-> [c8] {
         Path(directory).push(LOG).toStr()
+    }
+
+    /**
+     * @returns: the content of a project.toml, its table of plugins telling the directories they have in an exported game
+     * (see Project::PLUGINS) rather than those of the machine exporting it
+     * @params:
+     *    - content: the content of the file
+     * */
+    pub fn pluginsInside(content: [c8])-> [c8] {
+        let mut res    = "";
+        let mut inside = false;
+        let mut start  = 0us;
+        while start < content.len {
+            let mut end = start;
+            while end < content.len && content[end] != '\n' { end += 1us; }
+
+            let line = content[start .. end];
+            start = end + 1us;
+            if line.len != 0us && line[0] == '[' { inside = line.len >= 9us && line[0us .. 9us] == "[plugins]"; }
+
+            let mut equals = 0us;
+            while equals < line.len && line[equals] != '=' { equals += 1us; }
+            if inside && equals < line.len && line[0] != '#' {
+                let mut name = equals;
+                while name > 0us && line[name - 1us] == ' ' { name -= 1us; }
+                res = res ~ f"${line[0us .. name]} = \"${Project::PLUGINS}/${line[0us .. name]}\"\n";
+            } else {
+                res = res ~ line ~ "\n";
+            }
+        }
+
+        res
+    }
+}
+
+/**
+ * @returns: the content of a file describing a package, project.toml or plugin.toml
+ * */
+fn readText(directory: [c8], name: [c8])-> [c8]
+    throws BalderError
+{
+    {
+        readFile(Path(directory).push(name))
+    } catch {
+        err: &FsError => {
+            throw copy BalderError(f"The ${name} of ${directory} could not be read: ${reasonOf(err)}");
+        }
+    }
+}
+
+/**
+ * Write the file describing a package in a folder, naming the library there
+ * @params:
+ *    - library: the path of the library, relative to the folder, empty for none
+ *    - folder: the absolute path of the folder
+ *    - name: the name of the file, project.toml or plugin.toml
+ *    - content: the content of the file, without the library
+ * */
+fn writeNaming(library: [c8], folder: [c8], name: [c8], content: [c8])
+    throws BalderError
+{
+    let head = if library.len == 0us { "" } else { f"${GameLibrary::KEY} = ${toml_file::quoted(library)}\n" };
+    {
+        // a plugin of files alone has no library, whose build makes the folder
+        makeDir(Path(folder));
+        writeFile(Path(folder).push(name), head ~ content);
+    } catch {
+        err: &FsError => {
+            throw copy BalderError(f"The ${name} of the game could not be written: ${reasonOf(err)}");
+        }
     }
 }
 
