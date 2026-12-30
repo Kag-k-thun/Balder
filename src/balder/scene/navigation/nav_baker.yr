@@ -1,0 +1,406 @@
+in nav_baker;
+
+use balder::math::{bounds, vector};
+use balder::scene::navigation::_;
+
+use std::math;
+use std::algorithm::comparison;
+
+/**
+ * The longest side of a rectangle, in cells
+ * */
+def LONGEST = 48;
+
+/**
+ * The making of a navigation mesh from what stands in a scene: the ground is cut in cells, those too steep, too low under a
+ * ceiling, or too close to a wall or to a drop for who walks are left out, and the others are gathered in rectangles
+ * @info:
+ * The mesh covers the ground of the solids owned only, the others being what is around: two zones of a world baked apart,
+ * each with the other around it, share their ground out between them and meet where one ends and the other starts, their
+ * doors joined once both are loaded (see NavGraph).
+ * @example:
+ * ```
+ * let mesh = NavBaker::bake(solids, NavSettings());
+ * ```
+ * */
+@final
+pub class NavBaker {
+
+    let _settings: NavSettings;
+    let _columns: &NavColumns;
+
+    // True for the spans walked, and the span beside each one through each of its four sides, NO_AREA for none
+    let dmut _walked: [bool] = [];
+    let dmut _beside: [u32]  = [];
+
+    // The cell of each span, along x then z from the first one of the columns, and its rectangle, NO_AREA for none
+    let dmut _cells: [u32] = [];
+    let dmut _areas: [u32] = [];
+
+    let mut _rects: [NavRect] = [];
+    let mut _links: [NavLink] = [];
+    let mut _doors: [NavDoor] = [];
+
+    pub self (columns: &NavColumns, settings: NavSettings)
+        with _settings = settings
+        , _columns = columns
+    {
+        self:.join();
+        self:.erode();
+        self:.gather();
+        self:.openSides();
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          STEPS          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Find the spans walked, those high enough under what is over them, and the ones each leads to: beside it, no higher nor
+     * lower than a step, and as high under what is over both
+     * */
+    fn join(mut self) {
+        let spans      = self._columns.spans;
+        let w          = self._columns.width;
+        let dmut above = copy [f32::max; spans.len];
+        self._walked = copy [false; spans.len];
+        self._beside = copy [NO_AREA; spans.len * 4us];
+        self._cells = copy [0u32; spans.len];
+        self._areas = copy [NO_AREA; spans.len];
+        for c in 0us .. w * self._columns.depth {
+            let (a, b) = self._columns.range(c);
+            for i in a .. b {
+                self._cells[i] = cast!u32(c);
+                if i + 1us < b { above[i] = spans[i + 1us].low; }
+                self._walked[i] = spans[i].walk && above[i] - spans[i].high >= self._settings.height;
+            }
+        }
+
+        for i in 0us .. spans.len if self._walked[i] {
+            for side in 0u32 .. 4u32 {
+                let other = if let Ok(o) = self.columnBeside(cast!usize(self._cells[i]), side) { o } else { continue; };
+                let (a, b)  = self._columns.range(other);
+                let mut gap = self._settings.step + 1.0e-4f;
+                for k in a .. b if self._walked[k] {
+                    let off  = math::abs(spans[k].high - spans[i].high);
+                    let room = comparison::min(above[i], above[k]) - comparison::max(spans[i].high, spans[k].high);
+                    if off <= gap && room >= self._settings.height {
+                        gap = off;
+                        self._beside[i * 4us + cast!usize(side)] = cast!u32(k);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Leave out the spans closer than the radius of who walks to a side leading nowhere: the distance to it is spread over
+     * the spans from the four corners of the ground, 2 for a cell and 3 for a diagonal
+     * */
+    fn erode(mut self) {
+        let far       = cast!i32(math::ceil(2.0f * self._settings.radius / self._settings.cell - 0.01f));
+        let dmut dist = copy [i32::max / 2; self._walked.len];
+        for i in 0us .. dist.len if self._walked[i] {
+            for side in 0u32 .. 4u32 if self.beside(i, side) == NO_AREA { dist[i] = 0; }
+        }
+
+        for i in 0us .. dist.len if self._walked[i] {
+            self.near(alias dist, i, NavSide::LEFT, NavSide::BACK);
+            self.near(alias dist, i, NavSide::BACK, NavSide::RIGHT);
+        }
+
+        for k in 0us .. dist.len {
+            let i = dist.len - 1us - k;
+            if !self._walked[i] { continue; }
+            self.near(alias dist, i, NavSide::RIGHT, NavSide::FRONT);
+            self.near(alias dist, i, NavSide::FRONT, NavSide::LEFT);
+        }
+
+        for i in 0us .. dist.len if dist[i] < far { self._walked[i] = false; }
+    }
+
+    /**
+     * Bring the distance of a span down to the one of the span beside it, and of the one at the corner after it
+     * */
+    fn near(self, dmut dist: [i32], i: usize, side: u32, then: u32) {
+        let a = self.beside(i, side);
+        if a == NO_AREA { return; }
+
+        dist[i] = comparison::min(dist[i], dist[a] + 2);
+        let b = self.beside(cast!usize(a), then);
+        if b != NO_AREA { dist[i] = comparison::min(dist[i], dist[b] + 3); }
+    }
+
+    /**
+     * Gather the spans owned in rectangles, each grown along x then along z from the first span left
+     * */
+    fn gather(mut self) {
+        let spans = self._columns.spans;
+        for i in 0us .. spans.len if self.isFree(i) {
+            let mut row: [usize] = copy [i];
+            while cast!i32(row.len) < LONGEST {
+                let next = self.beside(row[$ - 1us], NavSide::RIGHT);
+                if next == NO_AREA || !self.isFree(cast!usize(next)) { break; }
+                row ~= [cast!usize(next)];
+            }
+
+            let area     = cast!u32(self._rects.len);
+            let mut low  = spans[i].high;
+            let mut high = low;
+            let mut rows = 0;
+            let first    = row;
+            let mut end  = row;
+            while row.len != 0us {
+                for k in row {
+                    self._areas[k] = area;
+                    low = comparison::min(low, spans[k].high);
+                    high = comparison::max(high, spans[k].high);
+                }
+
+                rows += 1;
+                end = row;
+                row = if rows < LONGEST { self.rowAfter(row) } else { [] };
+            }
+
+            let x = self._columns.x0 + cast!i32(self._cells[i]) % cast!i32(self._columns.width);
+            let z = self._columns.z0 + cast!i32(self._cells[i]) / cast!i32(self._columns.width);
+            self._rects ~= [
+                NavRect(
+                    x0-> x,
+                    z0-> z,
+                    x1-> x + cast!i32(first.len),
+                    z1-> z + rows,
+                    low-> low,
+                    high-> high,
+                    atLeast-> spans[first[0]].high,
+                    atRight-> spans[first[$ - 1us]].high,
+                    atFront-> spans[end[0]].high,
+                    atMost-> spans[end[$ - 1us]].high,
+                ),
+            ];
+        }
+    }
+
+    /**
+     * @returns: the spans before a row of a rectangle, toward +z, empty when one is missing, is taken, or does not lead to
+     * the next one
+     * */
+    fn rowAfter(self, row: [usize])-> [usize] {
+        let mut res: [usize] = [];
+        for k in row {
+            let next = self.beside(k, NavSide::FRONT);
+            if next == NO_AREA || !self.isFree(cast!usize(next)) { return []; }
+            if res.len != 0us && self.beside(res[$ - 1us], NavSide::RIGHT) != next { return []; }
+            res ~= [cast!usize(next)];
+        }
+
+        res
+    }
+
+    /**
+     * Find what the sides of the rectangles lead to: the other rectangles, and the ground of what is around
+     * */
+    fn openSides(mut self) {
+        let w     = cast!i32(self._columns.width);
+        let spans = self._columns.spans;
+        // the spans of a side follow each other in the ways they open: the one each side of each rectangle goes on with
+        for side in 0u32 .. 4u32 {
+            let along = if side == NavSide::LEFT || side == NavSide::RIGHT { NavSide::FRONT } else { NavSide::RIGHT };
+            let dmut open: [bool] = copy [false; spans.len];
+            for i in 0us .. spans.len if self._areas[i] != NO_AREA && !open[i] {
+                let mut at = i;
+                let to     = self.outOf(at, side);
+                if to == NO_AREA { continue; }
+
+                let area = self._areas[i];
+                let cell = cast!i32(self._cells[i]);
+                let first = if along == NavSide::FRONT {
+                    self._columns.z0 + cell / w
+                } else {
+                    self._columns.x0 + cell % w
+                };
+                let mut end  = first;
+                let mut last = i;
+                loop {
+                    open[at] = true;
+                    last = at;
+                    end += 1;
+                    let next = self.beside(at, along);
+                    if next == NO_AREA || self._areas[next] != area || self.outOf(cast!usize(next), side) != to {
+                        break;
+                    }
+                    at = cast!usize(next);
+                }
+
+                if to == OUTSIDE {
+                    self._doors ~= [NavDoor(
+                        rect-> area,
+                        side-> side,
+                        first-> first,
+                        end-> end,
+                        firstHeight-> spans[i].high,
+                        endHeight-> spans[last].high,
+                    )];
+                } else {
+                    self._links ~= [NavLink(
+                        from-> area,
+                        to-> to,
+                        side-> side,
+                        first-> first,
+                        end-> end,
+                        firstHeight-> spans[i].high,
+                        endHeight-> spans[last].high,
+                    )];
+                }
+            }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GETTERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the span walked beside another one, NO_AREA for none
+     * */
+    fn beside(self, i: usize, side: u32)-> u32 {
+        let k = self._beside[i * 4us + cast!usize(side)];
+        if k == NO_AREA || !self._walked[k] { NO_AREA } else { k }
+    }
+
+    /**
+     * @returns: the rectangle a span leads to through a side, OUTSIDE for the ground of what is around, NO_AREA for its own
+     * or none
+     * */
+    fn outOf(self, i: usize, side: u32)-> u32 {
+        let k = self.beside(i, side);
+        if k == NO_AREA { return NO_AREA; }
+        if self._areas[k] == NO_AREA { return OUTSIDE; }
+        if self._areas[k] == self._areas[i] { NO_AREA } else { self._areas[k] }
+    }
+
+    /**
+     * @returns: true iif a span is walked, of a solid owned, and in no rectangle yet
+     * */
+    fn isFree(self, i: usize)-> bool {
+        self._walked[i] && self._areas[i] == NO_AREA && self._columns.spans[i].owned
+    }
+
+    /**
+     * @returns: the column beside another one, none past the last one
+     * */
+    fn columnBeside(self, c: usize, side: u32)-> (usize)? {
+        let w = self._columns.width;
+        match side {
+            NavSide::LEFT  => { if c % w != 0us { return (c - 1us)?; } }
+            NavSide::RIGHT => { if c % w + 1us != w { return (c + 1us)?; } }
+            NavSide::BACK  => { if c >= w { return (c - w)?; } }
+            _              => { if c + w < w * self._columns.depth { return (c + w)?; } }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the mesh, without the islands too small to stand on
+     * */
+    pub fn mesh(self)-> &NavMesh {
+        let dmut group = copy [0u32; self._rects.len];
+        for i in 0us .. group.len { group[i] = cast!u32(i); }
+        for l in self._links {
+            let a = rootOf(alias group, l.from), b = rootOf(alias group, l.to);
+            if a != b { group[a] = b; }
+        }
+
+        let dmut area = copy [0.0f; group.len];
+        for i, r in self._rects {
+            area[rootOf(alias group, cast!u32(i))] += cast!f32((r.x1 - r.x0) * (r.z1 - r.z0)) * self._settings.cell
+                                                      * self._settings.cell;
+        }
+
+        for d in self._doors { area[rootOf(alias group, d.rect)] = f32::max; }
+
+        let dmut kept            = copy [NO_AREA; group.len];
+        let mut rects: [NavRect] = [];
+        for i, r in self._rects if area[rootOf(alias group, cast!u32(i))] >= self._settings.island {
+            kept[i] = cast!u32(rects.len);
+            rects ~= [r];
+        }
+
+        let mut links: [NavLink] = [], mut doors: [NavDoor] = [];
+        for l in self._links if kept[l.from] != NO_AREA {
+            let mut m = l;
+            m.from = kept[l.from];
+            m.to = kept[l.to];
+            links ~= [m];
+        }
+
+        for d in self._doors {
+            let mut m = d;
+            m.rect = kept[d.rect];
+            doors ~= [m];
+        }
+
+        copy NavMesh(self._settings, rects, links, doors)
+    }
+}
+
+/**
+ * The ground of what is around the mesh baked
+ * */
+def OUTSIDE = u32::max - 1u32;
+
+/**
+ * @returns: the first of the group a rectangle is in, those on the way brought closer to it
+ * */
+fn rootOf(dmut group: [u32], i: u32)-> u32 {
+    let mut at = i;
+    while group[at] != at {
+        group[at] = group[group[at]];
+        at = group[at];
+    }
+
+    at
+}
+
+/**
+ * The baking of the meshes
+ * */
+@companion
+pub mod NavBaker {
+
+    /**
+     * Bake the navigation mesh of solids
+     * @params:
+     *    - solids: what stands in the scene, the mesh covering those owned
+     *    - settings: who it is baked for
+     * @returns: the mesh, empty when nothing is walked
+     * */
+    pub fn bake(solids: [NavSolid], settings: NavSettings)-> &NavMesh {
+        let mut box = Aabb();
+        for s in solids if s.owned { box = box.merged(s.bounds); }
+        if box.isEmpty { return copy NavMesh(settings, [], [], []); }
+
+        // what is around counts as far as it changes the ground owned: by a wall as close as a radius, then a cell to go to
+        let around = settings.radius + 4.0f * settings.cell;
+        let margin = makeVec3(around, 0.0f, around);
+        let ground = Aabb(box.min - margin, box.max + margin);
+        let near   = copy [s for s in solids if reaches(s.bounds, ground)];
+        (copy NavBaker(copy NavColumns(near, ground, settings), settings)).mesh()
+    }
+
+    /**
+     * @returns: true iif a box is over or under another one
+     * */
+    fn reaches(a: Aabb, b: Aabb)-> bool {
+        a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.z <= b.max.z && b.min.z <= a.max.z
+    }
+}

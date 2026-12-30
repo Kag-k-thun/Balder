@@ -1,0 +1,261 @@
+in nav_columns;
+
+use balder::math::{bounds, vector};
+use balder::scene::navigation::_;
+
+use std::math;
+use std::algorithm::comparison;
+
+/**
+ * How far apart two grounds are taken for the same one, in metres
+ * */
+def SAME = 0.05f;
+
+/**
+ * What stands in a column: from its lowest to its highest point, and whether its top is walked
+ * */
+@data
+pub record NavSpan {
+    let mut low: f32    = 0.0f;
+    let mut high: f32   = 0.0f;
+    let mut walk: bool  = false;
+    let mut owned: bool = false;
+}
+
+/**
+ * Solids cut in columns, one over each cell of a square of the ground, each a list of the spans that are full, the lowest
+ * first
+ * */
+@final
+pub class NavColumns {
+
+    // The first cell, and the number of cells along each side
+    pub let x0: i32;
+    pub let z0: i32;
+    pub let width: usize;
+    pub let depth: usize;
+
+    // The spans, column after column, and where those of each column start, one more column being told
+    let mut _spans: [NavSpan] = [];
+    let mut _starts: [u32]    = [];
+
+    /**
+     * @params:
+     *    - solids: what stands there
+     *    - box: the ground cut, the solids out of it left out
+     *    - settings: the size of the cells, and the slope walked
+     * */
+    pub self (solids: [NavSolid], box: Aabb, settings: NavSettings)
+        with x0 = cellOf(box.min.x, settings.cell)
+        , z0 = cellOf(box.min.z, settings.cell)
+        , width = cast!usize(cellOf(box.max.x, settings.cell) - cellOf(box.min.x, settings.cell) + 1)
+        , depth = cast!usize(cellOf(box.max.z, settings.cell) - cellOf(box.min.z, settings.cell) + 1)
+    {
+        self:.fill(solids, settings);
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GETTERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the spans of every column
+     * */
+    @field
+    pub fn spans(self)-> [NavSpan] {
+        self._spans
+    }
+
+    /**
+     * @returns: the first span of a column, and the one after its last
+     * */
+    pub fn range(self, column: usize)-> (usize, usize) {
+        (cast!usize(self._starts[column]), cast!usize(self._starts[column + 1us]))
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          FILLING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Cut the solids: the spans each one gives to each cell are listed, chained by column, then sorted and merged
+     * */
+    fn fill(mut self, solids: [NavSolid], settings: NavSettings) {
+        let columns             = self.width * self.depth;
+        let dmut heads          = copy [NO_AREA; columns];
+        let mut nexts: [u32]    = [];
+        let dmut raw: [NavSpan] = [];
+        let dmut under          = copy [NO_AREA; columns];
+        let steepest            = math::cos(settings.slope * cast!f32(math::PI) / 180.0f);
+
+        for s in solids {
+            // the cells a filled solid stands in so far: its triangles stretch one span over each of them
+            let mut touched: [usize] = [];
+            for t in s.triangles {
+                let normal = (t.b - t.a).cross(t.c - t.a);
+                let length = normal.length();
+                if length <= 1.0e-12f { continue; }
+
+                let up       = normal.y / length;
+                let walk     = if s.filled { up >= steepest } else { math::abs(up) >= steepest };
+                let (i0, i1) = self.cellsOf(t.aabb.min.x, t.aabb.max.x, self.x0, self.width, settings.cell);
+                let (j0, j1) = self.cellsOf(t.aabb.min.z, t.aabb.max.z, self.z0, self.depth, settings.cell);
+                for j in j0 .. j1 {
+                    for i in i0 .. i1 {
+                        let (low, high) = if let Ok(r) = self.heightsIn(t, normal, i, j, settings.cell) {
+                            r
+                        } else {
+                            continue;
+                        };
+                        let column = j * self.width + i;
+                        if s.filled && under[column] != NO_AREA {
+                            let k = under[column];
+                            if high > raw[k].high + SAME || (high > raw[k].high - SAME && walk) { raw[k].walk = walk; }
+                            raw[k].low = comparison::min(raw[k].low, low);
+                            raw[k].high = comparison::max(raw[k].high, high);
+                            continue;
+                        }
+
+                        let k = cast!u32(raw.len);
+                        raw ~= [NavSpan(low-> low, high-> high, walk-> walk, owned-> s.owned)];
+                        nexts ~= [heads[column]];
+                        heads[column] = k;
+                        if s.filled {
+                            under[column] = k;
+                            touched ~= [column];
+                        }
+                    }
+                }
+            }
+
+            for c in touched { under[c] = NO_AREA; }
+        }
+
+        self:.merge(raw, heads, nexts, settings.step);
+    }
+
+    /**
+     * Keep the spans of each column from the lowest to the highest, those touching made one, its top the one of the highest
+     * @info: what is too steep but no higher than a step over a ground walked in the same column is stepped on: the bevel of
+     * the next step of some stairs, a kerb, else a cell holding nothing but it would cut the way
+     * */
+    fn merge(mut self, raw: [NavSpan], heads: [u32], nexts: [u32], step: f32) {
+        let dmut starts           = copy [0u32; heads.len + 1us];
+        let dmut spans: [NavSpan] = [];
+        for c in 0us .. heads.len {
+            starts[c] = cast!u32(spans.len);
+            let dmut here: [NavSpan] = [];
+            let mut k                = heads[c];
+            while k != NO_AREA {
+                here ~= [raw[k]];
+                let mut at = here.len - 1us;
+                while at > 0us && here[at - 1us].low > here[at].low {
+                    let other = here[at];
+                    here[at] = here[at - 1us];
+                    here[at - 1us] = other;
+                    at -= 1us;
+                }
+
+                k = nexts[k];
+            }
+
+            let first      = spans.len;
+            let mut ground = -f32::max;
+            for found in here {
+                let mut s = found;
+                if s.walk {
+                    ground = comparison::max(ground, s.high);
+                } else if s.high >= ground && s.high - ground <= step {
+                    s.walk = true;
+                }
+
+                if spans.len == first || s.low > spans[$ - 1us].high + SAME {
+                    spans ~= [s];
+                    continue;
+                }
+
+                let mut top = spans[$ - 1us];
+                if s.high > top.high + SAME {
+                    top.walk = s.walk;
+                    top.owned = s.owned;
+                    top.high = s.high;
+                } else if s.high >= top.high - SAME {
+                    top.walk = top.walk || s.walk;
+                    top.owned = top.owned || s.owned;
+                    top.high = comparison::max(top.high, s.high);
+                }
+
+                spans[$ - 1us] = top;
+            }
+        }
+
+        starts[heads.len] = cast!u32(spans.len);
+        self._spans = spans;
+        self._starts = starts;
+    }
+
+    /**
+     * @returns: the cells of the square a length covers along an axis, the last one left out
+     * */
+    fn cellsOf(self, from: f32, to: f32, first: i32, count: usize, cell: f32)-> (usize, usize) {
+        let a = comparison::max(cellOf(from, cell) - first, 0);
+        let b = comparison::min(cellOf(to, cell) - first + 1, cast!i32(count));
+        if b <= a { (0us, 0us) } else { (cast!usize(a), cast!usize(b)) }
+    }
+
+    /**
+     * @returns: the lowest and the highest points of a triangle over a cell, none when it is not over it
+     * @info: seen from above, the triangle and the square of the cell are apart when an edge of the triangle has the whole
+     * square on its other side; the heights are those of its plane over the square, within its own
+     * */
+    fn heightsIn(self, t: Triangle, normal: vec3, i: usize, j: usize, cell: f32)-> (f32, f32)? {
+        let half = cell / 2.0f;
+        let x = (cast!f32(self.x0 + cast!i32(i)) + 0.5f) * cell, z = (cast!f32(self.z0 + cast!i32(j)) + 0.5f) * cell;
+        // a sliver of a neighbour touched only is not covered
+        let reach = half * 0.999f;
+        if isApart(t.a, t.b, t.c, x, z, reach) || isApart(t.b, t.c, t.a, x, z, reach)
+           || isApart(t.c, t.a, t.b, x, z, reach) {
+            return none;
+        }
+
+        let box = t.aabb;
+        if box.max.x < x - reach || box.min.x > x + reach || box.max.z < z - reach || box.min.z > z + reach {
+            return none;
+        }
+        if math::abs(normal.y) < 1.0e-4f * normal.length() { return (box.min.y, box.max.y)?; }
+
+        let sx = -normal.x / normal.y, sz = -normal.z / normal.y;
+        let centre = t.a.y + (x - t.a.x) * sx + (z - t.a.z) * sz;
+        let spread = (math::abs(sx) + math::abs(sz)) * half;
+        (
+            comparison::min(comparison::max(centre - spread, box.min.y), box.max.y),
+            comparison::max(comparison::min(centre + spread, box.max.y), box.min.y),
+        )?
+    }
+}
+
+/**
+ * @returns: the cell a coordinate of the world is in
+ * */
+pub fn cellOf(v: f32, cell: f32)-> i32 {
+    cast!i32(math::floor(v / cell))
+}
+
+/**
+ * @returns: true iif an edge of a triangle seen from above has a square on the side its third corner is not
+ * */
+fn isApart(a: vec3, b: vec3, c: vec3, x: f32, z: f32, half: f32)-> bool {
+    let nx = b.z - a.z, nz = a.x - b.x;
+    let inner = nx * (c.x - a.x) + nz * (c.z - a.z);
+    let reach = (math::abs(nx) + math::abs(nz)) * half;
+    let at    = nx * (x - a.x) + nz * (z - a.z);
+    if inner >= 0.0f { at < -reach } else { at > reach }
+}

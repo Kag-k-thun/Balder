@@ -1,0 +1,298 @@
+in nav_mesh;
+
+use balder::core::error;
+use balder::math::vector;
+use balder::scene::{debug, navigation::_};
+use balder::utils::path;
+
+use std::fs;
+
+/**
+ * The first number of the files of the navigation meshes, and the version of their format
+ * */
+def MAGIC   = 0x56414E42;
+def VERSION = 1;
+
+/**
+ * What a number with a fraction is multiplied by in the files
+ * */
+def SCALE = 1000.0f;
+
+/**
+ * The ground a character walks in a part of the world: rectangles, the ways between them, and those leading out of it
+ * @info: baked by an editor from the colliders of a scene (see NavBaker) and saved next to it, then added to the graph of the
+ * scene as it is loaded (see NavGraph)
+ * */
+@final
+pub class NavMesh {
+
+    pub let settings: NavSettings;
+    pub let rects: [NavRect];
+    pub let links: [NavLink];
+    pub let doors: [NavDoor];
+
+    pub self (settings: NavSettings, rects: [NavRect], links: [NavLink], doors: [NavDoor])
+        with settings = settings
+        , rects = rects
+        , links = links
+        , doors = doors
+    {}
+
+    /**
+     * Read the mesh of a file
+     * @params:
+     *    - path: the path of the file, qualified (res:/…) or not
+     * @throws:
+     *    - &BalderError: if the file cannot be read, or is not a navigation mesh
+     * */
+    pub self fromFile(path: [c8])
+        with self(NavMesh::numbersOf(path), path)
+        throws BalderError
+    {}
+
+    self (n: [i32], path: [c8])
+        with self(NavMesh::settingsIn(n, path), NavMesh::rectsIn(n), NavMesh::linksIn(n), NavMesh::doorsIn(n))
+        throws BalderError
+    {}
+
+    /**
+     * Add the outlines of the rectangles to the lines drawn over a scene, on their ground
+     * @params:
+     *    - above: how far over the ground, in metres
+     * */
+    pub fn draw(self, dmut lines: &DebugLines, color: vec4, above: f32 = 0.05f) {
+        let c = self.settings.cell;
+        for r in self.rects {
+            let x0 = cast!f32(r.x0) * c, z0 = cast!f32(r.z0) * c, x1 = cast!f32(r.x1) * c, z1 = cast!f32(r.z1) * c;
+            lines:.polygon(
+                copy [
+                    makeVec3(x0, r.atLeast + above, z0),
+                    makeVec3(x1, r.atRight + above, z0),
+                    makeVec3(x1, r.atMost + above, z1),
+                    makeVec3(x0, r.atFront + above, z1),
+                ],
+                color,
+            );
+        }
+    }
+
+    /**
+     * Write the mesh in a file, its directory created when it does not exist
+     * @throws:
+     *    - &BalderError: if the file cannot be written
+     * */
+    pub fn save(self, path: [c8])
+        throws BalderError
+    {
+        let s = self.settings;
+        let mut n: [i32] = copy [
+            MAGIC,
+            VERSION,
+            cast!i32(self.rects.len),
+            cast!i32(self.links.len),
+            cast!i32(self.doors.len),
+            NavMesh::toInt(s.cell),
+            NavMesh::toInt(s.radius),
+            NavMesh::toInt(s.height),
+            NavMesh::toInt(s.step),
+            NavMesh::toInt(s.slope),
+            NavMesh::toInt(s.island),
+        ];
+        for r in self.rects {
+            n ~= [r.x0, r.z0, r.x1, r.z1];
+            for h in [r.low, r.high, r.atLeast, r.atRight, r.atFront, r.atMost] { n ~= [NavMesh::toInt(h)]; }
+        }
+
+        for l in self.links {
+            n ~= [
+                cast!i32(l.from),
+                cast!i32(l.to),
+                cast!i32(l.side),
+                l.first,
+                l.end,
+                NavMesh::toInt(l.firstHeight),
+                NavMesh::toInt(l.endHeight),
+            ];
+        }
+
+        for d in self.doors {
+            n ~= [
+                cast!i32(d.rect),
+                cast!i32(d.side),
+                d.first,
+                d.end,
+                NavMesh::toInt(d.firstHeight),
+                NavMesh::toInt(d.endHeight),
+            ];
+        }
+
+        let dmut bytes = copy [0u8; n.len * 4us];
+        for i, v in n {
+            let bits = cast!u32(v);
+            for b in 0us .. 4us { bytes[i * 4us + b] = cast!u8((bits >> cast!u32(b * 8us)) & 0xFFu32); }
+        }
+
+        {
+            let target = projectPath(path);
+            if !isDir(target.parent()) { createDir(target.parent(), recursive-> true); }
+            let dmut f = File::create(target, write-> true);
+            f:.writeBytes(bytes);
+            f:.close();
+        } catch {
+            err: &FsError => {
+                throw copy BalderError(f"The navigation mesh ${path} is not written: ${err.msg}");
+            }
+        }
+    }
+}
+
+/**
+ * The reading of the files
+ * */
+mod NavMesh {
+
+    // The numbers before the rectangles, and those of a rectangle, of a link and of a door
+    def HEAD = 11us;
+    def RECT = 10us;
+    def LINK = 7us;
+    def DOOR = 6us;
+
+    /**
+     * @returns: a number with a fraction, as the files hold it
+     * */
+    pub fn toInt(v: f32)-> i32 {
+        let half = if v < 0.0f { -0.5f } else { 0.5f };
+        cast!i32(v * SCALE + half)
+    }
+
+    fn toFloat(v: i32)-> f32 {
+        cast!f32(v) / SCALE
+    }
+
+    /**
+     * @returns: the numbers of a file, as many as its first ones tell
+     * @throws:
+     *    - &BalderError: if it cannot be read, or is not a navigation mesh
+     * */
+    pub fn numbersOf(path: [c8])-> [i32]
+        throws BalderError
+    {
+        let bytes = {
+            let dmut f = File::open(projectPath(path));
+            let read   = f:.readBytesAll();
+            f:.close();
+            read
+        } catch {
+            err: &FsError => {
+                throw copy BalderError(f"The navigation mesh ${path} is not read: ${err.msg}");
+            }
+        };
+
+        let dmut n = copy [0; bytes.len / 4us];
+        for i in 0us .. n.len {
+            let mut bits = 0u32;
+            for b in 0us .. 4us { bits = bits | (cast!u32(bytes[i * 4us + b]) << cast!u32(b * 8us)); }
+            n[i] = cast!i32(bits);
+        }
+
+        if n.len < HEAD || n[0] != MAGIC { throw copy BalderError(f"${path} is not a navigation mesh"); }
+        if n[1] != VERSION {
+            throw copy BalderError(f"The navigation mesh ${path} is of another version: bake it again");
+        }
+        if n[2] < 0 || n[3] < 0 || n[4] < 0
+           || n.len != HEAD + cast!usize(n[2]) * RECT + cast!usize(n[3]) * LINK + cast!usize(n[4]) * DOOR {
+            throw copy BalderError(f"The navigation mesh ${path} is cut short");
+        }
+
+        n
+    }
+
+    /**
+     * @throws:
+     *    - &BalderError: if a link or a door is of a rectangle the mesh does not have
+     * */
+    pub fn settingsIn(n: [i32], path: [c8])-> NavSettings
+        throws BalderError
+    {
+        for l in NavMesh::linksIn(n) if l.from >= cast!u32(n[2]) || l.to >= cast!u32(n[2]) {
+            throw copy BalderError(f"The navigation mesh ${path} links a rectangle it does not have");
+        }
+
+        for d in NavMesh::doorsIn(n) if d.rect >= cast!u32(n[2]) {
+            throw copy BalderError(f"The navigation mesh ${path} opens a rectangle it does not have");
+        }
+
+        NavSettings(
+            cell-> toFloat(n[5]),
+            radius-> toFloat(n[6]),
+            height-> toFloat(n[7]),
+            step-> toFloat(n[8]),
+            slope-> toFloat(n[9]),
+            island-> toFloat(n[10]),
+        )
+    }
+
+    pub fn rectsIn(n: [i32])-> [NavRect] {
+        let mut res: [NavRect] = [];
+        for i in 0us .. cast!usize(n[2]) {
+            let k = HEAD + i * RECT;
+            res ~= [
+                NavRect(
+                    x0-> n[k],
+                    z0-> n[k + 1us],
+                    x1-> n[k + 2us],
+                    z1-> n[k + 3us],
+                    low-> toFloat(n[k + 4us]),
+                    high-> toFloat(n[k + 5us]),
+                    atLeast-> toFloat(n[k + 6us]),
+                    atRight-> toFloat(n[k + 7us]),
+                    atFront-> toFloat(n[k + 8us]),
+                    atMost-> toFloat(n[k + 9us]),
+                ),
+            ];
+        }
+
+        res
+    }
+
+    pub fn linksIn(n: [i32])-> [NavLink] {
+        let mut res: [NavLink] = [];
+        let first              = HEAD + cast!usize(n[2]) * RECT;
+        for i in 0us .. cast!usize(n[3]) {
+            let k = first + i * LINK;
+            res ~= [
+                NavLink(
+                    from-> cast!u32(n[k]),
+                    to-> cast!u32(n[k + 1us]),
+                    side-> cast!u32(n[k + 2us]),
+                    first-> n[k + 3us],
+                    end-> n[k + 4us],
+                    firstHeight-> toFloat(n[k + 5us]),
+                    endHeight-> toFloat(n[k + 6us]),
+                ),
+            ];
+        }
+
+        res
+    }
+
+    pub fn doorsIn(n: [i32])-> [NavDoor] {
+        let mut res: [NavDoor] = [];
+        let first              = HEAD + cast!usize(n[2]) * RECT + cast!usize(n[3]) * LINK;
+        for i in 0us .. cast!usize(n[4]) {
+            let k = first + i * DOOR;
+            res ~= [
+                NavDoor(
+                    rect-> cast!u32(n[k]),
+                    side-> cast!u32(n[k + 1us]),
+                    first-> n[k + 2us],
+                    end-> n[k + 3us],
+                    firstHeight-> toFloat(n[k + 4us]),
+                    endHeight-> toFloat(n[k + 5us]),
+                ),
+            ];
+        }
+
+        res
+    }
+}
