@@ -1,0 +1,161 @@
+in tile;
+
+use balder::math::vector;
+use balder::scene::asset::{material_asset, mesh_asset, sub_mesh};
+use balder::scene::node::node3D::visual::{array, lod, mesh};
+
+use terrain::height_map;
+
+/**
+ * The place of a tile in its ground, and how the ground is laid out
+ * */
+@data
+pub record TileLayout {
+
+    // The size of the ground, in metres, and the height of the highest samples
+    let size: f32;
+    let height: f32;
+
+    // The number of tiles along a side of the ground, and the number of cells along a side of a tile
+    let tiles: u32;
+    let cells: u32;
+
+    // The length a texture of the material covers, in metres
+    let texture: f32;
+
+    /**
+     * @returns: the point of the ground at a vertex, its centre at the origin
+     * @params:
+     *    - i, j: the vertex along x and z, among those of the whole ground
+     * */
+    pub fn pointAt(self, heights: &HeightMap, i: i32, j: i32)-> vec3 {
+        let side = cast!f32(self.tiles * self.cells);
+        let u = cast!f32(i) / side, v = cast!f32(j) / side;
+        makeVec3((u - 0.5f) * self.size, heights.at(u, v) * self.height, (v - 0.5f) * self.size)
+    }
+
+    /**
+     * @returns: the normal of the ground at a vertex, the same from two tiles sharing it
+     * */
+    pub fn normalAt(self, heights: &HeightMap, i: i32, j: i32)-> vec3 {
+        let step = 2.0f * self.size / cast!f32(self.tiles * self.cells);
+        let dx   = self.pointAt(heights, i + 1, j).y - self.pointAt(heights, i - 1, j).y;
+        let dz   = self.pointAt(heights, i, j + 1).y - self.pointAt(heights, i, j - 1).y;
+        makeVec3(-dx / step, 1.0f, -dz / step).normalized()
+    }
+}
+
+/**
+ * The share of the side of a tile the levels of detail may move a point by, and the one its skirt hangs by, more than two
+ * tiles side by side move apart
+ * */
+def MAX_ERROR = 0.01f;
+def SKIRT     = 0.03f;
+
+/**
+ * @returns: the vertices of a tile of a ground and the indices of its triangles, a skirt hanging from its four sides: two
+ * tiles side by side drawn at different levels of detail leave cracks between them, which the skirts close
+ * @params:
+ *    - x, z: the place of the tile, among those of the ground
+ * */
+pub fn tileMesh(layout: TileLayout, heights: &HeightMap, x: u32, z: u32)-> (MeshArray, [u32]) {
+    let n                      = cast!usize(layout.cells);
+    let row                    = n + 1us;
+    let dmut positions: [vec3] = [];
+    let dmut normals: [vec3]   = [];
+    let dmut tangents: [vec4]  = [];
+    let dmut uvs: [vec2]       = [];
+    for j in 0us .. row {
+        for i in 0us .. row {
+            let gi = cast!i32(x * layout.cells) + cast!i32(i);
+            let gj = cast!i32(z * layout.cells) + cast!i32(j);
+            let p  = layout.pointAt(heights, gi, gj);
+            let up = layout.normalAt(heights, gi, gj);
+            let t  = (makeVec3(1.0f, 0.0f, 0.0f) - up * up.x).normalized();
+            positions ~= [p];
+            normals ~= [up];
+            tangents ~= [makeVec4(t.x, t.y, t.z, -1.0f)];
+            uvs ~= [makeVec2(p.x / layout.texture, p.z / layout.texture)];
+        }
+    }
+
+    let mut indices: [u32] = [];
+    for j in 0us .. n {
+        for i in 0us .. n {
+            let a = cast!u32(j * row + i);
+            let b = a + cast!u32(row);
+            indices ~= [a, b, a + 1u32, a + 1u32, b, b + 1u32];
+        }
+    }
+
+    // the vertices around the tile, the outside on the same hand all along
+    let mut around: [usize] = [];
+    for i in 0us .. n { around ~= [i]; }
+    for j in 0us .. n { around ~= [j * row + n]; }
+    for i in 0us .. n { around ~= [n * row + n - i]; }
+    for j in 0us .. n { around ~= [(n - j) * row]; }
+
+    let first = cast!u32(positions.len);
+    let drop  = makeVec3(0.0f, SKIRT * layout.size / cast!f32(layout.tiles), 0.0f);
+    for k in around {
+        positions ~= [positions[k] - drop];
+        normals ~= [normals[k]];
+        tangents ~= [tangents[k]];
+        uvs ~= [uvs[k]];
+    }
+
+    for i, k in around {
+        let next = if i + 1us == around.len { 0us } else { i + 1us };
+        let a = cast!u32(k), b = cast!u32(around[next]);
+        let c = first + cast!u32(i), d = first + cast!u32(next);
+        indices ~= [a, b, c, b, d, c];
+    }
+
+    let mut array = MeshArray();
+    array.positions = alias positions;
+    array.normals = alias normals;
+    array.tangents = alias tangents;
+    array.textureUVs = alias uvs;
+    (array, indices)
+}
+
+/**
+ * @returns: a tile of a ground, with its levels of detail
+ * @params:
+ *    - x, z: the place of the tile, among those of the ground
+ *    - material: the material it is drawn with
+ * */
+pub fn tileAsset(layout: TileLayout, heights: &HeightMap, x: u32, z: u32, material: &MaterialAsset)-> dmut &MeshAsset {
+    let (array, indices) = tileMesh(layout, heights, x, z);
+    let lods             = buildLodChain(array.positions, indices, maxError-> MAX_ERROR);
+    let dmut parts = copy [
+        SubMesh(name-> "ground", geometry-> alias copy MeshGeometry(array, lods), material-> material, textured-> true),
+    ];
+
+    copy MeshAsset(f"plugin:/terrain/tile/${x}/${z}", alias parts, lods-> true)
+}
+
+/**
+ * @returns: the points of a whole ground and the indices of its triangles, those of its tiles without their skirts, each
+ * point once
+ * */
+pub fn groundTriangles(layout: TileLayout, heights: &HeightMap)-> ([vec3], [u32]) {
+    let side                  = layout.tiles * layout.cells;
+    let row                   = side + 1u32;
+    let mut positions: [vec3] = [];
+    for j in 0u32 .. row {
+        for i in 0u32 .. row {
+            positions ~= [layout.pointAt(heights, cast!i32(i), cast!i32(j))];
+        }
+    }
+
+    let mut indices: [u32] = [];
+    for j in 0u32 .. side {
+        for i in 0u32 .. side {
+            let a = j * row + i;
+            indices ~= [a, a + row, a + 1u32, a + 1u32, a + row, a + row + 1u32];
+        }
+    }
+
+    (positions, indices)
+}
