@@ -1,0 +1,176 @@
+in nav_baker;
+
+use balder::math::{bounds, quaternion, utils, vector};
+use balder::scene::{navigation::_, physics};
+
+use integration::utils::compare;
+
+use std::math;
+
+/**
+ * Add a box to solids
+ * */
+pub fn addBox(ref mut solids: [NavSolid], size: vec3, at: vec3, owned: bool = true) {
+    NavSolid::ofCollider(Collider(ColliderShape::box(size), translation(at)), owned, ref solids);
+}
+
+/**
+ * @returns: the area of the ground of a mesh, in square metres
+ * */
+fn areaOf(mesh: &NavMesh)-> f32 {
+    let mut res = 0.0f;
+    for r in mesh.rects { res += cast!f32((r.x1 - r.x0) * (r.z1 - r.z0)) * mesh.settings.cell * mesh.settings.cell; }
+    res
+}
+
+/**
+ * @returns: the highest ground of a mesh
+ * */
+fn highestOf(mesh: &NavMesh)-> f32 {
+    let mut res = -1000.0f;
+    for r in mesh.rects if r.high > res { res = r.high; }
+    res
+}
+
+__test a_floor_is_walked_up_to_a_radius_from_its_sides {
+    let mut solids: [NavSolid] = [];
+    addBox(ref solids, makeVec3(10.0f, 1.0f, 10.0f), makeVec3(0.0f, -0.5f, 0.0f));
+    let mesh = NavBaker::bake(solids, NavSettings());
+    assert(mesh.rects.len == 1us && mesh.links.len == 0us && mesh.doors.len == 0us);
+
+    // the cells a side is over count whole
+    let r = mesh.rects[0], c = mesh.settings.cell;
+    for v in [cast!f32(r.x0) * c, cast!f32(r.z0) * c] { assert(near(v, -4.6f, tolerance-> 0.21f)); }
+    for v in [cast!f32(r.x1) * c, cast!f32(r.z1) * c] { assert(near(v, 4.6f, tolerance-> 0.21f)); }
+    assert(near(r.low, 0.0f, tolerance-> 0.001f) && near(r.high, 0.0f, tolerance-> 0.001f));
+}
+
+__test nothing_owned_gives_an_empty_mesh {
+    let mut solids: [NavSolid] = [];
+    addBox(ref solids, makeVec3(10.0f, 1.0f, 10.0f), makeVec3(0.0f, -0.5f, 0.0f), owned-> false);
+    assert(NavBaker::bake(solids, NavSettings()).rects.len == 0us);
+    assert(NavBaker::bake([], NavSettings()).rects.len == 0us);
+}
+
+__test the_inside_of_a_solid_and_what_is_under_a_low_ceiling_are_not_walked {
+    let mut solids: [NavSolid] = [];
+    addBox(ref solids, makeVec3(20.0f, 1.0f, 10.0f), makeVec3(0.0f, -0.5f, 0.0f));
+    let open = areaOf(NavBaker::bake(solids, NavSettings()));
+
+    // a block four metres high: its inside is high enough to stand in, its top is walked
+    let mut block = solids;
+    addBox(ref block, makeVec3(6.0f, 4.0f, 10.0f), makeVec3(7.0f, 2.0f, 0.0f));
+    let walled     = NavBaker::bake(block, NavSettings());
+    let mut inside = 0us;
+    for r in walled.rects if r.low < 1.0f && cast!f32(r.x1) * 0.2f > 4.0f { inside += 1us; }
+    assert(inside == 0us && near(highestOf(walled), 4.0f, tolerance-> 0.001f));
+
+    let mut under = solids;
+    addBox(ref under, makeVec3(6.0f, 0.2f, 10.0f), makeVec3(7.0f, 1.5f, 0.0f));
+    let low = NavBaker::bake(under, NavSettings());
+    for r in low.rects { assert(r.high > 1.0f || cast!f32(r.x1) * 0.2f <= 4.0f); }
+
+    let mut roofed = solids;
+    addBox(ref roofed, makeVec3(6.0f, 0.2f, 10.0f), makeVec3(7.0f, 2.5f, 0.0f));
+    assert(areaOf(NavBaker::bake(roofed, NavSettings())) > open);
+}
+
+__test a_slope_is_walked_until_it_is_too_steep {
+    for degrees in [20.0f, 40.0f, 60.0f] {
+        let q = Quaternion::fromAxisAngle(cast!f32(math::PI) * degrees / 180.0f, makeVec3(0.0f, 0.0f, 1.0f));
+        let ramp                   = Collider(ColliderShape::box(makeVec3(12.0f, 0.5f, 6.0f)), q.matrix());
+        let mut solids: [NavSolid] = [];
+        NavSolid::ofCollider(ramp, true, ref solids);
+        let mesh = NavBaker::bake(solids, NavSettings());
+        assert((mesh.rects.len != 0us) == (degrees < 45.0f));
+    }
+}
+
+__test stairs_are_one_ground_and_a_high_step_cuts_it {
+    for rise in [0.2f, 0.5f] {
+        let mut solids: [NavSolid] = [];
+        for i in 0 .. 10 {
+            let top = cast!f32(i) * rise;
+            addBox(ref solids, makeVec3(1.0f, 1.0f, 4.0f), makeVec3(cast!f32(i), top - 0.5f, 0.0f));
+        }
+
+        let dmut graph = copy NavGraph();
+        graph:.add(1us, NavBaker::bake(solids, NavSettings(island-> 0.0f, radius-> 0.2f)));
+        let path = graph.findPath(vec3(), makeVec3(9.0f, 9.0f * rise, 0.0f), reach-> 0.5f);
+        assert(path.whole == (rise < 0.3f));
+    }
+}
+
+/**
+ * @returns: stairs of a mesh going up toward +x from 0 to four metres, 3 wide, the edge of each step bevelled too steep to be walked
+ * */
+fn bevelledStairs()-> Collider {
+    let mut points: [vec3]        = [];
+    let mut profile: [(f32, f32)] = copy [(-3.0f, 0.0f)];
+    let mut triangles: [u32]      = [];
+    for i in 0 .. 20 {
+        // some cells hold the bevel of a step and nothing of its top
+        let x = cast!f32(i) * 0.3f - 0.01f, y = cast!f32(i) * 0.2f;
+        profile ~= [(x, y), (x, y + 0.15f), (x + 0.02f, y + 0.2f)];
+    }
+
+    profile ~= [(9.0f, 4.0f)];
+    for p in profile { points ~= [makeVec3(p._0, p._1, -1.5f), makeVec3(p._0, p._1, 1.5f)]; }
+    for i in 0us .. profile.len - 1us {
+        let k = cast!u32(i * 2us);
+        triangles ~= [k, k + 1u32, k + 3u32, k, k + 3u32, k + 2u32];
+    }
+
+    Collider(ColliderShape::mesh(copy TriangleBvh(points, triangles)), translation(vec3()))
+}
+
+__test the_bevel_of_the_steps_does_not_cut_the_stairs {
+    let mut solids: [NavSolid] = [];
+    NavSolid::ofCollider(bevelledStairs(), true, ref solids);
+    let mesh     = NavBaker::bake(solids, NavSettings());
+    let dmut way = copy NavGraph();
+    assert(way:.add(1us, mesh));
+    let path = way.findPath(makeVec3(-2.0f, 0.0f, 0.0f), makeVec3(8.0f, 4.0f, 0.0f));
+    assert(path.whole && near(path.points[$ - 1us].y, 4.0f, tolerance-> 0.01f));
+}
+
+__test the_islands_too_small_are_dropped {
+    let mut solids: [NavSolid] = [];
+    addBox(ref solids, makeVec3(10.0f, 1.0f, 10.0f), makeVec3(0.0f, -0.5f, 0.0f));
+    addBox(ref solids, makeVec3(1.6f, 1.0f, 1.6f), makeVec3(12.0f, -0.5f, 0.0f));
+    assert(NavBaker::bake(solids, NavSettings()).rects.len == 1us);
+    assert(NavBaker::bake(solids, NavSettings(island-> 0.0f)).rects.len > 1us);
+}
+
+__test a_mesh_is_read_from_its_file_as_it_was_written {
+    let mut solids: [NavSolid] = [];
+    addBox(ref solids, makeVec3(10.0f, 1.0f, 10.0f), makeVec3(0.0f, -0.5f, 0.0f));
+    addBox(ref solids, makeVec3(10.0f, 1.0f, 10.0f), makeVec3(10.0f, -0.4f, 0.0f), owned-> false);
+    addBox(ref solids, makeVec3(2.0f, 3.0f, 2.0f), makeVec3(1.0f, 1.5f, 0.0f));
+    let mesh = NavBaker::bake(solids, NavSettings());
+    assert(mesh.links.len != 0us && mesh.doors.len != 0us);
+
+    let file = "/tmp/balder_nav_baker_test.nav";
+    {
+        mesh.save(file);
+        let read = copy NavMesh::fromFile(file);
+        assert(
+            read.rects.len == mesh.rects.len && read.links.len == mesh.links.len && read.doors.len == mesh.doors.len,
+        );
+        for i, r in mesh.rects {
+            let o = read.rects[i];
+            assert(o.x0 == r.x0 && o.z0 == r.z0 && o.x1 == r.x1 && o.z1 == r.z1
+                   && near(o.high, r.high, tolerance-> 0.001f));
+            assert(near(o.atMost, r.atMost, tolerance-> 0.001f));
+        }
+
+        for i, l in mesh.links {
+            let o = read.links[i];
+            assert(o.from == l.from && o.to == l.to && o.side == l.side && o.first == l.first && o.end == l.end);
+        }
+
+        assert(read.doors[0].rect == mesh.doors[0].rect && near(read.settings.radius, 0.4f, tolerance-> 0.001f));
+    } catch {
+        _ => { assert(false); }
+    }
+}
