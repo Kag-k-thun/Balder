@@ -23,10 +23,8 @@ layout (location = 6) in vec4 inPrevious;
 layout (location = 7) flat in uvec4 inDebug;
 #endif
 
-#ifdef BALDER_GRAPH
-// The position in world space, for the graph of the material (see SurfaceShader)
-layout (location = 8) in vec3 inPosition;
-#endif
+// The position in world space, from the eye
+layout (location = 8) in vec3 inFromEye;
 
 // The normal, folded by octEncode
 layout (location = 0) out vec2 normals;
@@ -53,6 +51,7 @@ layout (set = 0, binding = 3) uniform sampler2D metallicRoughnessMap;
 layout (set = 0, binding = 4) uniform sampler2D normalMap;
 layout (set = 0, binding = 5) uniform sampler2D occlusionMap;
 layout (set = 0, binding = 6) uniform sampler2D emissiveMap;
+layout (set = 0, binding = 8) uniform sampler2D heightMap;
 #else
 // The images of the materials of the scene (see ImageTable), the index 0 being no image
 layout (set = 2, binding = 0) uniform sampler2D images [4096];
@@ -84,6 +83,10 @@ struct Material {
     uint normalImage;
     uint occlusionImage;
     uint emissiveImage;
+    uint heightImage;
+
+    // How far under the surface the black of the height map is, in world units
+    float heightDepth;
 };
 
 // The materials of the scene, by the index the material word of an object holds
@@ -185,20 +188,54 @@ struct Surface {
     vec3 normal;
 };
 
+// The changes of the texture coordinates to the next pixel across and down before the heights move them, which breaks them
+// where a height hides another, and whether the material has heights
+vec2 uvAcross, uvDown;
+bool raised;
+
 #ifdef BALDER_BOUND_MAPS
+/**
+ * @returns: the texel of a map of the material
+ */
+vec4 texel (sampler2D map, vec2 uv) {
+    return raised ? textureGrad (map, uv, uvAcross, uvDown) : texture (map, uv);
+}
+
+/**
+ * @returns: true iff the material has a height map, the one standing for none being a single texel
+ */
+bool hasHeights (Material mat) {
+    return mat.heightDepth > 0.0 && textureSize (heightMap, 0).x > 1;
+}
+
+/**
+ * @returns: the height of the surface, 1 at its top and 0 at its bottom, read in a level of the height map
+ */
+float heightAt (Material mat, vec2 uv, float level) {
+    return textureLod (heightMap, uv, level).r;
+}
+
+/**
+ * @returns: the level of the height map the pixel reads, in x, then the size of this level in texels
+ */
+vec3 heightLevel (Material mat, vec2 uv) {
+    float level = textureQueryLod (heightMap, uv).x;
+    return vec3 (level, vec2 (textureSize (heightMap, int (level))));
+}
+
 /**
  * @returns: the surface the maps of the material give
  */
 Surface mappedSurface (Material mat, vec2 uv) {
-    vec4 metallicRoughness = texture (metallicRoughnessMap, uv);
+    vec4 metallicRoughness = texel (metallicRoughnessMap, uv);
 
     Surface s;
-    s.baseColor = texture (baseColorMap, uv).rgb;
-    s.occlusion = texture (occlusionMap, uv).r;
+    s.baseColor = texel (baseColorMap, uv).rgb;
+    s.occlusion = texel (occlusionMap, uv).r;
     s.metallic = metallicRoughness.b;
     s.roughness = metallicRoughness.g;
-    s.emissive = texture (emissiveMap, uv).rgb;
-    s.normal = bentNormal (texture (normalMap, uv).xyz, mat.normalStrength);
+    s.emissive = texel (emissiveMap, uv).rgb;
+    s.normal = bentNormal (texel (normalMap, uv).xyz, mat.normalStrength);
     return s;
 }
 #else
@@ -211,7 +248,30 @@ vec4 texel (uint image, vec2 uv, vec4 none) {
         return none;
     }
 
-    return texture (images [nonuniformEXT (image)], uv);
+    return raised ? textureGrad (images [nonuniformEXT (image)], uv, uvAcross, uvDown)
+                  : texture (images [nonuniformEXT (image)], uv);
+}
+
+/**
+ * @returns: true iff the material has a height map
+ */
+bool hasHeights (Material mat) {
+    return mat.heightDepth > 0.0 && mat.heightImage != 0u;
+}
+
+/**
+ * @returns: the height of the surface, 1 at its top and 0 at its bottom, read in a level of the height map
+ */
+float heightAt (Material mat, vec2 uv, float level) {
+    return textureLod (images [nonuniformEXT (mat.heightImage)], uv, level).r;
+}
+
+/**
+ * @returns: the level of the height map the pixel reads, in x, then the size of this level in texels
+ */
+vec3 heightLevel (Material mat, vec2 uv) {
+    float level = textureQueryLod (images [nonuniformEXT (mat.heightImage)], uv).x;
+    return vec3 (level, vec2 (textureSize (images [nonuniformEXT (mat.heightImage)], int (level))));
 }
 
 /**
@@ -231,6 +291,58 @@ Surface mappedSurface (Material mat, vec2 uv) {
 }
 #endif
 
+// The fewest and the most heights read along the way of the eye under the surface
+const float FEWEST_HEIGHTS = 4.0;
+const float MOST_HEIGHTS = 24.0;
+
+// The least cosine between the eye and the normal the way under the surface is computed with: the more it is grazing, the
+// longer the way, the heights read being then too far from each other
+const float LEAST_FACING = 0.15;
+
+/**
+ * @returns: the texture coordinates where the eye meets the surface the heights of the material make under its geometry
+ * (parallax occlusion mapping): the heights are read along the way of the eye until it is under one, the crossing being
+ * found between the last two
+ * @info: the way is turned in texture coordinates by their derivatives in world space, the depth being in world units
+ * whatever the tiling and the scale of the object. It fades out where it is no more than a few pixels, far away
+ */
+vec2 seenThrough (Material mat, vec2 uv) {
+    vec3 across = dFdx (inFromEye), down = dFdy (inFromEye);
+    float pixel = max (min (length (across), length (down)), 1e-9);
+    float depth = mat.heightDepth * smoothstep (1.0, 4.0, mat.heightDepth / pixel);
+
+    // read here, the derivatives being undefined past a branch
+    vec3 level = heightLevel (mat, uv);
+
+    vec3 N = normalize (inNormals);
+    vec3 alongAcross = cross (down, N), alongDown = cross (N, across);
+    float area = dot (across, alongAcross);
+    if (depth <= 0.0 || abs (area) < 1e-20) {
+        return uv;
+    }
+
+    // the way of the eye along the surface as it goes down to the bottom, then in texture coordinates
+    vec3 toEye = normalize (-inFromEye);
+    float facing = dot (N, toEye);
+    vec3 way = (N * facing - toEye) * depth / max (facing, LEAST_FACING);
+    vec2 shift = (uvAcross * dot (way, alongAcross) + uvDown * dot (way, alongDown)) / area;
+
+    float count = ceil (clamp (length (shift * level.yz), FEWEST_HEIGHTS, MOST_HEIGHTS));
+    float before = 1.0 - heightAt (mat, uv, level.x), at = 0.0;
+    for (float i = 1.0; i <= count; i += 1.0) {
+        float next = i / count;
+        float gap = 1.0 - heightAt (mat, uv + shift * next, level.x) - next;
+        if (gap <= 0.0) {
+            return uv + shift * mix (at, next, before / max (before - gap, 1e-6));
+        }
+
+        before = gap;
+        at = next;
+    }
+
+    return uv + shift;
+}
+
 #ifdef BALDER_GRAPH
 // The camera, laid out as the vertex shader reads it
 layout (set = 1, binding = 0) uniform Camera {
@@ -245,6 +357,9 @@ layout (set = 1, binding = 0) uniform Camera {
     // The seconds the scene was ticked for
     float time;
 } camera;
+
+// The position in world space, for the graph of the material (see SurfaceShader)
+vec3 inPosition = inFromEye + camera.eyePos;
 
 /**
  * @returns: a value in [0, 1] picked by the corner of a grid
@@ -276,7 +391,7 @@ float noise (vec3 p) {
  * @returns: how much the surface is seen from the side, from 0 facing the eye to 1 at its edges
  */
 float fresnel (float power) {
-    float facing = dot (normalize (inNormals), normalize (camera.eyePos - inPosition));
+    float facing = dot (normalize (inNormals), normalize (-inFromEye));
     return pow (1.0 - clamp (facing, 0.0, 1.0), max (power, 1e-3));
 }
 
@@ -338,6 +453,13 @@ void main() {
 
     Material mat = materials [inMaterial & ~OUTLINED];
     vec2 uv = inUV * mat.tiling + mat.offset;
+
+    uvAcross = dFdx (uv);
+    uvDown = dFdy (uv);
+    raised = hasHeights (mat);
+    if (raised) {
+        uv = seenThrough (mat, uv);
+    }
 
     Surface s = mappedSurface (mat, uv);
 

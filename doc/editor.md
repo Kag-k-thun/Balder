@@ -351,7 +351,7 @@ the assets, shared by every mesh node drawing it, so a change is seen at once in
   alone (the debug views of a camera, see `doc/render-graph.md`). Each tab keeps how its preview shows it.
 - **Properties.** Grouped by what they do, each factor with the map multiplying it: the base colour (three fields, no
   colour picker yet, BAL-130), the metalness, the roughness and the specular with their map, the normal strength and
-  the normal map, the occlusion, the emissive colour and its HDR strength, and the tiling and the offset of the texture
+  the normal map, the height map and its depth in metres, the occlusion, the emissive colour and its HDR strength, and the tiling and the offset of the texture
   coordinates. A map is a path, applied when Enter is pressed, chosen by … or removed by ×. The steps of one field are
   undone as one change (`MaterialCommand`). *Graph* names the blueprint giving the surface, and has a row for each of its
   parameters (see `doc/assets.md`).
