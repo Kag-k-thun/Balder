@@ -227,8 +227,23 @@ one for the skinned ones, and those of the graphs (see `doc/assets.md`), each sh
 - **Without the array.** The array needs `shaderSampledImageArrayNonUniformIndexing` (Vulkan 1.2) and room for its images in
   the limits of the device (`VulkanDevice.getMaxTextureArray`). Where they are missing, or with `texture-array = false` in
   the `[vulkan]` table of the configuration, the scene draws with the shader named by the `bound` key of the config,
-  `pbr_bound.toml`: the same body with its five maps bound one by one, one multi-draw for each set of maps. The materials
+  `pbr_bound.toml`: the same body with its six maps bound one by one, one multi-draw for each set of maps. The materials
   made as graphs are always drawn this way, their shader being compiled from it once for every device.
+
+### The heights of the materials
+
+The materials with a height map are drawn with parallax occlusion mapping (`seenThrough` in `pbr.glsl`): the g-buffer reads
+the heights along the way of the eye under the surface until it meets them, and the other maps are read there.
+
+- **In world units.** The way is turned in texture coordinates by their derivatives in world space, so the depth holds
+  whatever the tiling, the scale of the object or its skin, and needs no tangent.
+- **Its cost.** From 4 to 24 heights are read, no more than the texels crossed. The effect fades out where the depth is under
+  4 pixels, and is gone under 1. A material without a height map reads nothing more. On an Intel Lunar Lake iGPU, a scene
+  of 1920 x 1080 filled by such walls takes about 1 ms more.
+- **Its levels.** The maps are read with the derivatives of the coordinates before they are moved (`textureGrad`), which break
+  where a height hides another. The images of a graph are read at the coordinates moved too, but with their own derivatives.
+- **What it is not.** The geometry stays flat: the edges of a mesh, its depth, its shadows and the ambient occlusion do not
+  know of the heights, and the surface does not shadow itself.
 
 ## Skinning
 

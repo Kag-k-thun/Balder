@@ -75,9 +75,10 @@ normal-map = "res:/textures/brick_normal.png"
 | `base-color`, `emissive` | a linear colour, multiplying the texels of the map of the same name (decoded from sRGB) |
 | `metallic`, `roughness`, `specular`, `occlusion` | as `MaterialConfig` has them |
 | `normal-strength` | how far the normal map bends the normals (the scale of the normal texture of glTF), 0 flat, 1 as the map is |
+| `height-depth` | how far under the surface the black of the height map is, in world units, 0.02 by default |
 | `emissive-strength` | the factor of the emissive colour, above 1 for an HDR glow |
 | `tiling-u`, `tiling-v`, `offset-u`, `offset-v` | the texture coordinates of every map: those of the vertices times the tiling plus the offset |
-| `base-color-map`, `metallic-roughness-map`, `normal-map`, `occlusion-map`, `emissive-map` | the path of a texture, the maps as `MaterialMaps` has them |
+| `base-color-map`, `metallic-roughness-map`, `normal-map`, `occlusion-map`, `emissive-map`, `height-map` | the path of a texture, the maps as `MaterialMaps` has them |
 | `graph` | the path of a blueprint of the kind `material`, giving the surface (see *The graph of a material*) |
 | `parameters` | the values given to the parameters of the graph, `"heat = 2; tint = 1, 0.4, 0.1"`, the others having those of the graph |
 
@@ -94,6 +95,15 @@ maps changed is drawn again by a new mesh, where the old one was among the child
 
 The built-in cube, sphere and plane have texture coordinates and tangents: an image is whole on each face of the cube and on
 the plane, and wraps the sphere once.
+
+The height map gives a surface a depth without a triangle more (see *The heights of the materials* in
+`doc/render-graph.md`): red, its white is the surface of the mesh and its black `height-depth` under it. glTF has no such
+map: a `.gltf` or a `.glb` names it in the `extras` of the material, where Blender writes the custom properties, under the
+names of the entries of a `.material` file (`GltfHeights`); the path is relative to the file, or qualified:
+
+```
+{ "name": "wall", "extras": { "height-map": "wall_height.png", "height-depth": 0.05 } }
+```
 
 ### The graph of a material
 
