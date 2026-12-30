@@ -269,13 +269,15 @@ The nodes of Balder have signals too, connected in the same way, those of an act
 | body, character | `contact-began`, `contact-stayed`, `contact-ended` | `&PhysicsBody3D` |
 | interface layer | `chosen` | a text |
 | screen | `opened`, `closed`, and `chosen` as a layer | none, a text |
+| spawner | `spawned`, an instance created; `emptied`, all of them gone | a node, none |
 
 A `SensorHit` tells the sensor, the body, the point, the normal and the direction (see *Sensors* in `doc/physics.md`). A
 signal of the class of one of these names hides it.
 
 ### `#[slot (name)]`, on a method: a slot
 
-The screens have slots of their own, `open` and `close` (see *The screens*), an actor over `GameScreen` too.
+The screens have slots of their own, `open` and `close` (see *The screens*), an actor over `GameScreen` too, and the spawners
+`start`, `stop` and `restart` (see *The spawners*).
 
 A method taking the payload of the signals connected to it: `open (mut self)` takes the signals of no payload,
 `push (mut self, force: f32)` the signals of a number. A signal is connected to a slot only when the types match
@@ -359,6 +361,40 @@ cannot be read is logged as an error, and left out.
 Reading the files of a prefab takes a while the first time: `Assets::preload(path)` loads them as the scene starts (see
 `doc/assets.md`). The places are the markers of the scene, by their purpose for one:
 `Marker3D::ofPurpose(alias self:.getRoot(), MarkerPurpose::SPAWN)`.
+
+`scene:.instantiateUnder(alias node, path, place, placed)` puts the instance under a node instead, its place in the space of
+that node: it leaves with it.
+
+### The spawners
+
+Most of what a game adds needs no code: a `Spawner3D` (*Add ▸ World ▸ Spawner*, `spawner` in a scene file) creates instances of
+prefabs while the scene is played, under itself.
+
+```
+node #33333333-3333-4333-8333-333333333333 spawner "wolves" {
+    position: 12 0 4;
+    choices: { prefab: "res:/prefabs/wolf.scene"; weight: 3; }
+             { prefab: "res:/prefabs/bear.scene"; };
+    total: 4;
+    together: 2;
+    delay: 1.5;
+    active: false;
+    on-emptied: #11111111-1111-4111-8111-111111111111 open;
+}
+```
+
+- **What**: `choices`, each as likely as its weight. The choice follows the seed of the run (see `startRun`): the same instance is of
+  the same prefab each time it is created in a run.
+- **Where**: at the spawn points (markers of the purpose `spawn`) right under the spawner, each in turn, or at the spawner without any.
+- **How many**: `total` in all, 0 for no end (1 by default); `together` at once, 0 for all of them; `delay` seconds from one to the next.
+  With neither a total nor a number at once, there is one at a time.
+- **When**: from the start, or, `active` being false, once its slot `start` is called, by a sensor or a lever for one. `stop` creates no
+  more, those there staying, and `restart` removes every instance and begins again.
+- **Signals**: `spawned`, with each instance, and `emptied`, once all those of a total are gone.
+
+An instance is gone once it is removed from the scene, or once the game tells it: an actor whose body stays where it fell calls
+`spawner:.leave(self)`, the spawner being its parent. The instances leave with the zone of the spawner. A zone loaded again, or a save
+read, has those not gone, new, at their places; `forgetState("spawner")` brings them all back.
 
 ## Clips
 

@@ -611,6 +611,8 @@ played, back once it is stopped.
   selected alone, a white square on each face drags the face along its normal, the opposite face staying where it is (a
   sphere and the sides of a capsule growing about their centre). A *sensor* (`Sensor3D`) is a volume telling the bodies it
   meets (see *Animated characters*), no part of a compound and not turned into a body.
+- **Spawners**: a *spawner* (`Spawner3D`) creates instances of prefabs under it while the scene is played, at the spawn points
+  under it (see *The spawners* in `doc/actors.md`).
 - **Worlds**: a *world* (`World3D`) loads and releases its *zones* (`Zone3D`), scenes of the project, around a node while the
   scene is played (see *Worlds and zones* in `doc/actors.md`). *Add ▸ World ▸ Zone* puts a zone under the world selected, or the one
   of the zone selected; it is sized as a volume, and the nodes put under it are its stand-in.
@@ -938,6 +940,7 @@ is the order of the nodes (`Node::getChildrenInOrder`), which the outline shows 
 | `animations`, `clip`, `machine`, `clip-speed` | mesh, skinned | the files of its clips besides its model file, assets of the kind `animation` (`animations: @moves;`); the name of the clip it starts with, played in a loop (none: its rest pose); the blueprint of the state machine it runs instead (`machine: @states;`); how fast it plays its clips (1) |
 | `light`, `color`, `intensity`, `direction`, `range`, `inner-angle`, `outer-angle`, `shadows` | light | `direction`, `point` or `spot`, then as `Light` has them |
 | `purpose`, `tags` | marker | `generic`, `spawn`, `waypoint` or `socket`; strings (`tags: "enemy" "boss";`) |
+| `choices`, `active`, `total`, `together`, `delay`, `gone` | spawner | structures of a `prefab` and a `weight`; whether it creates instances; how many in all, at once, and the seconds between two; the numbers of those gone (see *The spawners* in `doc/actors.md`) |
 | `joint` | marker, `socket` | the name of the joint it follows, of the skinned mesh it is right under (`joint: "handslot.r";`) |
 | `curve`, `closed` | path | `catmull-rom` or `bezier`; whether the curve goes back to its first point (`false`) |
 | `shape`, `size`, `radius`, `height` | volume, sensor | `box`, `sphere` or `capsule`; the sides of a box, the radius of a sphere or a capsule, the height of a capsule, its caps included (only the entries of its shape are written) |
