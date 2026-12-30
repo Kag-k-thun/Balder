@@ -630,10 +630,49 @@ fn onNear(mut self) { addScene("cave"); }
 fn onFar(mut self) { removeScene("cave"); }
 ```
 
-Its nodes are built over several updates under a node of the name of the scene, its actors last, all at once; its cameras
-draw nothing. `changeScene` drops the scenes added.
+Its nodes are built a few at each update under a node of the name of the scene, and nothing ticks in it until they are all
+there; its cameras draw nothing. A scene removed leaves the same way, its nodes over several updates, nothing ticking in it any
+more from the start. `changeScene` drops the scenes added.
 
 What goes from a scene to the next (a title, the levels, the end) can be written in a script, without code: see `doc/flow.md`.
+
+### Worlds and zones
+
+A world too large to be loaded whole is cut in **zones**, each a scene of the project, loaded and released around the player
+without a loading screen. The scene played holds a **world** (`World3D`) and, under it, a **zone** (`Zone3D`) for each of them
+(*Add ▸ World* in the editor):
+
+```
+node #… world "world" {
+    target: #…;
+    margin: 4;
+    budget: 1024;
+}
+
+node #… zone "castle" {
+    parent: #…;
+    scene: "castle";
+    neighbours: "road" "crypt";
+    size: 80 60 80;
+}
+```
+
+- The world follows the node `target`, or the active camera without one.
+- The zones the node followed is in are loaded, with those they name as `neighbours`: what matters is where the player can
+  go, not what the camera sees. A zone is left once the node is out of its volume by `margin`, so that walking along a border
+  loads nothing twice. Out of every zone, the last one stays.
+- `budget` is the memory, in MB, under which the zones left are kept, for a player coming back: over it, the furthest goes
+  first. `0`, the default, releases them at once.
+- The nodes under a zone are its **stand-in**, a light mesh of what is seen from afar: drawn while the scene of the zone is
+  not there, out of the scene while it is.
+- The scene of a zone is laid out in the coordinates of the world: moving the zone does not move it. Its name must not be
+  the one of another node under the root of the scene played.
+
+A zone entered before all its nodes are there, its colliders included, is **late**: the game waits (`Scene.held`) while the
+rest is built faster, rather than letting the player fall through the ground. Seeing it happen means that the zones are too
+small for the speed of the player, or that a neighbour is missing. The first zones are loaded under the loading screen.
+
+What is saved of a zone is kept when it is released, and given back when it is loaded again (see *Saves*).
 
 ## The files of the player
 
