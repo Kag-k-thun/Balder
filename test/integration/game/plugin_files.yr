@@ -1,0 +1,209 @@
+in plugin_files;
+
+use balder::core::error;
+use balder::game::{game_export, game_library, plugin, plugins, project, resource_set};
+use balder::utils::path;
+
+use std::fs;
+
+/**
+ * @returns: a directory holding a plugin, without a library: its plugin.toml, and a texture in its res/
+ * @params:
+ *    - name: the name of the plugin
+ *    - rest: the lines of its plugin.toml after its name
+ * */
+fn pluginNamed(name: [c8], rest: [c8] = "")-> Path
+    throws FsError
+{
+    let dir = tempDirectory(prefix-> "balder_plugin_");
+    writeFile(dir.push(Plugin::FILE), f"name = \"${name}\"\n${rest}");
+    createDir(dir.push("res/textures"), recursive-> true);
+    writeFile(dir.push("res/textures/foam.png"), "not read");
+    dir
+}
+
+/**
+ * @returns: the directory of a project using plugins, without a scene
+ * @params:
+ *    - plugins: the lines of its table [plugins]
+ *    - rest: the tables after it
+ * */
+fn projectUsing(plugins: [c8], rest: [c8] = "")-> Path
+    throws FsError
+{
+    let dir = tempDirectory(prefix-> "balder_plugins_");
+    writeFile(dir.push(Project::FILE), f"name = \"Test\"\n\n[plugins]\n${plugins}${rest}");
+    dir
+}
+
+__test a_plugin_is_read_from_its_file {
+    let dir = pluginNamed("water", rest-> "description = \"Lakes\"\nneeds = [\"terrain\"]\ninclude = [\"textures\"]\n");
+    let p = copy Plugin(dir.toStr());
+    removeDir(dir, recursive-> true);
+
+    assert(p.name == "water" && p.description == "Lakes" && p.needs == ["terrain"]);
+    assert(p.include == ["plugin:/water/textures"]);
+}
+
+__test the_classes_of_a_plugin_are_named_after_it {
+    let dir = pluginNamed("water");
+    let p   = copy Plugin(dir.toStr());
+    removeDir(dir, recursive-> true);
+
+    assert(p.accepts("water") && p.accepts("water-fall"));
+    assert(!p.accepts("waterfall") && !p.accepts("door") && !p.accepts("water-"));
+}
+
+__test a_directory_without_a_plugin_and_a_wrong_name_are_refused {
+    let empty       = tempDirectory(prefix-> "balder_plugin_");
+    let named       = pluginNamed("Deep Water");
+    let mut refused = 0us;
+    for d in [empty, named] {
+        {
+            copy Plugin(d.toStr());
+        } catch {
+            _: &BalderError => { refused += 1us; }
+        }
+    }
+
+    removeDir(empty, recursive-> true);
+    removeDir(named, recursive-> true);
+    assert(refused == 2us);
+}
+
+__test a_plugin_comes_after_those_it_needs {
+    let a       = pluginNamed("boats", rest-> "needs = [\"water\"]\n");
+    let b       = pluginNamed("water", rest-> "needs = [\"terrain\"]\n");
+    let c       = pluginNamed("terrain");
+    let plugins = copy [copy Plugin(d.toStr()) for d in [a, b, c]];
+    for d in [a, b, c] { removeDir(d, recursive-> true); }
+
+    let (ordered, problems) = Plugins::ordered(plugins);
+    assert(problems.len == 0us && copy [p.name for p in ordered] == ["terrain", "water", "boats"]);
+
+    // without the terrain, neither can be loaded
+    let (none_, unmet) = Plugins::ordered(plugins[0us .. 2us]);
+    assert(none_.len == 0us && unmet.len == 2us);
+}
+
+__test two_plugins_needing_each_other_are_told {
+    let a       = pluginNamed("water", rest-> "needs = [\"terrain\"]\n");
+    let b       = pluginNamed("terrain", rest-> "needs = [\"water\"]\n");
+    let plugins = copy [copy Plugin(d.toStr()) for d in [a, b]];
+    for d in [a, b] { removeDir(d, recursive-> true); }
+
+    let (ordered, problems) = Plugins::ordered(plugins);
+    assert(ordered.len == 0us && problems.len == 2us);
+}
+
+__test a_project_keeps_the_plugins_it_lists {
+    let dir = projectUsing("water = \"../water\"\n");
+    let p   = copy Project::open(dir.toStr());
+    assert(p.plugins.len == 1us && p.plugins[0]._0 == "water");
+    assert(p.plugins[0]._1 == dir.parent().push("water").toStr());
+
+    p.save();
+    assert((copy Project::open(dir.toStr())).plugins == p.plugins);
+
+    // an exported game holds its plugins
+    createDir(dir.push("plugins/water"), recursive-> true);
+    assert(p.plugins[0]._1 == dir.push("plugins/water").toStr());
+    removeDir(dir, recursive-> true);
+}
+
+__test a_plugin_missing_or_listed_by_another_name_is_a_problem {
+    let water = pluginNamed("water");
+    let dir   = projectUsing(f"lake = \"${water.toStr()}\"\nsnow = \"nowhere\"\n");
+
+    let (found, problems) = Plugins::of_(copy Project::open(dir.toStr()));
+    removeDir(dir, recursive-> true);
+    removeDir(water, recursive-> true);
+    assert(found.len == 0us && problems.len == 2us);
+    assert(problems[0].plugin == "lake" && problems[1].plugin == "snow");
+}
+
+__test the_files_of_the_plugins_are_files_of_the_game {
+    let water = pluginNamed("water", rest-> "include = [\"textures\"]\n");
+    let dir   = projectUsing(f"water = \"${water.toStr()}\"\n");
+    let set   = copy ResourceSet(copy Project::open(dir.toStr()));
+    removeDir(dir, recursive-> true);
+    removeDir(water, recursive-> true);
+
+    assert(set.holds("plugin:/water/textures"));
+    assert(ResourceSet::exportedPath("/out/game", "plugin:/water/textures/foam.png")
+           == "/out/game/plugins/water/res/textures/foam.png");
+}
+
+__test a_plugin_that_cannot_be_read_stops_the_export {
+    let dir = projectUsing("water = \"nowhere\"\n");
+    let set = copy ResourceSet(copy Project::open(dir.toStr()));
+    removeDir(dir, recursive-> true);
+    assert(set.hasErrors);
+}
+
+__test an_exported_game_names_the_plugins_in_its_folder {
+    let told = "name = \"Test\"\n\n[plugins]\n# the lakes\nwater = \"/home/me/water\"\n\n[scenes]\nmain = "
+               ~ "\"res:/a.scene\"\n";
+    assert(GameExport::pluginsInside(told)
+           == "name = \"Test\"\n\n[plugins]\n# the lakes\nwater = \"plugins/water\"\n\n[scenes]\nmain = "
+              ~ "\"res:/a.scene\"\n");
+}
+
+__test a_project_of_plugins_alone_has_no_library {
+    let dir = projectUsing("water = \"../water\"\n");
+    assert(!GameLibrary::isIn(dir.toStr()));
+    writeFile(dir.push("gyllir.toml"), "");
+    assert(GameLibrary::isIn(dir.toStr()));
+    removeDir(dir, recursive-> true);
+}
+
+__test a_project_adds_the_plugins_of_the_engine {
+    let dir    = projectUsing("");
+    let dmut p = copy Project::open(dir.toStr());
+    p:.addPlugin("terrain");
+    p:.addPlugin("water", directory-> "/plugins/water");
+    let expected = copy [
+        ("terrain", getEnginePath().push("plugins/terrain").toStr()),
+        ("water", "/plugins/water"),
+    ];
+    assert(p.plugins == expected);
+
+    p.save();
+    assert((copy Project::open(dir.toStr())).plugins == expected);
+
+    p:.removePlugin("water");
+    removeDir(dir, recursive-> true);
+    assert(p.plugins.len == 1us && p.plugins[0]._0 == "terrain");
+}
+
+__test the_terrain_comes_with_the_engine {
+    assert("terrain" in copy [p.name for p in Plugins::available()]);
+}
+
+__test a_plugin_is_added_after_those_it_needs {
+    let a       = pluginNamed("boats", rest-> "needs = [\"water\"]\n");
+    let b       = pluginNamed("water", rest-> "needs = [\"terrain\"]\n");
+    let c       = pluginNamed("terrain");
+    let d       = pluginNamed("snow");
+    let plugins = copy [copy Plugin(x.toStr()) for x in [a, b, c, d]];
+    for x in [a, b, c, d] { removeDir(x, recursive-> true); }
+
+    assert(copy [p.name for p in Plugins::withNeeds(plugins[0], plugins)] == ["terrain", "water", "boats"]);
+    assert(copy [p.name for p in Plugins::withNeeds(plugins[3], plugins)] == ["snow"]);
+
+    // one missing does not hide the plugin asked for
+    assert(copy [p.name for p in Plugins::withNeeds(plugins[1], plugins[0us .. 2us])] == ["water"]);
+}
+
+__test a_plugin_of_files_alone_loads_without_a_library {
+    let crates = pluginNamed("crates");
+    let dir    = projectUsing(f"crates = \"${crates.toStr()}\"\n");
+    assert(!(copy Plugin(crates.toStr())).hasLibrary);
+
+    let problems = Plugins::load(copy Project::open(dir.toStr()));
+    writeFile(crates.push("gyllir.toml"), "");
+    assert((copy Plugin(crates.toStr())).hasLibrary);
+    removeDir(dir, recursive-> true);
+    removeDir(crates, recursive-> true);
+    assert(problems.len == 0us && Plugins::loaded().len == 0us);
+}
