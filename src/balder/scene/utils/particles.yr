@@ -1,0 +1,580 @@
+in particles;
+
+use balder::core::{_, application::_, application::window};
+use balder::core::config::shader::{_, loader};
+use balder::core::driver::subpass;
+use balder::core::shader::{_, buffers::_};
+use balder::math::{bounds, vector};
+use balder::scene::asset::assets;
+use balder::scene::node::node3D::camera;
+use balder::scene::node::node3D::visual::material::{_, maps, pbr};
+use balder::scene::particles::{emitter_shape, particle_effect, particle_run, surface_points};
+use balder::scene::utils::{blended_draw, image_table, material, particle_draws, particle_part, particle_shader};
+use balder::utils::{dense_map, log};
+
+use ::vulkan::core;
+
+/**
+ * The image of the particles without one, the shader making soft discs of them
+ * */
+def WHITE = "engine:/images/white.png";
+
+/**
+ * The systems of particles of a scene: a compute pass moves the particles of those the camera sees, after the g-buffer they hit is
+ * drawn, those that are meshes are then drawn in it, and the images of the others in the forward pass, among the blended
+ * materials
+ * @info: the systems have no recording of their own: one of them starting, ending or going out of sight changes what the
+ * recordings read (see ParticleDraws), one entering or leaving the scene alone makes them be done again
+ * */
+@final
+pub class ParticleScene {
+
+    let dmut _window: (&Window)?        = none;
+    let dmut _deferred: (&DrawSubpass)? = none;
+    let dmut _forward: (&DrawSubpass)?  = none;
+
+    // The names of the depth and of the normals of the g-buffer in the render graph
+    let mut _depth: [c8]   = "";
+    let mut _normals: [c8] = "";
+
+    let mut _camera: (&UniformBufferObject)?          = none;
+    let mut _lighting: [([c8], &UniformBufferObject)] = [];
+
+    // The systems, by the uniq id of their node
+    let dmut _systems: &DenseMap!{usize, dmut &ParticleDraws} = copy DenseMap!{usize, dmut &ParticleDraws} ();
+
+    // The shader moving the particles and the set of the camera and of the g-buffer, loaded with the first system
+    let dmut _move: (&RefCount!{&Shader})? = none;
+    let dmut _moveSet: (&DescriptorSet)?   = none;
+
+    // The shaders drawing the images and the meshes, loaded with the first system drawn by each
+    let dmut _sprites: (&ParticleShader)?    = none;
+    let dmut _meshes: (&ParticleShader)?     = none;
+    let mut _meshCfg: (&RasterShaderConfig)? = none;
+
+    // The geometries of the meshes
+    let dmut _geometry: (&GeometryPool)? = none;
+
+    pub self () {}
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =================================          CONFIGURATION          ==================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @params:
+     *    - window: the window of the scene
+     *    - deferred: the subpass of the deferred, moving the particles and drawing their meshes
+     *    - forward: the subpass of the forward pass, drawing their images
+     *    - depth, normals: the names of the images of the g-buffer in the render graph
+     *    - lighting: the uniforms of the lights of the scene, by their names in the shaders of the forward pass
+     * */
+    pub fn configure(
+        mut self,
+        dmut window: &Window,
+        dmut deferred: &DrawSubpass,
+        dmut forward: &DrawSubpass,
+        depth: [c8],
+        normals: [c8],
+        lighting: [([c8], &UniformBufferObject)],
+    ) {
+        self._window = (alias window)?;
+        self._deferred = (alias deferred)?;
+        self._forward = (alias forward)?;
+        self._depth = depth;
+        self._normals = normals;
+        self._lighting = lighting;
+    }
+
+    pub fn setCamera(mut self, ubo: &UniformBufferObject) {
+        self._camera = ubo?;
+        if let Ok(dmut set) = alias self._moveSet { set:.setUniform(UniformNames::CAMERA, ubo); }
+        if let Ok(dmut s) = alias self._sprites { s:.setCamera(ubo); }
+        if let Ok(dmut m) = alias self._meshes { m:.setCamera(ubo); }
+    }
+
+    /**
+     * @returns: true iif a system is in the scene, its particles to be moved
+     * */
+    @field
+    pub fn hasSystems(self)-> bool {
+        self._systems.len != 0us
+    }
+
+    /**
+     * @returns: true iif the particles of a system are images, the forward pass drawing them
+     * */
+    @field
+    pub fn hasSprites(self)-> bool {
+        for s in self._systems.values if !s.isMesh { return true; }
+        false
+    }
+
+    /**
+     * @returns: true iif the particles of a system are meshes, drawn in the g-buffer
+     * */
+    @field
+    pub fn hasMeshes(self)-> bool {
+        for s in self._systems.values if s.isMesh { return true; }
+        false
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          SYSTEMS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Give its place in the scene to the system of a node
+     * @info: an image, a mesh or a surface which cannot be read is told, the system going on without it
+     * @params:
+     *    - owner: the uniq id of the node
+     *    - effect: the effect it plays, not started
+     *    - seed: what the random values of its particles are drawn from
+     *    - images: the images of the materials of the scene
+     *    - materials: the materials of the scene
+     * @returns: the system, its time
+     * */
+    pub fn register(
+        mut self,
+        owner: usize,
+        effect: ParticleEffect,
+        seed: u32,
+        dmut images: &ImageTable,
+        dmut materials: &MaterialArray,
+    )-> dmut &ParticleDraws
+        throws BalderError
+    {
+        let dmut window = if let Ok(dmut w) = alias self._window { alias w } else {
+            throw copy BalderError("Particles in a scene which is not configured");
+        };
+
+        self:.loadMove(alias window);
+        let points                              = ParticleScene::surfaceOf(effect);
+        let dmut parts                          = self:.partsOf(alias window, effect, alias images, alias materials);
+        let dmut image: (&RefCount!{&Texture})? = none;
+        let mut hasImage                        = false;
+        if parts.len == 0us {
+            if effect.image != "" {
+                {
+                    let dmut texture = window:.loadResource!{&Texture2D} (effect.image, false);
+                    image = (alias texture)?;
+                    hasImage = true;
+                } catch {
+                    err => { log::error #("Particles", f"The image ${effect.image} cannot be read", err); }
+                }
+            }
+
+            if !hasImage {
+                let dmut white = window:.loadResource!{&Texture2D} (WHITE, false);
+                image = (alias white)?;
+            }
+        }
+
+        let dmut drawer = if parts.len == 0us { alias self:.loadSprites(alias window) } else {
+            alias self:.loadMeshes(alias window)
+        };
+
+        if let Ok(dmut m) = alias self._move {
+            let dmut mover  = alias m:.get();
+            let dmut shader = alias drawer.shader;
+            let dmut run    = copy ParticleRun(effect, seed, points-> cast!u32(points.len), hasImage-> hasImage);
+            let dmut system = copy ParticleDraws(
+                owner,
+                alias run,
+                alias window,
+                alias mover,
+                alias shader,
+                points,
+                alias image,
+                alias parts,
+            );
+
+            self._systems[owner] = alias system;
+            return alias system;
+        }
+
+        throw copy BalderError("The shader moving the particles is not loaded");
+    }
+
+    /**
+     * Take the system of a node out of the scene
+     * */
+    pub fn release(mut self, owner: usize, dmut materials: &MaterialArray) {
+        if let Ok(dmut window) = alias self._window {
+            if let Ok(dmut s) = alias self._systems :[owner] {
+                s:.retire(alias window, &materials:.release);
+                self._systems:.remove(owner);
+            }
+        }
+    }
+
+    /**
+     * Find the systems the camera sees
+     * @returns: true iif the particles of one of them move, a frame being needed
+     * */
+    pub fn cull(mut self, camera: &Camera)-> bool {
+        let frustum   = Frustum(camera.viewProj);
+        let mut moves = false;
+        for dmut s in alias self._systems.values {
+            let dmut run = alias s.run;
+            run.isCulled = !frustum.intersects(s.bounds);
+            moves = moves || run.needsFrame;
+        }
+
+        moves
+    }
+
+    /**
+     * @returns: the systems the forward pass draws, playing or not, for them to be sorted among the blended instances
+     * @info: a system the camera does not see is listed too: it draws nothing, and the pass is not recorded again as it comes
+     * back
+     * */
+    pub fn listBlended(self, eye: vec3)-> [BlendedDraw] {
+        let mut res: [BlendedDraw] = [];
+        for s in self._systems.values if !s.isMesh {
+            res ~= [BlendedDraw(
+                s.owner,
+                DefaultShaders::PARTICLES_SPRITE_3D,
+                "",
+                [],
+                (s.bounds.center - eye).length(),
+            )];
+        }
+
+        res
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          DRAWING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Write what a frame moves and draws, called while it is submitted
+     * */
+    pub fn writeFrame(mut self) {
+        let mut size = 0u32;
+        if let Ok(m) = self._move {
+            // the shader is loaded with the first system
+            if let Ok(c: &ComputeShader) = (m.get())? { size = c.getGroupSizes()[0]; }
+        }
+
+        if size == 0u32 { return; }
+        for dmut s in alias self._systems.values { s:.writeFrame(size); }
+    }
+
+    /**
+     * Record the pass moving the particles
+     * */
+    pub fn recordMove(mut self, frame: u32, cmd: VkCommandBuffer)
+        throws BalderError
+    {
+        let dmut window = if let Ok(dmut w) = alias self._window { alias w } else { return; };
+        if let Ok(mover) = self._move {
+            if let Ok(dmut set) = alias self._moveSet {
+                let dmut pipeline = window:.getVulkanPipeline();
+                if let Ok(t) = pipeline:.getTexture(self._depth) {
+                    set:.setTexture(UniformNames::DEPTH, t, frame-> cast!i32(frame));
+                }
+
+                if let Ok(t) = pipeline:.getTexture(self._normals) {
+                    set:.setTexture(UniformNames::NORMALS, t, frame-> cast!i32(frame));
+                }
+
+                // the frame before may still draw the particles where they are
+                ParticleScene::waitDraws(cmd);
+                mover.get().select(cmd);
+                set.select(frame, cmd);
+                for dmut s in alias self._systems.values { s:.recordMove(frame, cmd); }
+            }
+        }
+    }
+
+    /**
+     * Record the draws of the meshes of the particles in the g-buffer
+     * */
+    pub fn recordMeshes(
+        mut self,
+        frame: u32,
+        cmd: VkCommandBuffer,
+        materials: (&StorageBufferObject)?,
+        images: &ImageTable,
+    )
+        throws BalderError
+    {
+        if let Ok(dmut shader) = alias self._meshes {
+            if let Ok(pool) = self._geometry {
+                shader:.bindImages(frame, images);
+                shader.select(frame, cmd);
+                pool.select(cmd);
+                let dmut sh = alias shader.shader;
+                for dmut s in alias self._systems.values if s.isMesh {
+                    s:.prepareDraw(frame, materials);
+                    s.recordParts(frame, cmd, alias sh);
+                }
+            }
+        }
+    }
+
+    /**
+     * Bind what the draws of the images of the particles read, before the forward pass is recorded
+     * @params:
+     *    - lights: binds the lights of the scene and their shadows in the descriptor set given for the frame
+     * */
+    pub fn prepareSprites(mut self, frame: u32, lights: dg (dmut &DescriptorSet)-> void) {
+        if let Ok(dmut shader) = alias self._sprites {
+            shader:.bindLights(lights);
+            for dmut s in alias self._systems.values if !s.isMesh {
+                {
+                    s:.prepareDraw(frame, none);
+                } catch {
+                    err => { log::error #("Particles", "Failed to bind the image of a system", err); }
+                }
+            }
+        }
+    }
+
+    /**
+     * Select the shader drawing the images of the particles in the forward pass
+     * @returns: false when no system has one
+     * */
+    pub fn selectSprites(self, frame: u32, cmd: VkCommandBuffer)-> bool
+        throws BalderError
+    {
+        if let Ok(shader) = self._sprites {
+            shader.select(frame, cmd);
+            return true;
+        }
+
+        false
+    }
+
+    /**
+     * Record the draw of the images of the particles of a system
+     * */
+    pub fn recordSprites(self, owner: usize, frame: u32, cmd: VkCommandBuffer) {
+        if let Ok(s) = self._systems[owner] { s.recordSprites(frame, cmd); }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          LOADING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Load the shader moving the particles, the first time
+     * */
+    fn loadMove(mut self, dmut window: &Window)
+        throws BalderError
+    {
+        if self._move.hasValue { return; }
+
+        let dmut mover = window:.loadResource!{&ComputeShader} (DefaultShaders::PARTICLES_MOVE_3D);
+        let dmut set   = mover:.get():.allocateDescriptorSet(DescriptorContext::GLOBAL);
+        if let Ok(c) = self._camera { set:.setUniform(UniformNames::CAMERA, c); }
+        self._moveSet = (alias set)?;
+        self._move = (alias mover)?;
+    }
+
+    /**
+     * @returns: the shader drawing the images, loaded the first time
+     * */
+    fn loadSprites(mut self, dmut window: &Window)-> dmut &ParticleShader
+        throws BalderError
+    {
+        if let Ok(dmut s) = alias self._sprites { return alias s; }
+
+        if let Ok(dmut pass) = alias self._forward {
+            let cfg     = loadRasterShaderConfig(DefaultShaders::PARTICLES_SPRITE_3D);
+            let dmut sh = self:.loadShader(alias window, cfg, pass);
+            self._sprites = (alias sh)?;
+            return alias sh;
+        }
+
+        throw copy BalderError("The scene has no forward pass");
+    }
+
+    /**
+     * @returns: the shader drawing the meshes, loaded the first time
+     * */
+    fn loadMeshes(mut self, dmut window: &Window)-> dmut &ParticleShader
+        throws BalderError
+    {
+        if let Ok(dmut s) = alias self._meshes { return alias s; }
+
+        if let Ok(dmut pass) = alias self._deferred {
+            let cfg     = self:.meshConfig();
+            let dmut sh = self:.loadShader(alias window, cfg, pass);
+            self._meshes = (alias sh)?;
+            return alias sh;
+        }
+
+        throw copy BalderError("The scene has no g-buffer");
+    }
+
+    fn loadShader(mut self, dmut window: &Window, cfg: &RasterShaderConfig, pass: &DrawSubpass)-> dmut &ParticleShader
+        throws BalderError
+    {
+        let dmut shader = window:.loadResource!{&RasterShader} (
+            cfg.name,
+            cfg,
+            pass.getRenderPass(),
+            pass.getDimension()._0,
+            pass.getDimension()._1,
+            pass.getColorCount(),
+        );
+
+        copy ParticleShader(alias shader, cfg, self._camera, self._lighting)
+    }
+
+    /**
+     * @returns: the configuration of the shader drawing the meshes, read the first time
+     * */
+    fn meshConfig(mut self)-> &RasterShaderConfig
+        throws BalderError
+    {
+        if let Ok(c) = self._meshCfg { return c; }
+
+        let cfg = loadRasterShaderConfig(DefaultShaders::PARTICLES_MESH_3D);
+        self._meshCfg = cfg?;
+        cfg
+    }
+
+    /**
+     * @returns: the parts of the mesh of the particles of an effect, placed; none for an effect of images, or
+     * whose mesh cannot be drawn, which is told
+     * */
+    fn partsOf(
+        mut self,
+        dmut window: &Window,
+        effect: ParticleEffect,
+        dmut images: &ImageTable,
+        dmut materials: &MaterialArray,
+    )-> dmut [&ParticlePart] {
+        let dmut parts: [&ParticlePart] = [];
+        if effect.mesh == "" { return alias parts; }
+        if !images.isUsable {
+            log::warn #("Particles", f"The device cannot draw ${effect.mesh} as particles, images are drawn instead");
+            return alias parts;
+        }
+
+        {
+            if !self._geometry.hasValue {
+                let mut stride = 0u32;
+                for _, e in self:.meshConfig().entries { stride += e._1; }
+                self._geometry = (copy GeometryPool(alias window:.getVulkanDevice(), stride / 4u32))?;
+            }
+
+            let mesh = Assets::mesh(effect.mesh);
+            if let Ok(dmut pool) = alias self._geometry {
+                for s in mesh.subMeshes {
+                    let (vertices, indices) = s.geometry.compact(self:.meshConfig());
+                    let maps                = if s.textured { s.material.maps } else { MaterialMaps() };
+                    let dmut material       = copy MetallicRoughnessMaterial(maps, s.material.config);
+                    material:.attach(alias window, (alias images)?);
+                    let id         = materials:.register(material.config, maps-> material.mapIndices);
+                    let level      = s.geometry.lods.levels[0];
+                    let first      = cast!usize(level.firstIndex);
+                    let dmut range = pool:.alloc(vertices, indices[first .. first + cast!usize(level.count)]);
+                    parts ~= [copy ParticlePart(alias material, id, alias range, level.count, mesh.aabb.center)];
+                }
+            }
+        } catch {
+            err => { log::error #("Particles", f"The mesh ${effect.mesh} cannot be drawn", err); }
+        }
+
+        alias parts
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          DISPOSING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Retire the systems and the shaders
+     * */
+    pub fn clear(mut self, dmut materials: &MaterialArray) {
+        if let Ok(dmut window) = alias self._window {
+            for dmut s in alias self._systems.values { s:.retire(alias window, &materials:.release); }
+            if let Ok(dmut set) = alias self._moveSet { window:.retire(alias set); }
+            if let Ok(dmut m) = alias self._move { m:.dispose(); }
+            if let Ok(dmut s) = alias self._sprites { s:.retire(alias window); }
+            if let Ok(dmut m) = alias self._meshes { m:.retire(alias window); }
+            if let Ok(dmut g) = alias self._geometry { window:.retire(alias g); }
+        }
+
+        self._systems:.clear();
+        self._moveSet = none;
+        self._move = none;
+        self._sprites = none;
+        self._meshes = none;
+        self._geometry = none;
+        self._camera = none;
+        self._lighting = [];
+        self._deferred = none;
+        self._forward = none;
+        self._window = none;
+    }
+}
+
+@companion
+pub mod ParticleScene {
+
+    /**
+     * @returns: the points the particles of an effect are born at, those of the surface of its mesh, none for another shape
+     * */
+    pub fn surfaceOf(effect: ParticleEffect)-> [(vec3, vec3)] {
+        if effect.shape != EmitterShape::MESH || effect.surface == "" { return []; }
+
+        {
+            return pointsOn(Assets::mesh(effect.surface).triangles());
+        } catch {
+            err => {
+                log::error #("Particles", f"The surface of ${effect.surface} cannot be read", err);
+            }
+        }
+
+        []
+    }
+
+    /**
+     * Wait for the draws and the moves of the frame before, submitted to the same queue, before the particles are moved
+     * */
+    pub fn waitDraws(cmd: VkCommandBuffer) {
+        let mut b = VkMemoryBarrier();
+        b.sType = VkStructureType::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        b.srcAccessMask = cast!u32(VkAccessFlagBits::VK_ACCESS_SHADER_WRITE_BIT);
+        b.dstAccessMask = VkAccessFlagBits::VK_ACCESS_SHADER_READ_BIT | VkAccessFlagBits::VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VkPipelineStageFlagBits::VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
+            | VkPipelineStageFlagBits::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VkPipelineStageFlagBits::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0u32,
+            1u32,
+            &b,
+            0u32,
+            null,
+            0u32,
+            null,
+        );
+    }
+}

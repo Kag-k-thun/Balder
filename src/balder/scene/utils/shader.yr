@@ -5,19 +5,20 @@ use balder::core::application::{refcount, window};
 use balder::core::config::shader;
 use balder::core::config::shader::_;
 use balder::core::shader;
-use balder::core::shader::desc_set;
-use balder::core::shader::buffers::_;
+use balder::core::shader::{buffers::_, desc_set};
 use balder::math::{bounds, matrix, vector};
 use balder::scene::node::node3D::camera;
 use balder::scene::node::node3D::visual;
 use balder::scene::node::node3D::visual::{material, mesh};
-use balder::scene::utils::{batch, blended_draw, cull, draw_stats, frame_motion, image_table, material, pyramid, shadow_map, visibility};
+use balder::scene::particles::particle_effect;
+use balder::scene::utils::{batch, blended_draw, cull, draw_stats, frame_motion, image_table, material, particle_draws, particles, pyramid, shadow_map, visibility};
 use balder::scene::utils::light;
 use balder::scene::utils::light::{direction, point, spot};
 use balder::utils;
 use balder::utils::dense_map;
 
-use std::{algorithm::sorting, time};
+use std::time;
+use std::algorithm::sorting;
 
 use ::vulkan::core;
 
@@ -223,6 +224,9 @@ pub record ShaderNodeScene {
         // The uniforms of the lights of the scene, by their names in the shaders of the forward pass
         let mut _lighting: [([c8], &UniformBufferObject)] = [];
 
+        // The systems of particles of the scene
+        let dmut _particles: &ParticleScene = copy ParticleScene();
+
         // What the forward pass draws, from the farthest instance to the closest (see sortBlended)
         let mut _blended: [BlendedDraw] = [];
     }
@@ -256,6 +260,7 @@ pub record ShaderNodeScene {
         mut self,
         dmut win: &Window,
         depth: [c8],
+        normals: [c8],
         dmut subPass: &DrawSubpass,
         dmut forward: &DrawSubpass,
         lighting: [([c8], &UniformBufferObject)],
@@ -275,6 +280,7 @@ pub record ShaderNodeScene {
         self._subpass = (alias subPass)?;
         self._forward = (alias forward)?;
         self._lighting = lighting;
+        self._particles:.configure(alias win, alias subPass, alias forward, depth, normals, lighting);
     }
 
     /*!
@@ -306,6 +312,7 @@ pub record ShaderNodeScene {
                 c:.setCamera(ubo);
             }
 
+            self._particles:.setCamera(ubo);
             self._cam = (ubo)?;
         }
 
@@ -805,6 +812,7 @@ pub record ShaderNodeScene {
         let frustum                   = Frustum(camera.viewProj);
         let dmut found: [BlendedDraw] = [];
         for dmut g in alias self._groups.values if g.isForward { found ~= g:.listBlended(frustum, camera.eye); }
+        found ~= self._particles.listBlended(camera.eye);
         sort(alias found, |a, b| => a.isBehind(b));
 
         let mut same = found.len == self._blended.len;
@@ -812,6 +820,47 @@ pub record ShaderNodeScene {
 
         self._blended = found;
         !same
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          PARTICLES          ===================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the systems of particles of the scene
+     * */
+    @field
+    pub fn particles(mut self)-> dmut &ParticleScene {
+        alias self._particles
+    }
+
+    /**
+     * Give its place to the system of particles of a node (see ParticleScene::register)
+     * */
+    pub fn registerParticles(mut self, owner: usize, effect: ParticleEffect, seed: u32)-> dmut &ParticleDraws
+        throws BalderError
+    {
+        self._particles:.register(owner, effect, seed, alias self._images, alias self._materials)
+    }
+
+    /**
+     * Take the system of particles of a node out of the draws
+     * */
+    pub fn releaseParticles(mut self, owner: usize) {
+        self._particles:.release(owner, alias self._materials);
+    }
+
+    /**
+     * Record the draws of the meshes of the particles in the g-buffer
+     * */
+    pub fn drawParticles(mut self, frame: u32, cmd: VkCommandBuffer)
+        throws BalderError
+    {
+        self._particles:.recordMeshes(frame, cmd, self._materials.getSBO(), self._images);
     }
 
     /*!
@@ -1178,9 +1227,11 @@ pub record ShaderNodeScene {
     }
 
     /**
-     * @returns: true iif a material of the scene is blended, the forward pass drawing it
+     * @returns: true iif the forward pass has something to draw: a material of the scene is blended, or the particles of a
+     * system are images
      * */
     pub fn hasBlended(self)-> bool {
+        if self._particles.hasSprites { return true; }
         for g in self._groups.values if g.isForward { return true; }
         false
     }
@@ -1196,6 +1247,8 @@ pub record ShaderNodeScene {
         for dmut g in alias self._groups.values if g.isForward {
             g:.layoutBlended(frame, materials, self._images, lights);
         }
+
+        self._particles:.prepareSprites(frame, lights);
     }
 
     /**
@@ -1214,6 +1267,11 @@ pub record ShaderNodeScene {
 
             if !isSameShader { isReady = self:.selectBlended(b.shader, frame, cmd); }
             if !isReady { continue; }
+            if b.shader == DefaultShaders::PARTICLES_SPRITE_3D {
+                self._particles.recordSprites(b.owner, frame, cmd);
+                continue;
+            }
+
             if !isSameMaterial {
                 if let Ok(g) = self._groups[b.shader] { g.selectMaterial(b.material, frame, cmd); }
             }
@@ -1347,6 +1405,16 @@ pub record ShaderNodeScene {
      * @returns: false when it cannot be, its instances not drawn
      * */
     fn selectBlended(mut self, shader: [c8], frame: u32, cmd: VkCommandBuffer)-> bool {
+        if shader == DefaultShaders::PARTICLES_SPRITE_3D {
+            {
+                return self._particles.selectSprites(frame, cmd);
+            } catch {
+                err => { log::error #("Scene", "Failed to draw the images of the particles", err); }
+            }
+
+            return false;
+        }
+
         if let Ok(dmut g) = alias self._groups :[shader] {
             {
                 g:.selectBlended(frame, cmd);
@@ -1465,6 +1533,7 @@ pub record ShaderNodeScene {
             self._pyramid = none;
             self._skin = none;
             self._gpuCulling = false;
+            self._particles:.clear(alias self._materials);
             self._materials:.dispose();
             self._images:.dispose();
             self._bound = copy [];
