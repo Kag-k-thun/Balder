@@ -358,6 +358,9 @@ never ticks in a scene half changed. The instance goes under the root of the sce
 it is in the scene (`fn placed(mut self, dmut node: &Node3D)`), `none` when nothing is done with it. A prefab that
 cannot be read is logged as an error, and left out.
 
+A tick creates one instance at least, then others for a few milliseconds (`SceneChanges::SLICE`), those left waiting for the
+next ticks in the order they were asked for: many asked for at once, as the spawners of a zone entered do, make no tick long.
+
 Reading the files of a prefab takes a while the first time: `Assets::preload(path)` loads them as the scene starts (see
 `doc/assets.md`). The places are the markers of the scene, by their purpose for one:
 `Marker3D::ofPurpose(alias self:.getRoot(), MarkerPurpose::SPAWN)`.
@@ -668,8 +671,9 @@ fn onNear(mut self) { addScene("cave"); }
 fn onFar(mut self) { removeScene("cave"); }
 ```
 
-Its nodes are built a few at each update under a node of the name of the scene, and nothing ticks in it until they are all
-there; its cameras draw nothing. A scene removed leaves the same way, its nodes over several updates, nothing ticking in it any
+Its nodes are built a few at each update under a node of the name of the scene, and nothing ticks in it, nor is any of its
+meshes drawn, until they are all there: they appear in the same frame, and the scene played is not recorded again for each of
+them. Its cameras draw nothing. A scene removed leaves the same way, its nodes over several updates, nothing ticking in it any
 more from the start. `changeScene` drops the scenes added.
 
 What goes from a scene to the next (a title, the levels, the end) can be written in a script, without code: see `doc/flow.md`.
