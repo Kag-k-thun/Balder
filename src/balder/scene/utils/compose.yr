@@ -40,6 +40,12 @@ def LEVELS_OFFSET    = 28us;
 def BACKGROUND_OFFSET = 32us;
 
 /**
+ * The offset of the use of the forward pass in the uniform buffer of the ambient light, 1 when its image is laid over the
+ * light of the opaque surfaces
+ * */
+def BLENDED_OFFSET = 44us;
+
+/**
  * The size of the uniform buffer of the outline of the objects selected, its colour and its width (the Outline block of
  * the shader)
  * */
@@ -54,6 +60,11 @@ def OUTLINE_WIDTH_OFFSET = 12us;
  * The texture of the compose shader the ambient occlusion is bound to
  * */
 def OCCLUSION = "occlusion";
+
+/**
+ * The texture of the compose shader the light of the blended surfaces is bound to
+ * */
+def FORWARD = "forward";
 
 /**
  * The textures of the compose shader the shadow map of the direction light and the atlas of the point and spot lights
@@ -171,6 +182,7 @@ pub record ComposeRenderScene {
         ambientUbo:.setData(SKYBOX_OFFSET, 0u32);
         ambientUbo:.setData(LEVELS_OFFSET, cast!f32(EnvironmentLighting::PREFILTERED_LEVELS - 1u32));
         ambientUbo:.setData(BACKGROUND_OFFSET, background);
+        ambientUbo:.setData(BLENDED_OFFSET, 0u32);
         self._ambient = (alias ambientUbo)?;
 
         let dmut outlineUbo = copy UniformBufferObject(alias device, OUTLINE_SIZE);
@@ -246,6 +258,16 @@ pub record ComposeRenderScene {
     }
 
     /**
+     * Lay the blended surfaces the forward pass drew over the light of the opaque ones, or stop laying them, from the frames
+     * recorded with their image bound (see select)
+     * */
+    pub fn setBlended(mut self, blended: bool) {
+        if let Ok(dmut ubo) = alias self._ambient {
+            ubo:.setData(BLENDED_OFFSET, if blended { 1u32 } else { 0u32 });
+        }
+    }
+
+    /**
      * Light the scene by the environment in place of the ambient colour, or by the ambient colour again, from the frames
      * recorded with the cubes of the environment bound (see select)
      * @params:
@@ -304,6 +326,26 @@ pub record ComposeRenderScene {
     }
 
     /**
+     * @returns: the uniforms of the lights of the scene, by their names in the shaders lighting surfaces: the composition, and
+     * the shaders of the forward pass (see lighting.glsl)
+     * @params:
+     *    - shadow: the cascades of the shadow map
+     *    - localShadow: the views of the shadows of the point and spot lights
+     * */
+    pub fn lighting(
+        self,
+        shadow: &UniformBufferObject,
+        localShadow: &UniformBufferObject,
+    )-> [([c8], &UniformBufferObject)] {
+        let mut res: [([c8], &UniformBufferObject)] = copy [
+            (UniformNames::SHADOW, shadow),
+            (UniformNames::LOCAL_SHADOW, localShadow),
+        ];
+        if let Ok(ubo) = self._ambient { res ~= [(UniformNames::AMBIENT, ubo)]; }
+        res
+    }
+
+    /**
      * @returns: the group size of the compute shader used for composition
      * */
     @field
@@ -330,6 +372,7 @@ pub record ComposeRenderScene {
      *    - shadow: the shadow map, its atlas read when a light casts shadows
      *    - localShadow: the shadows of the point and spot lights, their atlas read when one of them casts shadows
      *    - occlusion: the name of the ambient occlusion in the render graph, empty when it does not run
+     *    - forward: the name of the light of the blended surfaces in the render graph
      *    - environment: the lighting of the environment, its cubes and its table read
      * */
     pub fn select(
@@ -339,6 +382,7 @@ pub record ComposeRenderScene {
         ref shadow: CascadeShadowScene,
         ref localShadow: LocalShadowScene,
         occlusion: [c8],
+        forward: [c8],
         environment: &EnvironmentLighting,
         cmd: VkCommandBuffer,
     ) {
@@ -350,9 +394,7 @@ pub record ComposeRenderScene {
         });
 
         self.setStorage(frame, alias set, UniformNames::MATERIAL, shaderAssoc.materials.getSBO());
-        self.setStorage(frame, alias set, UniformNames::DIRECTION_LIGHT, shaderAssoc.directionLights.getSBO());
-        self.setStorage(frame, alias set, UniformNames::POINT_LIGHT, shaderAssoc.pointLights.getSBO());
-        self.setStorage(frame, alias set, UniformNames::SPOT_LIGHT, shaderAssoc.spotLights.getSBO());
+        self:.bindLights(frame, alias set, shaderAssoc, shadow, localShadow, environment);
 
         // the images of the render graph, its transient images changing when it is compiled again
         if let Ok(dmut win) = alias self._window {
@@ -361,16 +403,62 @@ pub record ComposeRenderScene {
                 self.bindImage(alias set, alias pipeline, frame, binding, self._gbuffer[i]);
             }
 
+            // the normals stand in for the occlusion while it does not run (they are never read then)
+            let occlusionMap = if occlusion != "" { occlusion } else { self._gbuffer[0] };
+            self.bindImage(alias set, alias pipeline, frame, OCCLUSION, occlusionMap);
+
+            // and for the blended surfaces while the forward pass does not
+            let front = if pipeline:.getTexture(forward).hasValue { forward } else { self._gbuffer[0] };
+            self.bindImage(alias set, alias pipeline, frame, FORWARD, front);
+
+            if let Ok(t) = pipeline:.getTexture(self._radiance) {
+                set:.setStorageTexture("output", t, frame-> cast!i32(frame));
+            } else {
+                log::error #("ComposeRenderScene", "The image", self._radiance, "is not allocated");
+            }
+        }
+
+        set.select(frame, cmd);
+        if let Ok(dmut sh) = alias self._computeShader {
+            sh.select(cmd);
+        } else {
+            log::error #("ComposeRenderScene", "Problem of configuration");
+            panic;
+        }
+    }
+
+    /**
+     * Bind the lights of the scene and their shadows in the descriptor set of a frame, of the composition or of a shader of the
+     * forward pass, both reading them by the same names (see lighting.glsl)
+     * @params:
+     *    - set: the descriptor set
+     *    - shaderAssoc: the lights
+     *    - shadow: the shadow map, its atlas read when a light casts shadows
+     *    - localShadow: the shadows of the point and spot lights, their atlas read when one of them casts shadows
+     *    - environment: the lighting of the environment, its cubes and its table read
+     * */
+    pub fn bindLights(
+        mut self,
+        frame: u32,
+        dmut set: &DescriptorSet,
+        ref shaderAssoc: ShaderNodeScene,
+        ref shadow: CascadeShadowScene,
+        ref localShadow: LocalShadowScene,
+        environment: &EnvironmentLighting,
+    ) {
+        self.setStorage(frame, alias set, UniformNames::DIRECTION_LIGHT, shaderAssoc.directionLights.getSBO());
+        self.setStorage(frame, alias set, UniformNames::POINT_LIGHT, shaderAssoc.pointLights.getSBO());
+        self.setStorage(frame, alias set, UniformNames::SPOT_LIGHT, shaderAssoc.spotLights.getSBO());
+
+        if let Ok(dmut win) = alias self._window {
+            let dmut pipeline = win:.getVulkanPipeline();
+
             // the depth stands in for the shadow maps while no light casts shadows (it is never read then)
             let shadowMap = if shadow.atlas != "" { shadow.atlas } else { self._gbuffer[$ - 1] };
             self.bindImage(alias set, alias pipeline, frame, SHADOW_MAP, shadowMap);
 
             let localShadowMap = if localShadow.atlas != "" { localShadow.atlas } else { self._gbuffer[$ - 1] };
             self.bindImage(alias set, alias pipeline, frame, LOCAL_SHADOW_MAP, localShadowMap);
-
-            // the normals stand in for the occlusion while it does not run (they are never read then)
-            let occlusionMap = if occlusion != "" { occlusion } else { self._gbuffer[0] };
-            self.bindImage(alias set, alias pipeline, frame, OCCLUSION, occlusionMap);
 
             // the black cube stands in for the cubes while no environment lights the scene, the normals for the table on a
             // device not storing it (they are never read then)
@@ -392,20 +480,21 @@ pub record ComposeRenderScene {
             } else {
                 self.bindImage(alias set, alias pipeline, frame, EnvironmentBindings::LUT, self._gbuffer[0]);
             }
-
-            if let Ok(t) = pipeline:.getTexture(self._radiance) {
-                set:.setStorageTexture("output", t, frame-> cast!i32(frame));
-            } else {
-                log::error #("ComposeRenderScene", "The image", self._radiance, "is not allocated");
-            }
         }
+    }
 
-        set.select(frame, cmd);
-        if let Ok(dmut sh) = alias self._computeShader {
-            sh.select(cmd);
-        } else {
-            log::error #("ComposeRenderScene", "Problem of configuration");
-            panic;
+    /**
+     * Bind the depth of the g-buffer in the descriptor set of a frame, of a shader of the forward pass
+     * */
+    pub fn bindDepth(mut self, frame: u32, dmut set: &DescriptorSet) {
+        if let Ok(dmut win) = alias self._window {
+            self.bindImage(
+                alias set,
+                alias win:.getVulkanPipeline(),
+                frame,
+                GBufferBindings::DEPTH,
+                self._gbuffer[$ - 1],
+            );
         }
     }
 

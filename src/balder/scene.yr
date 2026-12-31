@@ -23,7 +23,7 @@ use balder::core::_;
 use balder::core::application::_;
 use balder::core::application::input::action_state;
 use balder::core::driver::{cmd_alloc, graph, subpass};
-use balder::core::shader::texture;
+use balder::core::shader::{desc_set, texture};
 use balder::core::shader::buffers::ubo;
 use balder::math::{bounds, matrix, quaternion, rigid_transform, vector};
 use balder::scene::{debug, physics, screens};
@@ -47,6 +47,7 @@ use ::std::time;
  * */
 def DEFERRED     = "deferred";
 def COMPOSE      = "compose";
+def FORWARD      = "forward";
 def SHADOW       = "shadow";
 def CULL         = "cull";
 def GBUFFER      = "gbuffer";
@@ -55,6 +56,7 @@ def LATE_CULL    = "late_cull";
 def LATE_GBUFFER = "late_gbuffer";
 def OUTPUT       = "output";
 def RADIANCE     = "radiance";
+def BLENDED      = "blended";
 def ATLAS        = "shadow_atlas";
 def LOCAL_SHADOW = "local_shadow";
 def LOCAL_ATLAS  = "local_shadow_atlas";
@@ -128,6 +130,10 @@ pub class Scene {
 
     // The compose rendering textures and subpasses
     let dmut _compose: ComposeRenderScene = ComposeRenderScene();
+
+    // The forward pass, drawing the blended materials between the two, and true while it runs
+    let dmut _forward: ForwardRenderScene = ForwardRenderScene();
+    let mut _isBlended: bool              = false;
 
     // The screen-space ambient occlusion, shading the ambient light in the composition
     let dmut _occlusion: &AmbientOcclusion = copy AmbientOcclusion();
@@ -334,6 +340,13 @@ pub class Scene {
                     self._width,
                     self._height,
                 );
+                self._forward:.configure(
+                    self.named(FORWARD),
+                    self.named(BLENDED),
+                    alias self._window,
+                    self._width,
+                    self._height,
+                );
                 self._shadow:.configure(alias self._window);
                 self._localShadow:.configure(alias self._window, shadow);
                 self._compose:.configure(
@@ -362,7 +375,15 @@ pub class Scene {
                 self:.updateEnvironment();
 
                 let dmut dpass = alias self._deferred.subpass;
-                self._shaderToNode:.configure(alias self._window, self._deferred.depth, alias dpass);
+                let dmut fpass = alias self._forward.subpass;
+                self._shaderToNode:.configure(
+                    alias self._window,
+                    self._deferred.depth,
+                    alias dpass,
+                    alias fpass,
+                    self._compose.lighting(self._shadow.ubo, self._localShadow.ubo),
+                );
+                fpass:.onPrepare():.connect(&self:.onForwardPrepare);
                 dpass:.onPrepare():.connect(&self:.onDeferredPrepare);
                 self._window:.connectFrameSubmit(&self:.onFrameSubmit);
 
@@ -404,9 +425,10 @@ pub class Scene {
     /**
      * Declare the buffers and the passes of the scene in the render graph of the window, in the order a frame runs them:
      * the cull pass and the g-buffer drawing the instances it finds, the depth pyramid, the late cull pass and the
-     * g-buffer drawing the occluded instances it finds again, the ambient occlusion, then the composition (the shadow map
-     * and the atlas of the point and spot lights are declared before it when lights cast shadows); the post-process chain
-     * declares its passes after it, in the subpass of the composition
+     * g-buffer drawing the occluded instances it finds again, the ambient occlusion, the forward pass drawing the blended
+     * materials, then the composition (the shadow map and the atlas of the point and spot lights are declared before the
+     * forward pass when lights cast shadows); the post-process chain declares its passes after it, in the subpass of the
+     * composition
      * */
     fn declarePasses(mut self)
         throws BalderError
@@ -491,6 +513,20 @@ pub class Scene {
 
         self._occlusion:.declare(self.named(COMPOSE));
 
+        pipeline:.declarePass(GraphPass(
+            name-> self.named(FORWARD),
+            submission-> self.named(FORWARD),
+            uses-> copy [
+                ResourceUse(resource-> self._deferred.depth, usage-> Usage::SAMPLED_FRAGMENT),
+                ResourceUse(resource-> self._deferred.normals, usage-> Usage::SAMPLED_FRAGMENT),
+                ResourceUse(resource-> self.named(ATLAS), usage-> Usage::SAMPLED_FRAGMENT, optional-> true),
+                ResourceUse(resource-> self.named(LOCAL_ATLAS), usage-> Usage::SAMPLED_FRAGMENT, optional-> true),
+                self.skinnedUse(),
+                ResourceUse(resource-> self.named(BLENDED), usage-> Usage::COLOR_ATTACHMENT),
+            ],
+            recording-> (&self:.recordForward)?,
+        ));
+
         let mut reads: [ResourceUse] = [];
         for a in self._deferred.shaded {
             reads = reads ~ [ResourceUse(resource-> a, usage-> Usage::SAMPLED_COMPUTE)];
@@ -509,6 +545,7 @@ pub class Scene {
                            usage-> Usage::SAMPLED_COMPUTE,
                            optional-> true,
                        ),
+                       ResourceUse(resource-> self.named(BLENDED), usage-> Usage::SAMPLED_COMPUTE, optional-> true),
                        ResourceUse(resource-> self.named(RADIANCE), usage-> Usage::STORAGE_WRITE),
                    ],
             recording-> (&self:.recordCompose)?,
@@ -546,6 +583,9 @@ pub class Scene {
         };
 
         self:.enableSkin();
+        self._isBlended = false;
+        self._window:.getVulkanPipeline():.enablePass(self.named(FORWARD), false);
+        self:.enableForward();
         let dmut pipeline = self._window:.getVulkanPipeline();
         pipeline:.enablePass(self.named(CULL), gpu);
         pipeline:.enablePass(self.named(PYRAMID), occlusion);
@@ -562,6 +602,24 @@ pub class Scene {
         };
 
         self._window:.getVulkanPipeline():.enablePass(self.named(SKIN), skinned);
+    }
+
+    /**
+     * Enable the forward pass while a material is blended, its subpass not submitted and the composition laying nothing over
+     * the opaque surfaces otherwise
+     * @info: a frame drawn in between reads no image the forward pass did not draw
+     * */
+    fn enableForward(mut self) {
+        let blended = atomic self {
+            self._shaderToNode.hasBlended()
+        };
+
+        if blended == self._isBlended { return; }
+
+        self._isBlended = blended;
+        if !blended { self._compose:.setBlended(false); }
+        self._window:.getVulkanPipeline():.enablePass(self.named(FORWARD), blended);
+        if blended { self._compose:.setBlended(true); }
     }
 
     /**
@@ -1440,6 +1498,68 @@ pub class Scene {
     /*!
      * ====================================================================================================
      * ====================================================================================================
+     * =====================================          FORWARD          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Bind the lights and the depth the shaders of the blended materials read, before the forward pass is recorded
+     * */
+    fn onForwardPrepare(mut self) {
+        let frame = self._forward.subpass.getCurrentFrame();
+        atomic self {
+            self._shaderToNode:.prepareBlended(frame, &self:.bindForwardLights);
+        }
+    }
+
+    /**
+     * Bind the lights of the scene and the depth of the g-buffer in the descriptor set of a shader of the forward pass, for the
+     * frame recorded
+     * */
+    fn bindForwardLights(mut self, dmut set: &DescriptorSet) {
+        let frame = self._forward.subpass.getCurrentFrame();
+        self._compose:.bindDepth(frame, alias set);
+        self._compose:.bindLights(
+            frame,
+            alias set,
+            self._shaderToNode,
+            self._shadow,
+            self._localShadow,
+            self._environment,
+        );
+    }
+
+    /**
+     * Record the blended materials, from the farthest instance to the closest
+     * */
+    fn recordForward(mut self) {
+        if !self._tree.camera.hasValue { return; }
+
+        let dmut subpass = alias self._forward.subpass;
+        let frame = subpass.getCurrentFrame(), cmd = subpass.getDrawingCommandBuffer();
+        atomic self {
+            self._shaderToNode:.drawBlended(frame, cmd);
+        }
+    }
+
+    /**
+     * Sort the blended materials the camera sees, the forward pass alone being recorded again when their order changed
+     * */
+    fn sortBlended(mut self) {
+        let changed = atomic self {
+            if let Ok(cam) = self._tree.camera { self._shaderToNode:.sortBlended(cam) } else { false }
+        };
+
+        if changed {
+            let dmut subpass = alias self._forward.subpass;
+            self._window:.redrawPass(subpass);
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
      * ==============================          COMPOSE SHADER LOOP          ===============================
      * ====================================================================================================
      * ====================================================================================================
@@ -1470,6 +1590,7 @@ pub class Scene {
                 self._shadow,
                 self._localShadow,
                 self._occlusion.output,
+                self._forward.output,
                 self._environment,
                 cmdV,
             );
@@ -2217,6 +2338,7 @@ pub class Scene {
         };
 
         self:.enableSkin();
+        self:.enableForward();
         if !waits { self._window:.redrawPipeline(); }
         alias draws
     }
@@ -2274,6 +2396,7 @@ pub class Scene {
         }
 
         self:.enableSkin();
+        self:.enableForward();
         self._window:.redrawPipeline();
     }
 
@@ -2484,7 +2607,7 @@ pub class Scene {
                         uses-> uses,
                         recording-> (&self:.recordShadow)?,
                     ),
-                    before-> self.named(COMPOSE),
+                    before-> self.named(FORWARD),
                 );
         } catch {
             err => {
@@ -2536,7 +2659,7 @@ pub class Scene {
                     ],
                     recording-> (recording)?,
                 ),
-                before-> self.named(COMPOSE),
+                before-> self.named(FORWARD),
             );
 
         ResourceUse(resource-> still.atlas, usage-> Usage::SAMPLED_FRAGMENT)
@@ -2711,7 +2834,7 @@ pub class Scene {
                         uses-> uses,
                         recording-> (&self:.recordLocalShadow)?,
                     ),
-                    before-> self.named(COMPOSE),
+                    before-> self.named(FORWARD),
                 );
         } catch {
             err => {
@@ -2878,6 +3001,7 @@ pub class Scene {
             self:.cull();
             self:.sortDraws();
             self:.selectLods(delta);
+            self:.sortBlended();
             self:.updateShadows();
         } exit {
             self._window:.unlockFrame();
@@ -3254,6 +3378,7 @@ pub class Scene {
         self._localShadow:.dispose();
         self._tree:.dispose();
         self._shaderToNode:.dispose();
+        self._forward:.dispose();
         self._deferred:.dispose();
 
         if self._width != 0u32 && self._height != 0u32 {
