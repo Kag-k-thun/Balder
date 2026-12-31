@@ -8,7 +8,8 @@ use balder::core::config::shader::_;
 use balder::core::memory::buffer;
 use balder::core::shader::{_, buffers::_};
 use balder::math::{matrix, vector};
-use balder::scene::utils::{motion, skin_weight_slot, skinned_instance};
+use balder::scene::node::node3D::visual::mesh_shape;
+use balder::scene::utils::{motion, placed_shapes, shape_slots, skin_weight_slot, skinned_instance};
 
 use std::algorithm::comparison;
 
@@ -32,6 +33,16 @@ pub def JOINT_MATRIX = 0us;
 pub def JOINT_PREVIOUS = 64us;
 
 /**
+ * The slot of the moves of an instance without shapes
+ * */
+def NO_SHAPES = 0xFFFFFFFFu32;
+
+/**
+ * The square of the length under which the move of a vertex in a shape, or the change of its normal, is left out
+ * */
+def STILL = 0.000000000001f;
+
+/**
  * The push constant of the skin pass, the instance it skins (see skinning.comp)
  * */
 @data
@@ -53,14 +64,18 @@ record SkinPush {
     pub let tangents: i32 = -1;
     pub let previous: u32 = 0u32;
 
-    pub let pad0: u32 = 0u32;
-    pub let pad1: u32 = 0u32;
-    pub let pad2: u32 = 0u32;
+    // The number of its joints, 0 when shapes alone move it
+    pub let nbJoints: u32 = 0u32;
+
+    // The moves of its first bind vertex in its shapes, and the first slot of their weights, NO_SHAPES without shapes
+    pub let firstRange: u32  = NO_SHAPES;
+    pub let firstShapes: u32 = 0u32;
 }
 
 /**
  * The skinning of the instances of a shader drawing skinned vertices (the [skin] variant of a raster shader): the weights
- * of the bind vertices of its geometries, the joints of its instances, and the vertices each frame draws, written by the
+ * of the bind vertices of its geometries, their moves in the shapes of those having some, the joints of its instances, the
+ * weights of their shapes, and the vertices each frame draws, written by the
  * skin pass of the scene from the bind vertices of the geometry pool of the shader
  * @info: the joints of an instance hold their matrices of the frame before too (see MotionTracker), so the vertices
  * drawn hold the position the frame before drew them at, the g-buffer writing the motion of the pose
@@ -80,6 +95,16 @@ pub class GroupSkinning {
 
     // The matrices of the frame before of the joints moving
     let dmut _motion: &MotionTracker;
+
+    // The moves of each bind vertex of the geometries having shapes, a run of slots per geometry: where those of a vertex
+    // are, then the moves
+    let dmut _ranges: &ObjectStorage;
+    let dmut _moves: &ObjectStorage;
+
+    // The weights of the shapes of the instances, a run of slots per instance, and those of the frame before of the ones
+    // changing
+    let dmut _shapes: &ObjectStorage;
+    let dmut _shapeMotion: &MotionTracker;
 
     // The descriptor set of the skin pass
     let dmut _set: &DescriptorSet;
@@ -107,13 +132,23 @@ pub class GroupSkinning {
      *    - skin: the shader of the skin pass (DefaultShaders::SKINNING_3D), loaded
      *    - cfg: the configuration of the shader drawing the skinned vertices, their layout
      *    - joints: the slots of the joints, followed by the motion of those moving
+     *    - shapes: the slots of the weights of the shapes, followed by the motion of those changing
      * @throws: when the vertices of the shader hold no position of the frame before (VertexEntry::PREVIOUS)
      * */
-    prv self (dmut skin: &ComputeShader, cfg: &RasterShaderConfig, dmut joints: &ObjectStorage)
+    prv self (
+        dmut skin: &ComputeShader,
+        cfg: &RasterShaderConfig,
+        dmut joints: &ObjectStorage,
+        dmut shapes: &ObjectStorage,
+    )
         with _vertices = copy SkinnedVertices(alias skin:.getDevice(), utils::vertexStride(cfg))
         , _weights = copy ObjectStorage(alias skin:.getDevice(), SKIN_WEIGHT_STRIDE)
         , _joints = alias joints
         , _motion = copy MotionTracker(alias joints, JOINT_MATRIX, JOINT_PREVIOUS)
+        , _ranges = copy ObjectStorage(alias skin:.getDevice(), SHAPE_RANGE_STRIDE)
+        , _moves = copy ObjectStorage(alias skin:.getDevice(), SHAPE_MOVE_STRIDE)
+        , _shapes = alias shapes
+        , _shapeMotion = copy MotionTracker(alias shapes, SHAPE_WEIGHTS, SHAPE_WEIGHTS_PREVIOUS)
         , _set = skin:.allocateDescriptorSet(DescriptorContext::OBJECT)
         , _stride = utils::vertexStride(cfg)
         , _normals = utils::floatOffset(cfg, VertexEntry::NORMALS)
@@ -134,7 +169,12 @@ pub class GroupSkinning {
      * @throws: when the vertices of the shader hold no position of the frame before (VertexEntry::PREVIOUS)
      * */
     pub self (dmut skin: &ComputeShader, cfg: &RasterShaderConfig)
-        with self(alias skin, cfg, copy ObjectStorage(alias skin:.getDevice(), JOINT_STRIDE))
+        with self(
+            alias skin,
+            cfg,
+            copy ObjectStorage(alias skin:.getDevice(), JOINT_STRIDE),
+            copy ObjectStorage(alias skin:.getDevice(), SHAPE_WEIGHTS_STRIDE),
+        )
         throws BalderError
     {}
 
@@ -152,6 +192,13 @@ pub class GroupSkinning {
      * */
     pub fn getMotion(mut self)-> dmut &MotionTracker {
         alias self._motion
+    }
+
+    /**
+     * @returns: the weights of the frame before of the shapes changing, advanced at the submission of each frame
+     * */
+    pub fn getShapeMotion(mut self)-> dmut &MotionTracker {
+        alias self._shapeMotion
     }
 
     /**
@@ -199,6 +246,70 @@ pub class GroupSkinning {
         self._weights:.free(first, count-> cast!usize(count));
     }
 
+    /**
+     * Place the moves of the bind vertices of a geometry in its shapes, shared by the instances drawing it: those of a vertex
+     * follow each other, the shapes leaving it where it is left out
+     * @params:
+     *    - nbVertices: the number of bind vertices
+     *    - shapes: the shapes, a move for each vertex
+     * @returns: the place of the moves, to free with the last instance (see freeShapes)
+     * */
+    pub fn placeShapes(mut self, nbVertices: u32, shapes: [MeshShape])-> PlacedShapes
+        throws BalderError
+    {
+        let count     = cast!usize(nbVertices);
+        let mut total = 0us;
+        for s in shapes {
+            if s.positions.len != count || s.normals.len != count {
+                throw copy BalderError("A shape needs a move and a normal for each vertex of its mesh");
+            }
+
+            for v in 0us .. count if moves(s, v) { total += 1us; }
+        }
+
+        let dmut slots  = copy [ShapeMoveSlot(); total];
+        let dmut ranges = copy [ShapeRangeSlot(); count];
+        let ranged      = self._ranges:.alloc(count-> count);
+        let first = {
+            if total == 0us { 0u32 } else { self._moves:.alloc(count-> total) }
+        } catch {
+            err => {
+                self._ranges:.free(ranged, count-> count);
+                throw err;
+            }
+        };
+
+        let mut at = 0us;
+        for v in 0us .. count {
+            let begin = at;
+            for i, s in shapes if moves(s, v) {
+                slots[at] = ShapeMoveSlot(position-> s.positions[v], shape-> cast!u32(i), normal-> s.normals[v]);
+                at += 1us;
+            }
+
+            ranges[v] = ShapeRangeSlot(first-> first + cast!u32(begin), count-> cast!u32(at - begin));
+        }
+
+        self._ranges:.setRun(ranged, 0us, ranges);
+        if total != 0us { self._moves:.setRun(first, 0us, slots); }
+        PlacedShapes(
+            ranges-> ranged,
+            nbRanges-> nbVertices,
+            moves-> first,
+            nbMoves-> cast!u32(total),
+            nbShapes-> cast!u32(shapes.len),
+        )
+    }
+
+    /**
+     * Give back the moves of the bind vertices of a geometry, the last instance drawing it gone
+     * @warning: through a retire, the recordings in use may still skin with them
+     * */
+    pub fn freeShapes(mut self, shapes: PlacedShapes) {
+        self._ranges:.free(shapes.ranges, count-> cast!usize(shapes.nbRanges));
+        if shapes.nbMoves != 0u32 { self._moves:.free(shapes.moves, count-> cast!usize(shapes.nbMoves)); }
+    }
+
     /*!
      * ====================================================================================================
      * ====================================================================================================
@@ -209,15 +320,16 @@ pub class GroupSkinning {
 
     /**
      * Skin an instance from the next recordings: its vertices drawn and its joints are reserved, its joints at the bind
-     * pose (the identity)
+     * pose (the identity), and its shapes at the weight 0
      * @params:
      *    - uid: the uniq id of the instance
      *    - source: the first bind vertex of its geometry in the pool of the shader
      *    - nbVertices: the number of vertices of its geometry
      *    - firstWeight: the weights of the first bind vertex of its geometry (see placeWeights)
-     *    - nbJoints: the number of joints of its skin
+     *    - nbJoints: the number of joints of its skin, 0 when shapes alone move it
      *    - firstCluster: the first of its own clusters in the clusters of the shader
      *    - nbClusters: the number of its clusters
+     *    - shapes: the shapes of its geometry (see placeShapes), none when it has none
      * @returns: the place of the instance, to free once not drawn anymore, after forget
      * */
     pub fn add(
@@ -229,18 +341,31 @@ pub class GroupSkinning {
         nbJoints: u32,
         firstCluster: u32,
         nbClusters: u32,
+        shapes: (PlacedShapes)?,
     )-> SkinnedInstance
         throws BalderError
     {
-        if nbJoints == 0u32 {
-            throw copy BalderError("A skinned instance needs the joints of its skin");
+        if nbJoints == 0u32 && !shapes.hasValue {
+            throw copy BalderError("A skinned instance needs the joints of its skin, or shapes");
         }
+
+        let nbSlots = if let Ok(s) = shapes { cast!u32(shapeSlotsOf(cast!usize(s.nbShapes))) } else { 0u32 };
 
         let target = self._vertices:.alloc(nbVertices);
         let firstJoint = {
-            self._joints:.alloc(count-> cast!usize(nbJoints))
+            if nbJoints == 0u32 { 0u32 } else { self._joints:.alloc(count-> cast!usize(nbJoints)) }
         } catch {
             err => {
+                self._vertices:.free(target, nbVertices);
+                throw err;
+            }
+        };
+
+        let firstShapes = {
+            if nbSlots == 0u32 { 0u32 } else { self._shapes:.alloc(count-> cast!usize(nbSlots)) }
+        } catch {
+            err => {
+                if nbJoints != 0u32 { self._joints:.free(firstJoint, count-> cast!usize(nbJoints)); }
                 self._vertices:.free(target, nbVertices);
                 throw err;
             }
@@ -253,11 +378,15 @@ pub class GroupSkinning {
             target-> target,
             firstJoint-> firstJoint,
             nbJoints-> nbJoints,
+            firstRange-> if let Ok(s) = shapes { s.ranges } else { 0u32 },
+            firstShapes-> firstShapes,
+            nbShapeSlots-> nbSlots,
             firstCluster-> firstCluster,
             nbClusters-> nbClusters,
         );
 
-        self:.placeJoints(instance, copy [mat4(); nbJoints]);
+        if nbJoints != 0u32 { self:.placeJoints(instance, copy [mat4(); nbJoints]); }
+        if nbSlots != 0u32 { self:.placeShapeWeights(instance, copy [noWeights(); nbSlots]); }
         self._instances[uid] = instance;
         instance
     }
@@ -270,12 +399,20 @@ pub class GroupSkinning {
     }
 
     /**
-     * Give back the vertices and the joints of an instance
+     * Give back the vertices, the joints and the weights of the shapes of an instance
      * @warning: through a retire, the recordings in use may still skin and draw it
      * */
     pub fn free(mut self, instance: SkinnedInstance) {
-        self._motion:.forgetRun(instance.firstJoint);
-        self._joints:.free(instance.firstJoint, count-> cast!usize(instance.nbJoints));
+        if instance.nbJoints != 0u32 {
+            self._motion:.forgetRun(instance.firstJoint);
+            self._joints:.free(instance.firstJoint, count-> cast!usize(instance.nbJoints));
+        }
+
+        if instance.nbShapeSlots != 0u32 {
+            self._shapeMotion:.forgetRun(instance.firstShapes);
+            self._shapes:.free(instance.firstShapes, count-> cast!usize(instance.nbShapeSlots));
+        }
+
         self._vertices:.free(instance.target, instance.nbVertices);
     }
 
@@ -296,6 +433,30 @@ pub class GroupSkinning {
      * */
     pub fn moveJoints(mut self, instance: SkinnedInstance, matrices: [mat4]) {
         self._motion:.moveRun(instance.firstJoint, matrices[0us .. min(matrices.len, cast!usize(instance.nbJoints))]);
+    }
+
+    /**
+     * Place the weights of the shapes of an instance, drawn without motion by the next frame, nothing being done for one
+     * without shapes
+     * @params:
+     *    - weights: the matrices of the slots of its weights (see packShapes)
+     * */
+    pub fn placeShapeWeights(mut self, instance: SkinnedInstance, weights: [mat4]) {
+        if instance.nbShapeSlots == cast!u32(weights.len) && weights.len != 0us {
+            self._shapeMotion:.placeRun(instance.firstShapes, weights);
+        }
+    }
+
+    /**
+     * Change the weights of the shapes of an instance, the next frame drawing the motion of its vertices from the weights the
+     * last frame drew, nothing being done for one without shapes
+     * @params:
+     *    - weights: the matrices of the slots of its weights (see packShapes)
+     * */
+    pub fn moveShapeWeights(mut self, instance: SkinnedInstance, weights: [mat4]) {
+        if instance.nbShapeSlots == cast!u32(weights.len) && weights.len != 0us {
+            self._shapeMotion:.moveRun(instance.firstShapes, weights);
+        }
     }
 
     /*!
@@ -333,6 +494,9 @@ pub class GroupSkinning {
             self._set:.setBuffer(UniformNames::WEIGHTS, self._weights.getBuffer(), frame);
             self._set:.setBuffer(UniformNames::JOINTS, self._joints.getBuffer(), frame);
             self._set:.setBuffer(UniformNames::SKINNED, target, frame);
+            self._set:.setBuffer(UniformNames::SHAPE_RANGES, self._ranges.getBuffer(), frame);
+            self._set:.setBuffer(UniformNames::SHAPE_MOVES, self._moves.getBuffer(), frame);
+            self._set:.setBuffer(UniformNames::SHAPE_WEIGHTS, self._shapes.getBuffer(), frame);
             self._set.select(frame, cmd);
 
             for _, i in self._instances {
@@ -349,6 +513,9 @@ pub class GroupSkinning {
                         normals-> self._normals,
                         tangents-> self._tangents,
                         previous-> self._previous,
+                        nbJoints-> i.nbJoints,
+                        firstRange-> if i.nbShapeSlots == 0u32 { NO_SHAPES } else { i.firstRange },
+                        firstShapes-> i.firstShapes,
                     ),
                 );
                 vkCmdDispatch(cmd, (i.nbVertices + groupSize - 1u32) / groupSize, 1u32, 1u32);
@@ -374,6 +541,24 @@ pub class GroupSkinning {
         window:.retire(alias self._vertices);
         window:.retire(alias self._weights);
         window:.retire(alias self._joints);
+        window:.retire(alias self._ranges);
+        window:.retire(alias self._moves);
+        window:.retire(alias self._shapes);
         window:.retire(alias self._set);
     }
+}
+
+/**
+ * @returns: true iif a shape moves a vertex, or changes its normal
+ * */
+fn moves(shape: MeshShape, vertex: usize)-> bool {
+    let p = shape.positions[vertex], n = shape.normals[vertex];
+    p.dot(p) > STILL || n.dot(n) > STILL
+}
+
+/**
+ * @returns: the weights of a slot of shapes, all null
+ * */
+fn noWeights()-> mat4 {
+    mat4(a1-> 0.0f, b2-> 0.0f, c3-> 0.0f, d4-> 0.0f)
 }

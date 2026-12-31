@@ -130,7 +130,7 @@ cd tools && gyllir build
 ## The graph of a scene
 
 With shadows, the culling on the GPU (the default when the device allows it), the occlusion culling and the ambient
-occlusion (`./demo --shadows --occlusion --ambient-occlusion`), a material blended for the forward pass (`./glass`), and
+occlusion (`./demo --shadows --occlusion --ambient-occlusion`), a material blended for the forward pass (`./glass`), shapes (`./face`), and
 particles (`./particles`):
 
 ```mermaid
@@ -342,6 +342,15 @@ FBX file) is skinned on the GPU, once per frame, before anything draws it:
   culling stays right at every frame; `AnimationClip.bounds` gives the box of the poses of a clip (sampled at its keys
   and at least 30 times a second), which `MeshInstance3D.fitClip` sets up front so the box does not change while the
   clip plays.
+
+- **Shapes.** The shapes of a mesh (the morph targets of a glTF, `MeshShape`) move its vertices before its joints do, in the same
+  pass; a mesh of shapes without joints is deformed too (`MeshGeometry.isDeformed`), by the identity, and a mesh with neither
+  goes through none of it. The moves are kept by vertex, those of the shapes moving it alone (`ShapeRangeSlot`, the range of
+  a vertex in the `ShapeMoveSlot`s of its geometry), so a face of fifty shapes reads a few of them at each vertex. The weights
+  of an instance are packed sixteen by slot (`packShapes`) next to those of the frame before, the motion vectors and the
+  shadows following the shapes as they follow the joints. The box of a pose grows by the reach of each shape at its weight
+  (`ShapeReach`). The levels of detail count the moves as errors, each shape held whole (`Simplifier`): the lips touching at
+  rest are not sewn together, and a level is not taken while a shape would show it.
 
 ```
 let dmut fox = copy MeshInstance3D::fromFile ("fox", scene:.getRootNode (), "res:/models/fox/Fox.gltf");

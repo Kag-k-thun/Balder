@@ -10,7 +10,8 @@ use std::algorithm::sorting;
  * @info: a quadric error metric (Garland and Heckbert); the borders and the attribute seams (vertices sharing a
  * position) only collapse along themselves, so the silhouette of an open mesh and the texture of a seam stay in place;
  * the simplifier keeps its state between two calls of simplify, the next call going on from the triangles the last one
- * returned, its quadrics still holding the planes of the original mesh
+ * returned, its quadrics still holding the planes of the original mesh; the shapes of a mesh count as if they were held whole:
+ * a vertex moved onto another one takes its moves, and what it loses by it is an error as well
  * */
 pub record Simplifier {
 
@@ -38,6 +39,12 @@ pub record Simplifier {
     // The quadrics of the positions, QUADRIC_SIZE floats each
     let dmut _quadrics: [f32] = [];
 
+    // How far each shape moves each vertex, in the unit of _positions
+    let mut _moves: [[vec3]] = [];
+
+    // For each vertex, the farthest a shape held whole puts what collapsed onto it from where it would have been
+    let dmut _drifts: [f32] = [];
+
     // The triangles of the simplified mesh
     let dmut _result: [u32] = [];
 
@@ -49,16 +56,19 @@ pub record Simplifier {
      * @params:
      *    - positions: the positions of the vertices
      *    - indices: the triangles of the mesh, three indices each
+     *    - moves: how far each shape of the mesh moves each vertex (see MeshShape)
      * */
-    pub self (positions: [vec3], indices: [u32]) {
+    pub self (positions: [vec3], indices: [u32], moves: [[vec3]] = []) {
         let (scaled, extent)          = rescale(positions);
-        let (remap, wedge)            = buildPositionRemap(scaled, indices);
+        let (remap, wedge)            = buildPositionRemap(scaled, indices, hashMoves(moves, positions.len));
         let dmut result               = removeDegenerates(indices, remap);
         let (openout, openinc, kinds) = classify(result, remap, wedge, positions.len);
 
         self._quadrics = buildQuadrics(scaled, result, remap, openout, kinds);
         self._positions = scaled;
         self._extent = extent;
+        self._moves = copy [copy [m * (1.0f / extent) for m in shape] for shape in moves];
+        self._drifts = copy [0.0f; positions.len];
         self._remap = remap;
         self._wedge = wedge;
         self._kinds = kinds;
@@ -87,6 +97,8 @@ pub record Simplifier {
                 self._loopout,
                 self._kinds,
                 self._quadrics,
+                self._moves,
+                self._drifts,
             );
             if picked.len == 0us { break; }
 
@@ -103,7 +115,9 @@ pub record Simplifier {
                 nexts,
                 prevs,
                 collapses,
+                self._moves,
                 alias self._quadrics,
+                alias self._drifts,
                 alias collapseRemap,
                 goal,
                 errorLimit,
@@ -151,12 +165,19 @@ def BORDER_WEIGHT = 2.0f;
  *    - indices: the triangles of the mesh, three indices each
  *    - targetCount: the number of indices to reach
  *    - targetError: the largest error to add, relative to the largest dimension of the mesh
+ *    - moves: how far each shape of the mesh moves each vertex
  * @returns:
  *    - .0: the indices of the simplified triangles, as many as targetCount or more when the error stops it first
  *    - .1: the largest distance from the simplified mesh to the original one, in the unit of the positions
  * */
-pub fn simplify(positions: [vec3], indices: [u32], targetCount: usize, targetError: f32)-> ([u32], f32) {
-    let dmut simplifier = Simplifier(positions, indices);
+pub fn simplify(
+    positions: [vec3],
+    indices: [u32],
+    targetCount: usize,
+    targetError: f32,
+    moves: [[vec3]] = [],
+)-> ([u32], f32) {
+    let dmut simplifier = Simplifier(positions, indices, moves-> moves);
     simplifier:.simplify(targetCount, targetError)
 }
 
@@ -198,12 +219,31 @@ fn rescale(positions: [vec3])-> ([vec3], f32) {
 }
 
 /**
+ * @returns: for each vertex, a number the vertices the shapes move alike share, 0 for each of them without shapes
+ * */
+fn hashMoves(moves: [[vec3]], nbVertices: usize)-> [u32] {
+    let dmut hashes = copy [0u32; nbVertices];
+    for shape in moves {
+        for i in 0us .. nbVertices {
+            // -0 and 0 are the same move, of different bits
+            let m = shape[i] + makeVec3(0.0f, 0.0f, 0.0f);
+            for c in [m.x, m.y, m.z] { hashes[i] = ((hashes[i] << 5u32) | (hashes[i] >> 27u32)) ^ floatBits(c); }
+        }
+    }
+
+    hashes
+}
+
+/**
  * Group the vertices sharing a position (the wedges of a seam), among the vertices the triangles use
+ * @info: the vertices a shape parts are not at the same position, the two lips of a closed mouth for one
+ * @params:
+ *    - hashes: the moves of the vertices (see hashMoves)
  * @returns:
  *    - .0: for each vertex, the first vertex with the same position (itself for an unused vertex)
  *    - .1: for each vertex, the next vertex with the same position, in a cycle (itself for an unused vertex)
  * */
-fn buildPositionRemap(positions: [vec3], indices: [u32])-> ([u32], [u32]) {
+fn buildPositionRemap(positions: [vec3], indices: [u32], hashes: [u32])-> ([u32], [u32]) {
     let dmut used  = copy [false; positions.len];
     let mut nbUsed = 0us;
     for i in indices if !used[i] {
@@ -211,10 +251,10 @@ fn buildPositionRemap(positions: [vec3], indices: [u32])-> ([u32], [u32]) {
         nbUsed += 1us;
     }
 
-    let dmut sorted = copy [(0.0f, 0.0f, 0.0f, 0u32); nbUsed];
+    let dmut sorted = copy [(0.0f, 0.0f, 0.0f, 0u32, 0u32); nbUsed];
     let mut count   = 0us;
     for i in 0us .. positions.len if used[i] {
-        sorted[count] = (positions[i].x, positions[i].y, positions[i].z, cast!u32(i));
+        sorted[count] = (positions[i].x, positions[i].y, positions[i].z, hashes[i], cast!u32(i));
         count += 1us;
     }
 
@@ -227,8 +267,10 @@ fn buildPositionRemap(positions: [vec3], indices: [u32])-> ([u32], [u32]) {
                 a._1 < b._1
             } else if a._2 != b._2 {
                 a._2 < b._2
-            } else {
+            } else if a._3 != b._3 {
                 a._3 < b._3
+            } else {
+                a._4 < b._4
             }
         },
     );
@@ -240,13 +282,13 @@ fn buildPositionRemap(positions: [vec3], indices: [u32])-> ([u32], [u32]) {
     while start < sorted.len {
         let mut end = start + 1us;
         while end < sorted.len && sorted[end]._0 == sorted[start]._0 && sorted[end]._1 == sorted[start]._1
-              && sorted[end]._2 == sorted[start]._2 {
+              && sorted[end]._2 == sorted[start]._2 && sorted[end]._3 == sorted[start]._3 {
             end += 1us;
         }
 
         for j in start .. end {
-            remap[sorted[j]._3] = sorted[start]._3;
-            wedge[sorted[j]._3] = if j + 1us == end { sorted[start]._3 } else { sorted[j + 1us]._3 };
+            remap[sorted[j]._4] = sorted[start]._4;
+            wedge[sorted[j]._4] = if j + 1us == end { sorted[start]._4 } else { sorted[j + 1us]._4 };
         }
 
         start = end;
@@ -478,6 +520,37 @@ fn hasOpposite(k0: VertexKind, k1: VertexKind)-> bool {
 }
 
 /**
+ * @returns: how far the shapes, one held whole at a time, put what collapsed onto i0 from where it would have been, i0
+ * collapsing onto i1; 0 without shapes
+ * */
+fn driftOf(moves: [[vec3]], drifts: [f32], r0: u32, i0: u32, i1: u32)-> f32 {
+    let mut largest = 0.0f;
+    for shape in moves {
+        let d       = shape[i0] - shape[i1];
+        let squared = d.dot(d);
+        if squared > largest { largest = squared; }
+    }
+
+    drifts[r0] + core::math::sqrt(largest)
+}
+
+/**
+ * @returns: the squared error of the collapse of i0 onto i1, at rest and by the shapes
+ * */
+fn collapseError(
+    positions: [vec3],
+    quadrics: [f32],
+    moves: [[vec3]],
+    drifts: [f32],
+    r0: u32,
+    i0: u32,
+    i1: u32,
+)-> f32 {
+    let drift = driftOf(moves, drifts, r0, i0, i1);
+    quadricError(quadrics, r0, positions[i1]) + drift * drift
+}
+
+/**
  * List the edges that can be collapsed, in the direction adding the least error
  * @returns: the collapses (error, vertex moved, vertex it moves onto)
  * */
@@ -488,6 +561,8 @@ fn pickEdgeCollapses(
     loopout: [u32],
     kinds: [VertexKind],
     quadrics: [f32],
+    moves: [[vec3]],
+    drifts: [f32],
 )-> dmut [(f32, u32, u32)] {
     let dmut collapses = copy [(0.0f, 0u32, 0u32); indices.len];
     let mut count      = 0us;
@@ -507,8 +582,8 @@ fn pickEdgeCollapses(
             let forward = canCollapse(k0, k1), backward = canCollapse(k1, k0);
             if !forward && !backward { continue; }
 
-            let e0 = if forward { quadricError(quadrics, r0, positions[i1]) } else { f32::max };
-            let e1 = if backward { quadricError(quadrics, r1, positions[i0]) } else { f32::max };
+            let e0 = if forward { collapseError(positions, quadrics, moves, drifts, r0, i0, i1) } else { f32::max };
+            let e1 = if backward { collapseError(positions, quadrics, moves, drifts, r1, i1, i0) } else { f32::max };
 
             collapses[count] = if e0 <= e1 { (e0, i0, i1) } else { (e1, i1, i0) };
             count += 1us;
@@ -537,7 +612,9 @@ fn performEdgeCollapses(
     nexts: [u32],
     prevs: [u32],
     collapses: [(f32, u32, u32)],
+    moves: [[vec3]],
     dmut quadrics: [f32],
+    dmut drifts: [f32],
     dmut collapseRemap: [u32],
     goal: usize,
     errorLimit: f32,
@@ -569,6 +646,9 @@ fn performEdgeCollapses(
         }
 
         addQuadric(alias quadrics, r1, r0);
+        let drift = driftOf(moves, drifts, r0, i0, i1);
+        if drift > drifts[r1] { drifts[r1] = drift; }
+
         locked[r0] = true;
         locked[r1] = true;
 

@@ -1,0 +1,206 @@
+in mesh_shapes;
+
+use balder::core::error;
+use balder::math::{bounds, matrix, vector};
+use balder::scene::{animation::_, description};
+use balder::scene::asset::{assets, mesh_asset};
+use balder::scene::node::node3D::mesh_instance;
+use balder::scene::node::node3D::visual::{_, material::_, material::blend_mode};
+use balder::scene::utils::shape_slots;
+
+use integration::utils::{compare, root};
+
+use std::{math, time};
+
+// A face of shapes alone, no joint moving it (see res/models/face)
+def FACE = "res:/models/face/Face.gltf";
+
+// The fox of the glTF samples, of joints alone
+def FOX = "res:/models/fox/Fox.gltf";
+
+/**
+ * @returns: a skeleton without joints, of three shapes, the last one at 0.25 at rest
+ * */
+fn three()-> &Skeleton
+    throws BalderError
+{
+    copy Skeleton([], [], [], shapes-> copy ["smile", "blink", "open"], restShapes-> copy [0.0f, 0.0f, 0.25f])
+}
+
+/**
+ * @returns: a clip of a second bringing a shape from 0 to a weight
+ * */
+fn rising(shape: [c8], weight: f32)-> &AnimationClip {
+    copy AnimationClip(
+        shape,
+        1.0f,
+        [],
+        shapes-> copy [ShapeChannel(shape, Track!{f32} (times-> copy [0.0f, 1.0f], values-> copy [0.0f, weight]))],
+    )
+}
+
+fn close(a: f32, b: f32)-> bool {
+    abs(a - b) < 0.001f
+}
+
+__test a_clip_weighs_the_shapes_it_names_and_leaves_the_others_at_rest {
+    let skeleton = three();
+    let weights  = rising("smile", 1.0f).sampleShapes(skeleton, 0.5f);
+    assert(weights.len == 3us && close(weights[0], 0.5f) && close(weights[1], 0.0f) && close(weights[2], 0.25f));
+
+    // a shape the model does not have is left out
+    let other = rising("frown", 1.0f).sampleShapes(skeleton, 0.5f);
+    assert(close(other[0], 0.0f) && close(other[1], 0.0f) && close(other[2], 0.25f));
+}
+
+__test a_player_fades_the_shapes_of_a_clip_into_those_of_another {
+    let dmut player = copy AnimationPlayer(three());
+    assert(close(player.shapes[2], 0.25f));
+    player:.play(rising("smile", 1.0f), looping-> false);
+    player:.advance(seconds(1u64));
+    assert(close(player.shapes[0], 1.0f) && close(player.shapes[2], 0.25f));
+
+    player:.play(rising("blink", 1.0f), looping-> false, fade-> 1.0f);
+    player:.advance(millis(500u64));
+    assert(close(player.shapes[0], 0.5f) && close(player.shapes[1], 0.25f));
+    player:.advance(millis(500u64));
+    assert(close(player.shapes[0], 0.0f) && close(player.shapes[1], 1.0f));
+}
+
+__test a_layer_changes_the_shapes_its_clips_move_only {
+    let dmut player = copy AnimationPlayer(three());
+    player:.play(rising("smile", 1.0f), looping-> false);
+    let above = player:.addLayer(weight-> 0.5f);
+    let added = player:.addLayer(additive-> true);
+    player:.play(rising("blink", 1.0f), looping-> false, layer-> above);
+    player:.play(rising("smile", 0.5f), looping-> false, layer-> added);
+    player:.advance(seconds(1u64));
+    assert(close(player.shapes[0], 1.5f) && close(player.shapes[1], 0.5f) && close(player.shapes[2], 0.25f));
+}
+
+__test a_blend_space_mixes_the_shapes_of_its_clips {
+    let dmut space = copy BlendSpace1D("mood");
+    space:.addClip(rising("smile", 1.0f), 0.0f);
+    space:.addClip(
+        copy AnimationClip(
+            "none",
+            1.0f,
+            [],
+            shapes-> copy [
+                ShapeChannel("smile", Track!{f32} (times-> copy [0.0f], values-> copy [0.0f])),
+            ],
+        ),
+        1.0f,
+    );
+    let dmut player = copy AnimationPlayer(three());
+    player:.parameters():.value("mood", 0.25f);
+    player:.play(space, looping-> false);
+    player:.advance(seconds(1u64));
+    assert(close(player.shapes[0], 0.75f));
+}
+
+__test the_shapes_of_a_gltf_are_read_with_their_names_and_their_clips {
+    let mesh     = Assets::mesh(FACE);
+    let skeleton = if let Ok(s) = mesh.skeleton { s } else { throw copy BalderError("no skeleton"); };
+    assert(skeleton.len == 0us && skeleton.shapes.len == 52us);
+    for n in ["jawOpen", "mouthSmileLeft", "tongueOut", "eyeLookInLeft", "eyeBlinkRight", "browDownLeft"] {
+        assert(skeleton.findShape(n).hasValue);
+    }
+
+    let clips = Assets::clips(FACE);
+    assert(clips.len == 3us && clips[0].name == "Idle" && clips[1].name == "Talk" && clips[2].name == "Expressions");
+    assert(abs(clips[1].duration - 4.0f) < 0.01f);
+
+    // the happy face held by the clip, then the surprised one
+    let jaw = skeleton.findShape("jawOpen") ?? 0us, wide = skeleton.findShape("eyeWideLeft") ?? 0us;
+    let happy = clips[2].sampleShapes(skeleton, 1.0f), surprised = clips[2].sampleShapes(skeleton, 3.0f);
+    assert(close(happy[jaw], 0.2f) && close(happy[wide], 0.0f));
+    assert(close(surprised[jaw], 0.75f) && close(surprised[wide], 1.0f));
+
+    // the skin, the eyes, the teeth, the tongue, the brows and the lashes, none of them following a joint
+    assert(mesh.subMeshes.len == 6us);
+    for s in mesh.subMeshes { assert(s.geometry.isDeformed && !s.geometry.skin.hasValue); }
+
+    // a mesh without shapes is not deformed by them
+    for s in Assets::mesh(FOX).subMeshes { assert(s.geometry.shapes.len == 0us && s.geometry.isDeformed); }
+}
+
+__test the_blended_parts_of_a_gltf_do_not_fade_by_what_is_behind {
+    // the brows and the lashes lie on the skin, closer to it than any softness
+    let mut blended = 0us;
+    for s in Assets::mesh(FACE).subMeshes if s.material.config.blend == BlendMode::BLENDED {
+        assert(s.material.config.softness == 0.0f);
+        blended += 1us;
+    }
+    assert(blended == 2us);
+}
+
+__test a_mesh_holds_shapes_over_its_clips {
+    let dmut root = copy Root();
+    let dmut face = copy MeshInstance3D::fromFile("face", alias root, FACE, lods-> false);
+    assert(face.shapeNames.len == 52us && !face.ticked);
+    face:.holdShape("mouthSmileLeft", 0.5f);
+    assert(close(face.shapeWeight("mouthSmileLeft"), 0.5f) && close(face.shapeWeight("jawOpen"), 0.0f));
+
+    face:.play("Expressions");
+    face:.onTick(seconds(3u64));
+    assert(close(face.shapeWeight("mouthSmileLeft"), 0.5f) && close(face.shapeWeight("jawOpen"), 0.75f));
+
+    face:.holdShape("mouthSmileLeft", 0.8f);
+    face:.holdShape("mouthFrownLeft", 0.1f);
+    assert(face.heldShapes.len == 2us && close(face.shapeWeight("mouthSmileLeft"), 0.8f));
+    face:.releaseShape("mouthSmileLeft");
+    assert(face.heldShapes.len == 1us && close(face.shapeWeight("mouthSmileLeft"), 0.0f));
+
+    // a mesh without shapes takes none
+    let dmut fox = copy MeshInstance3D::fromFile("fox", alias root, FOX, lods-> false);
+    fox:.holdShape("mouthSmileLeft", 1.0f);
+    assert(fox.shapeNames.len == 0us && close(fox.shapeWeight("mouthSmileLeft"), 0.0f));
+}
+
+__test the_box_of_a_mesh_grows_with_its_shapes {
+    let dmut root = copy Root();
+    let dmut face = copy MeshInstance3D::fromFile("face", alias root, FACE, lods-> false);
+    let mut grown = false;
+    let before    = copy [d.aabb for _, d in face.draws];
+    face:.holdShape("jawOpen", 3.0f);
+    for i, d in face.draws {
+        assert(d.aabb.contains(before[i]));
+        if d.aabb.min.y < before[i].min.y { grown = true; }
+    }
+    assert(grown);
+}
+
+__test the_moves_of_the_shapes_are_summed_in_a_box {
+    let up   = ShapeReach(MeshShape(0us, copy [makeVec3(0.0f, 1.0f, 0.0f)], copy [vec3()]));
+    let side = ShapeReach(MeshShape(2us, copy [makeVec3(2.0f, 0.0f, 0.0f)], copy [vec3()]));
+    let box  = ShapeReach::sum(copy [up, side], copy [0.5f, 1.0f, -1.0f]);
+    assert(near(box.min, makeVec3(-2.0f, 0.0f, 0.0f)) && near(box.max, makeVec3(0.0f, 0.5f, 0.0f)));
+}
+
+__test the_weights_are_packed_sixteen_by_slot {
+    assert(shapeSlotsOf(0us) == 0us && shapeSlotsOf(16us) == 1us && shapeSlotsOf(17us) == 2us);
+    let reaches    = copy [ShapeReach(MeshShape(i, copy [vec3()], copy [vec3()])) for i in 0us .. 17us];
+    let weights    = copy [cast!f32(cast!u32(i)) + 1.0f for i in 0us .. 17us];
+    let dmut slots = copy [mat4(); 2us];
+    packShapes(reaches, weights, alias slots);
+    assert(slots[0].a1 == 1.0f && slots[0].b1 == 2.0f && slots[0].a2 == 5.0f && slots[0].d4 == 16.0f);
+    assert(slots[1].a1 == 17.0f && slots[1].b2 == 0.0f);
+}
+
+__test the_shapes_held_are_saved_in_the_scene_file {
+    let dmut root = copy Root();
+    let dmut face = copy MeshInstance3D::fromFile("face", alias root, FACE);
+    face.heldShapes = copy [
+        HeldShape(name-> "mouthSmileLeft", weight-> 0.5f),
+        HeldShape(name-> "jawOpen", weight-> 0.25f),
+    ];
+    let saved = copy SceneDescription(alias root);
+
+    let dmut other = copy Root();
+    (copy SceneDescription(saved.content())).build(alias other);
+    if let Ok(read: &MeshInstance3D) = other:.find(std::fs::Path("face")) {
+        assert(read.heldShapes.len == 2us && read.heldShapes[1].name == "jawOpen");
+        assert(close(read.shapeWeight("mouthSmileLeft"), 0.5f) && close(read.shapeWeight("jawOpen"), 0.25f));
+    } else { assert(false); }
+}

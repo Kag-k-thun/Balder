@@ -6,6 +6,8 @@
 //    - the position, the normal and the tangent are moved by the sum of the matrices of the joints of the vertex times
 //      their weights (linear blend skinning), the position the frame before by the matrices the frame before drew the
 //      joints with, the g-buffer writing the motion between the two
+//    - the shapes of the instance move the position and the normal first, each by its weight, the position the frame before
+//      by the weights of the frame before
 //    - the other floats of the vertex (its texture coordinates...) are copied as they are
 // A vertex no joint moves (its weights all zero) stays at its bind position
 
@@ -43,6 +45,36 @@ layout (std430, set = 0, binding = 3) writeonly buffer Skinned {
     float skinned [];
 };
 
+// The moves of a bind vertex in the shapes of its geometry (see ShapeRangeSlot), those following the first one
+layout (std430, set = 0, binding = 4) readonly buffer ShapeRanges {
+    uvec2 shapeRanges [];
+};
+
+// The move of a bind vertex in a shape (see ShapeMoveSlot)
+struct ShapeMove {
+    vec3 position;
+    uint shape;
+    vec3 normal;
+    float pad;
+};
+
+layout (std430, set = 0, binding = 5) readonly buffer ShapeMoves {
+    ShapeMove shapeMoves [];
+};
+
+// The weights of sixteen shapes of an instance, and those the frame before drew them with (see SHAPES_PER_SLOT)
+struct ShapeWeights {
+    float current [16];
+    float previous [16];
+};
+
+layout (std430, set = 0, binding = 6) readonly buffer Shapes {
+    ShapeWeights shapes [];
+};
+
+// The first range of an instance without shapes
+const uint NO_SHAPES = 0xFFFFFFFFu;
+
 layout (push_constant) uniform Push {
     // The first bind vertex of the instance in the pool
     uint source;
@@ -69,9 +101,13 @@ layout (push_constant) uniform Push {
     // The offset in floats of the position the frame before drew the vertex at
     uint previous;
 
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    // The number of joints of the instance, 0 when shapes alone move it
+    uint nbJoints;
+
+    // The moves of the first bind vertex of the instance in its shapes, NO_SHAPES when it has none, and the first slot of
+    // their weights
+    uint firstRange;
+    uint firstShapes;
 } push;
 
 vec3 readVec3 (uint at) {
@@ -102,9 +138,33 @@ void main () {
         skinned [dst + i] = rest [src + i];
     }
 
-    SkinWeight w = weights [push.firstWeight + v];
+    vec3 rested = readVec3 (src);
+    vec3 before = rested;
+    vec3 normal = push.normals >= 0 ? readVec3 (src + uint (push.normals)) : vec3 (0.0);
+    vec3 tangent = push.tangents >= 0 ? readVec3 (src + uint (push.tangents)) : vec3 (0.0);
+    if (push.firstRange != NO_SHAPES) {
+        uvec2 range = shapeRanges [push.firstRange + v];
+        for (uint i = range.x; i < range.x + range.y; i++) {
+            ShapeMove m = shapeMoves [i];
+            uint slot = push.firstShapes + m.shape / 16u;
+            float weight = shapes [slot].current [m.shape % 16u];
+            rested += m.position * weight;
+            normal += m.normal * weight;
+            before += m.position * shapes [slot].previous [m.shape % 16u];
+        }
+
+        // the tangent is brought back in the surface
+        normal = normalized (normal);
+        tangent = normalized (tangent - normal * dot (normal, tangent));
+        writeVec3 (dst, rested);
+        if (push.normals >= 0) writeVec3 (dst + uint (push.normals), normal);
+        if (push.tangents >= 0) writeVec3 (dst + uint (push.tangents), tangent);
+    }
+
+    SkinWeight w = SkinWeight (vec4 (0.0), uvec4 (0u));
+    if (push.nbJoints != 0u) w = weights [push.firstWeight + v];
     if (dot (w.weights, vec4 (1.0)) <= 0.0) {
-        writeVec3 (dst + push.previous, readVec3 (src));
+        writeVec3 (dst + push.previous, before);
         return;
     }
 
@@ -118,20 +178,19 @@ void main () {
         previous += j.previous * w.weights [k];
     }
 
-    vec4 position = vec4 (readVec3 (src), 1.0);
-    writeVec3 (dst, (current * position).xyz);
-    writeVec3 (dst + push.previous, (previous * position).xyz);
+    writeVec3 (dst, (current * vec4 (rested, 1.0)).xyz);
+    writeVec3 (dst + push.previous, (previous * vec4 (before, 1.0)).xyz);
 
     // the normals turn with the cofactor of the matrix, which keeps them perpendicular to the surface under a non uniform
     // scale and keeps their side under a mirror
     mat3 linear = mat3 (current);
     if (push.normals >= 0) {
         mat3 cofactor = mat3 (cross (linear [1], linear [2]), cross (linear [2], linear [0]), cross (linear [0], linear [1]));
-        writeVec3 (dst + uint (push.normals), normalized (cofactor * readVec3 (src + uint (push.normals))));
+        writeVec3 (dst + uint (push.normals), normalized (cofactor * normal));
     }
 
     // the tangents lie in the surface, turned as its positions are, their handedness copied
     if (push.tangents >= 0) {
-        writeVec3 (dst + uint (push.tangents), normalized (linear * readVec3 (src + uint (push.tangents))));
+        writeVec3 (dst + uint (push.tangents), normalized (linear * tangent));
     }
 }
