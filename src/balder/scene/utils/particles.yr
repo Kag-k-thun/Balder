@@ -8,9 +8,11 @@ use balder::math::{bounds, vector};
 use balder::scene::asset::assets;
 use balder::scene::node::node3D::camera;
 use balder::scene::node::node3D::visual::material::{_, maps, pbr};
-use balder::scene::particles::{emitter_shape, particle_effect, particle_run, surface_points};
+use balder::scene::particles::{emitter_shape, particle_budget, particle_effect, particle_run, surface_points};
 use balder::scene::utils::{blended_draw, image_table, material, particle_draws, particle_part, particle_shader};
 use balder::utils::{dense_map, log};
+
+use std::algorithm::comparison;
 
 use ::vulkan::core;
 
@@ -57,6 +59,9 @@ pub class ParticleScene {
 
     pub self () {}
 
+    // The most particles the systems seen have at once
+    let mut _budget: u32 = PARTICLE_BUDGET;
+
     /*!
      * ====================================================================================================
      * ====================================================================================================
@@ -88,6 +93,32 @@ pub class ParticleScene {
         self._depth = depth;
         self._normals = normals;
         self._lighting = lighting;
+    }
+
+    /**
+     * @returns: the most particles the systems seen have at once
+     * */
+    @field
+    pub fn budget(self)-> u32 {
+        self._budget
+    }
+
+    /**
+     * Change the most particles the systems seen have at once, those there living on
+     * */
+    @field
+    pub fn budget(mut self, budget: u32) {
+        self._budget = budget;
+    }
+
+    /**
+     * @returns: how many particles the frames move and draw at most, those of the systems the camera sees
+     * */
+    @field
+    pub fn count(self)-> u32 {
+        let mut n = 0u32;
+        for s in self._systems.values if !s.isCulled { n += s.held; }
+        n
     }
 
     pub fn setCamera(mut self, ubo: &UniformBufferObject) {
@@ -185,7 +216,13 @@ pub class ParticleScene {
         if let Ok(dmut m) = alias self._move {
             let dmut mover  = alias m:.get();
             let dmut shader = alias drawer.shader;
-            let dmut run    = copy ParticleRun(effect, seed, points-> cast!u32(points.len), hasImage-> hasImage);
+            let dmut run = copy ParticleRun(
+                effect,
+                seed,
+                points-> cast!u32(points.len),
+                hasImage-> hasImage,
+                extent-> ParticleScene::extentOf(points),
+            );
             let dmut system = copy ParticleDraws(
                 owner,
                 alias run,
@@ -217,18 +254,29 @@ pub class ParticleScene {
     }
 
     /**
-     * Find the systems the camera sees
+     * Find the systems the camera sees, and share the budget of the scene among them: fewer particles are born far from the eye
      * @returns: true iif the particles of one of them move, a frame being needed
      * */
     pub fn cull(mut self, camera: &Camera)-> bool {
-        let frustum   = Frustum(camera.viewProj);
-        let mut moves = false;
+        let frustum                     = Frustum(camera.viewProj);
+        let mut moves                   = false;
+        let mut asks: [ParticleAsk]     = [];
+        let dmut seen: [&ParticleDraws] = [];
         for dmut s in alias self._systems.values {
             let dmut run = alias s.run;
-            run.isCulled = !frustum.intersects(s.bounds);
-            moves = moves || run.needsFrame;
+            let bounds   = s.bounds;
+            let distance = max((bounds.center - camera.eye).length() - bounds.radius, 0.0f);
+            let detail   = run.effect.detailAt(distance);
+            run.isCulled = detail <= 0.0f || !frustum.intersects(bounds);
+            if !run.isCulled {
+                moves = moves || run.needsFrame;
+                seen ~= [alias s];
+                asks ~= [ParticleAsk(most-> run.effect.capacity, detail-> detail, distance-> distance)];
+            }
         }
 
+        let details = shareBudget(asks, self._budget);
+        for i, dmut s in alias seen { s.run.detail = details[i]; }
         moves
     }
 
@@ -553,6 +601,19 @@ pub mod ParticleScene {
         }
 
         []
+    }
+
+    /**
+     * @returns: how far points of a surface go from its origin
+     * */
+    pub fn extentOf(points: [(vec3, vec3)])-> f32 {
+        let mut far = 0.0f;
+        for p in points {
+            let at = p._0;
+            far = max(far, at.length());
+        }
+
+        far
     }
 
     /**

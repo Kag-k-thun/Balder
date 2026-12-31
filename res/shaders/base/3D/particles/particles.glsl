@@ -88,7 +88,7 @@ layout (std430, set = PARTICLES_SET, binding = 1) readonly buffer Params {
     uvec4 kinds;
 
     // What the random values are drawn from, how many particles were born before the step, and the points of the surface of
-    // the mesh
+    // the mesh, then how many places may hold a particle, those of the last ones born
     uvec4 seeds;
 
     // The colours over the life and in w the opacities, then the sizes, four in each vector
@@ -146,8 +146,8 @@ bool isThere (Particle p) {
 }
 
 /**
- * @returns: the place in the ring of the n-th particle to draw, from the oldest to the newest
+ * @returns: the place in the ring of the n-th place which may hold a particle, from the oldest to the newest
  */
 uint placeOf (uint n) {
-    return (system.ring.y + system.ring.z + system.ring.w + n) % system.ring.x;
+    return (system.ring.y + system.ring.z + system.ring.w + system.ring.x - system.seeds.w + n) % system.ring.x;
 }

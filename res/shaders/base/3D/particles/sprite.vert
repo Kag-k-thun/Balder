@@ -1,7 +1,7 @@
 #version 450 core
 
-// The images of the particles of a system in the forward pass, a square of two triangles for each place of its ring, from the
-// oldest to the newest, those without a particle drawing nothing
+// The images of the particles of a system in the forward pass, a square of two triangles for each place which may hold one, from
+// the oldest to the newest, those without a particle drawing nothing
 
 #define PARTICLES_SET 0
 #define PARTICLES_ACCESS readonly
