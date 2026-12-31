@@ -7,7 +7,7 @@ use balder::core::shader::{_, buffers::_};
 use balder::math::{bounds, matrix, vector};
 use balder::scene::node::node3D::visual;
 use balder::scene::node::node3D::visual::{material, mesh};
-use balder::scene::utils::{blended_draw, casters, cluster_slot, draw_stats, image_table, motion, shadow_map, skinned_instance, skinning};
+use balder::scene::utils::{blended_draw, casters, cluster_slot, draw_stats, image_table, motion, placed_shapes, shadow_map, skinned_instance, skinning};
 use balder::utils::{dense_map, log};
 
 use std::algorithm::comparison;
@@ -107,6 +107,12 @@ class SharedGeometry {
     // The weights of the first bind vertex of a skinned geometry in the skinning of the shader
     pub let mut firstWeight: u32 = 0u32;
 
+    // The number of weights placed, one per bind vertex, 0 for a geometry no joint moves
+    let _nbWeights: u32 = 0u32;
+
+    // The shapes of the geometry in the skinning of the shader, none for a geometry without shapes
+    pub let shapes: (PlacedShapes)? = none;
+
     // The number of instances drawing the geometry, the range being given back to the pool with the last one
     let mut _users: usize = 1us;
 
@@ -132,12 +138,16 @@ class SharedGeometry {
      *    - clusters: the clusters of the shader
      *    - skinning: the skinning of the shader
      *    - firstWeight: the weights of the first bind vertex in the skinning (see GroupSkinning.placeWeights)
+     *    - nbWeights: the number of weights placed, 0 for a geometry no joint moves
+     *    - shapes: its shapes in the skinning (see GroupSkinning.placeShapes), none when it has none
      * */
     pub self skinned(
         dmut range: &GeometryRange,
         dmut clusters: &ObjectStorage,
         dmut skinning: &GroupSkinning,
         firstWeight: u32,
+        nbWeights: u32,
+        shapes: (PlacedShapes)?,
     )
         with range = alias range
         , _clusters = alias clusters
@@ -145,6 +155,8 @@ class SharedGeometry {
         , nbClusters = 0u32
         , _skinning = (alias skinning)?
         , firstWeight = firstWeight
+        , _nbWeights = nbWeights
+        , shapes = shapes
     {}
 
     /**
@@ -185,7 +197,8 @@ class SharedGeometry {
                 }
 
                 if let Ok(dmut sk) = alias self._skinning {
-                    sk:.freeWeights(self.firstWeight, self.range.nbVertices);
+                    if self._nbWeights != 0u32 { sk:.freeWeights(self.firstWeight, self._nbWeights); }
+                    if let Ok(s) = self.shapes { sk:.freeShapes(s); }
                 }
             }
         }
@@ -342,6 +355,32 @@ pub class SceneDraws {
         if let Ok(skin) = self._skin {
             if let Ok(dmut sk) = alias self._skinning {
                 sk:.moveJoints(skin, matrices);
+            }
+        }
+    }
+
+    /**
+     * Place the weights of the shapes of an instance, drawn without motion by the next frame
+     * @params:
+     *    - weights: the matrices of the slots of its weights (see packShapes)
+     * */
+    pub fn placeShapes(mut self, weights: [mat4]) {
+        if let Ok(skin) = self._skin {
+            if let Ok(dmut sk) = alias self._skinning {
+                sk:.placeShapeWeights(skin, weights);
+            }
+        }
+    }
+
+    /**
+     * Change the weights of the shapes of an instance, the next frame drawing its motion from those the last frame drew
+     * @params:
+     *    - weights: the matrices of the slots of its weights (see packShapes)
+     * */
+    pub fn setShapes(mut self, weights: [mat4]) {
+        if let Ok(skin) = self._skin {
+            if let Ok(dmut sk) = alias self._skinning {
+                sk:.moveShapeWeights(skin, weights);
             }
         }
     }
@@ -696,6 +735,18 @@ pub class ShaderGroup {
     }
 
     /**
+     * @returns: the weights of the frame before of the shapes of the instances changing, none when the shader draws rigid
+     * vertices
+     * */
+    pub fn getShapeMotion(mut self)-> dmut (&MotionTracker)? {
+        if let Ok(dmut sk) = alias self._skinning {
+            return (alias sk:.getShapeMotion())?;
+        }
+
+        none
+    }
+
+    /**
      * @returns: true iif the shader draws what changes with the time (see RasterShaderConfig.animated)
      * */
     @field
@@ -864,6 +915,7 @@ pub class ShaderGroup {
                 nbJoints,
                 first,
                 cast!u32(clusters.len),
+                geometry.shapes,
             )
         } catch {
             err => {
@@ -884,6 +936,50 @@ pub class ShaderGroup {
         }
 
         instance
+    }
+
+    /**
+     * @returns: the geometry of a mesh placed in the pool, with what moves its bind vertices in the skinning of the shader:
+     * the weights of its joints and its shapes, when it has some
+     * @params:
+     *    - range: the bind vertices, placed in the pool
+     * */
+    fn placeDeformed(
+        mut self,
+        dmut skinning: &GroupSkinning,
+        mesh: &MeshGeometry,
+        dmut range: &GeometryRange,
+    )-> dmut &SharedGeometry
+        throws BalderError
+    {
+        let mut firstWeight = 0u32, mut nbWeights = 0u32;
+        if mesh.skin.hasValue {
+            let (bones, weights) = mesh.skinWeights();
+            firstWeight = skinning:.placeWeights(bones, weights);
+            nbWeights = cast!u32(bones.len);
+        }
+
+        let mut shapes: (PlacedShapes)? = none;
+        if mesh.shapes.len != 0us {
+            {
+                let placed = skinning:.placeShapes(range.nbVertices, mesh.shapeMoves());
+                shapes = placed?;
+            } catch {
+                err => {
+                    if nbWeights != 0u32 { skinning:.freeWeights(firstWeight, nbWeights); }
+                    throw err;
+                }
+            }
+        }
+
+        alias (copy SharedGeometry::skinned(
+            alias range,
+            alias self._clusters,
+            alias skinning,
+            firstWeight,
+            nbWeights,
+            shapes,
+        ))
     }
 
     /**
@@ -908,9 +1004,8 @@ pub class ShaderGroup {
         let dmut range          = self._geometry:.alloc(vertices, indices);
 
         if let Ok(dmut sk) = alias self._skinning {
-            let firstWeight = {
-                let (bones, weights) = mesh.skinWeights();
-                sk:.placeWeights(bones, weights)
+            let dmut g = {
+                self:.placeDeformed(alias sk, mesh, alias range)
             } catch {
                 err => {
                     range:.dispose();
@@ -918,7 +1013,6 @@ pub class ShaderGroup {
                 }
             };
 
-            let dmut g = copy SharedGeometry::skinned(alias range, alias self._clusters, alias sk, firstWeight);
             self._meshes[mesh.uid] = alias g;
             return alias g;
         }

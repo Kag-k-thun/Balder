@@ -26,7 +26,8 @@ pub fn read(path: [c8], lods: bool)-> dmut &MeshAsset
 /**
  * The reading of a model file through assimp into the parts of a mesh asset and the materials embedded in it
  * @info: the transformations of the nodes of a rigid model are applied to its meshes, merged by material; the meshes of
- * a skinned model keep their bones, which pre-transforming them would drop, a skeleton giving the joints moving them;
+ * a skinned model keep their bones, which pre-transforming them would drop, a skeleton giving the joints moving them, and
+ * those of a model of shapes (morph targets) their shapes;
  * the whole model is scaled and moved into the unit box standing on its origin
  * */
 class ModelFile {
@@ -37,7 +38,7 @@ class ModelFile {
     // True to build the levels of detail of the parts
     let _lods: bool;
 
-    // The joints of the model when its meshes are skinned, none for a rigid model
+    // The joints and the shapes of the model when its meshes have some, none for a rigid model
     let mut _skeleton: (&Skeleton)? = none;
 
     // The materials of the file, in its order
@@ -86,8 +87,8 @@ class ModelFile {
             }
 
             {
-                let skinned = self.hasBones(sceneAI);
-                if !skinned {
+                let animated = self.isAnimated(sceneAI);
+                if !animated {
                     sceneAI = aiApplyPostProcessing(sceneAI, aiPostProcessSteps::PreTransformVertices);
                     if sceneAI == null {
                         throw copy BalderError("Failed to load model from file " ~ filePath.toStr());
@@ -108,7 +109,7 @@ class ModelFile {
 
                 let loadTransform = math::utils::scaling(scale) * math::utils::translation(position);
 
-                if skinned {
+                if animated {
                     self._skeleton = (copy Skeleton(sceneAI, loadTransform))?;
                 }
 
@@ -133,12 +134,12 @@ class ModelFile {
      */
 
     /**
-     * @returns: true iif a mesh of the scene has bones
+     * @returns: true iif a mesh of the scene has bones or shapes
      * */
     @unsafe
-    fn hasBones(self, scene: *aiScene)-> bool {
+    fn isAnimated(self, scene: *aiScene)-> bool {
         for i in 0u32 .. (*scene).mNumMeshes {
-            if scene.meshes()[i].numBones() > 0u32 {
+            if scene.meshes()[i].numBones() > 0u32 || scene.meshes()[i].numAnimMeshes() > 0u32 {
                 return true;
             }
         }
@@ -289,7 +290,8 @@ class ModelFile {
         let chain = if self._lods {
             let read     = array.readBy(if textured { material.maps } else { MaterialMaps() });
             let vertices = read.compactVertices(material.instance(textured).shaderConfig, forShadow-> false);
-            let welded   = weldVertices(indices, vertices, vertices.len / array.positions.len);
+            let data     = read.withShapes(vertices);
+            let welded   = weldVertices(indices, data, data.len / array.positions.len);
             buildLodChain(array.positions, welded)
         } else { LodChain(indices) };
         log::debug #("MeshAsset", self._path, name, "has", chain.levels.len, "levels of detail");
@@ -562,7 +564,90 @@ class ModelFile {
             }
         }
 
+        if let Ok(skeleton) = self._skeleton {
+            let names                    = shapeNames(mesh);
+            let dmut shapes: [MeshShape] = [];
+            for i, n in names {
+                if let Ok(s) = skeleton.findShape(n) {
+                    shapes ~= [self.readShape(mesh, mesh.animMeshes()[i], s, placement, normalMatrix, turned)];
+                }
+            }
+
+            array.shapes = alias shapes;
+        }
+
         array
+    }
+
+    /**
+     * @returns: a shape of a mesh, the moves of its vertices from the mesh as it is placed in the model
+     * @info: the normals a file does not give are those of the faces of the shape around each vertex, compared to those of
+     * the faces of the mesh, so that the creases of the mesh are kept
+     * @params:
+     *    - target: the vertices of the mesh in the shape
+     *    - shape: the index of the shape in those of the model
+     *    - placement: the transformation of the positions of the mesh
+     *    - normalMatrix: the transformation of its normals, when they are turned
+     * */
+    @unsafe
+    fn readShape(
+        self,
+        mesh: *aiMesh,
+        target: *aiAnimMesh,
+        shape: usize,
+        placement: mat4,
+        normalMatrix: mat3,
+        turned: bool,
+    )-> MeshShape {
+        let count = cast!usize(mesh.numVertices());
+        let dmut moved = copy [vec3(); count], dmut bent = copy [vec3(); count];
+        let mut given = false;
+        for i in 0us .. count {
+            let from = toVec3(mesh.vertices()[i]);
+            let to   = if target.vertices() != null { toVec3(target.vertices()[i]) } else { from };
+            moved[i] = (placement * makeVec4(to - from, 0.0f)).xyz;
+
+            if target.normals() != null && mesh.normals() != null {
+                let turn = toVec3(target.normals()[i]) - toVec3(mesh.normals()[i]);
+                if turn.dot(turn) > 0.00000001f { given = true; }
+                bent[i] = if turned {
+                    (normalMatrix * toVec3(target.normals()[i])).normalized()
+                     - (normalMatrix * toVec3(mesh.normals()[i])).normalized()
+                } else { turn };
+            }
+        }
+
+        if !given {
+            let dmut before = copy [vec3(); count], dmut after = copy [vec3(); count];
+            for i in 0us .. count {
+                before[i] = (placement * makeVec4(toVec3(mesh.vertices()[i]), 1.0f)).xyz;
+                after[i] = before[i] + moved[i];
+            }
+
+            let was = self.faceNormals(mesh, before), now = self.faceNormals(mesh, after);
+            for i in 0us .. count { bent[i] = now[i] - was[i]; }
+        }
+
+        MeshShape(shape, moved, bent)
+    }
+
+    /**
+     * @returns: the mean of the normals of the faces around each vertex of a mesh by their areas, null for a vertex of none
+     * */
+    @unsafe
+    fn faceNormals(self, mesh: *aiMesh, positions: [vec3])-> [vec3] {
+        let dmut normals = copy [vec3(); positions.len];
+        for i in 0u32 .. mesh.numFaces() {
+            let face = mesh.faces()[i];
+            if face.mNumIndices != 3u32 { continue; }
+
+            let a = face.mIndices[0], b = face.mIndices[1], c = face.mIndices[2];
+            let n = (positions[b] - positions[a]).cross(positions[c] - positions[a]);
+            for v in [a, b, c] { normals[v] = normals[v] + n; }
+        }
+
+        for i in 0us .. normals.len if normals[i].dot(normals[i]) > 0.0f { normals[i] = normals[i].normalized(); }
+        normals
     }
 
     /**
