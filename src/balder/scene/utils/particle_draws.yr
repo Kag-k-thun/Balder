@@ -1,0 +1,341 @@
+in particle_draws;
+
+use balder::core::{_, application::_, application::window};
+use balder::core::config::shader::_;
+use balder::core::memory::{buffer, in_flight};
+use balder::core::shader::{_, buffers::_};
+use balder::math::{bounds, vector};
+use balder::scene::particles::{particle_params, particle_run};
+use balder::scene::utils::particle_part;
+
+use ::vulkan::core;
+
+/**
+ * The size of a particle in the memory of the GPU (see the Particle of particles.glsl)
+ * */
+def PARTICLE_STRIDE = 64us;
+
+/**
+ * Where the commands of a system are in their buffer: moving its particles, drawing their images, and drawing the parts of
+ * their mesh, one after the other
+ * */
+def MOVE_COMMAND   = 0us;
+def SPRITE_COMMAND = 16us;
+def PART_COMMANDS  = 32us;
+
+/**
+ * The number of vertices of the image of a particle
+ * */
+def SPRITE_VERTICES = 6u32;
+
+/**
+ * What a draw of the mesh of the particles is told of the part drawn (see mesh.vert)
+ * */
+@data
+record PartPush {
+    pub let center: vec4  = vec4();
+    pub let material: u32 = 0u32;
+    pub let pad0: u32     = 0u32;
+    pub let pad1: u32     = 0u32;
+    pub let pad2: u32     = 0u32;
+}
+
+/**
+ * The particles of a system in a scene: the memory they are in, which the GPU alone reads and writes, and the commands moving
+ * and drawing them
+ * @info: the recordings are the same whatever the particles do: what changes at each frame is written in the buffers they read,
+ * a system the camera does not see being told to move and to draw nothing (see writeFrame)
+ * */
+@final
+pub class ParticleDraws {
+
+    // The uniq id of its node
+    pub let owner: usize;
+
+    let dmut _run: &ParticleRun;
+
+    // The particles, a ring of as many as the effect holds
+    let dmut _particles: &Buffer;
+
+    // What the shaders are told of each frame, and the commands of the frame
+    let dmut _params: &InFlightBuffer;
+    let dmut _commands: &InFlightBuffer;
+
+    // The points of the surface the particles are born at, a single one read by no one without a mesh
+    let dmut _points: &Buffer;
+
+    // The sets of the pass moving them and of the shader drawing them
+    let dmut _moveSet: &DescriptorSet;
+    let dmut _drawSet: &DescriptorSet;
+
+    // The image of the particles, white for soft discs, none for meshes
+    let dmut _image: (&RefCount!{&Texture})?;
+
+    // The mesh of the particles, none for images
+    let dmut _parts: [&ParticlePart];
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          CTOR          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @params:
+     *    - owner: the uniq id of the node
+     *    - run: the effect played
+     *    - window: the window of the scene
+     *    - mover: the shader moving the particles
+     *    - draw: the shader drawing them, their images or their meshes
+     *    - points: the points and the normals of the surface they are born at
+     *    - image: their image
+     *    - parts: the parts of their mesh
+     * */
+    pub self (
+        owner: usize,
+        dmut run: &ParticleRun,
+        dmut window: &Window,
+        dmut mover: &Shader,
+        dmut draw: &Shader,
+        points: [(vec3, vec3)],
+        dmut image: (&RefCount!{&Texture})?,
+        dmut parts: [&ParticlePart],
+    )
+        with owner = owner
+        , _run = alias run
+        , _particles = ParticleDraws::localBuffer(
+            alias window,
+            cast!usize(run.effect.capacity) * PARTICLE_STRIDE,
+        )
+        , _params = window
+            :.getVulkanDevice()
+            :.getMemoryAllocator()
+            :.allocInFlightBuffer(
+                ParticleParams::size,
+                cast!u32(VkBufferUsageFlagBits::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+            )
+        , _commands = window
+            :.getVulkanDevice()
+            :.getMemoryAllocator()
+            :.allocInFlightBuffer(
+                PART_COMMANDS + (parts.len + 1us) * VkDrawIndexedIndirectCommand::size,
+                cast!u32(VkBufferUsageFlagBits::VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT),
+            )
+        , _points = ParticleDraws::localBuffer(alias window, (points.len + 1us) * 2us * vec4::size)
+        , _moveSet = mover:.allocateDescriptorSet(DescriptorContext::OBJECT)
+        , _drawSet = draw:.allocateDescriptorSet(DescriptorContext::OBJECT)
+        , _image = alias image
+        , _parts = alias parts
+        throws BalderError
+    {
+        // no particle in any place of the ring
+        self._particles:.updateAt(0us, copy [0u8; cast!usize(run.effect.capacity) * PARTICLE_STRIDE]);
+
+        let mut texels: [vec4] = [];
+        for p in points { texels ~= [makeVec4(p._0, 1.0f), makeVec4(p._1, 0.0f)]; }
+        if texels.len != 0us { self._points:.updateAt(0us, texels); }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GETTERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the effect played, its time
+     * */
+    @field
+    pub fn run(mut self)-> dmut &ParticleRun {
+        alias self._run
+    }
+
+    /**
+     * @returns: true iif a particle may be there, or is to be born
+     * */
+    @field
+    pub fn isAlive(self)-> bool {
+        self._run.isAlive
+    }
+
+    /**
+     * @returns: true iif the particles are meshes, drawn in the g-buffer, false for images, drawn in the forward pass
+     * */
+    @field
+    pub fn isMesh(self)-> bool {
+        self._parts.len != 0us
+    }
+
+    /**
+     * @returns: a sphere the particles are all in, in the world
+     * */
+    @field
+    pub fn bounds(self)-> Sphere {
+        self._run.bounds
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          DRAWING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Write what a frame moves and draws, called while it is submitted
+     * @params:
+     *    - groupSize: the number of places a group of the pass moving the particles moves
+     * */
+    pub fn writeFrame(mut self, groupSize: u32) {
+        let capacity  = self._run.effect.capacity;
+        let mut moved = 0u32;
+        if !self._run.isCulled {
+            let (params, moves) = self._run:.step();
+            if moves { moved = (capacity + groupSize - 1u32) / groupSize; }
+            self._params:.setFrameData(0us, params);
+        }
+
+        let drawn        = self._run.isDrawn;
+        let mut dispatch = VkDispatchIndirectCommand();
+        dispatch.x = moved;
+        dispatch.y = 1u32;
+        dispatch.z = 1u32;
+        self._commands:.setFrameData(MOVE_COMMAND, dispatch);
+
+        let mut sprites = VkDrawIndirectCommand();
+        sprites.vertexCount = capacity * SPRITE_VERTICES;
+        sprites.instanceCount = if drawn && !self.isMesh { 1u32 } else { 0u32 };
+        self._commands:.setFrameData(SPRITE_COMMAND, sprites);
+
+        for i, p in self._parts {
+            let mut part = VkDrawIndexedIndirectCommand();
+            part.indexCount = p.count;
+            part.instanceCount = if drawn { capacity } else { 0u32 };
+            part.firstIndex = p.geometry.firstIndex;
+            part.vertexOffset = cast!i32(p.geometry.vertexOffset);
+            self._commands:.setFrameData(PART_COMMANDS + i * VkDrawIndexedIndirectCommand::size, part);
+        }
+    }
+
+    /**
+     * Record the move of the particles
+     * @assume: the shader moving them and its global set are bound
+     * */
+    pub fn recordMove(mut self, frame: u32, cmd: VkCommandBuffer) {
+        self._moveSet:.setBuffer(UniformNames::PARTICLES, self._particles, frame);
+        self._moveSet:.setBuffer(UniformNames::PARAMS, self._params, frame);
+        self._moveSet:.setBuffer(UniformNames::POINTS, self._points, frame);
+        self._moveSet.select(frame, cmd);
+        vkCmdDispatchIndirect(cmd, self._commands.getVulkanBuffer(frame), cast!u64(MOVE_COMMAND));
+    }
+
+    /**
+     * Bind what the shader drawing the particles reads, before their draws are recorded
+     * @params:
+     *    - materials: the materials of the scene, read by the draws of the meshes only
+     * */
+    pub fn prepareDraw(mut self, frame: u32, materials: (&StorageBufferObject)?)
+        throws BalderError
+    {
+        self._drawSet:.setBuffer(UniformNames::PARTICLES, self._particles, frame);
+        self._drawSet:.setBuffer(UniformNames::PARAMS, self._params, frame);
+        if let Ok(image) = self._image {
+            self._drawSet:.setTexture(UniformNames::IMAGE, image.get(), frame-> cast!i32(frame));
+        }
+
+        if self.isMesh {
+            if let Ok(m) = materials { self._drawSet:.setBuffer(UniformNames::MATERIAL, m, frame-> cast!i32(frame)); }
+        }
+    }
+
+    /**
+     * Record the draw of the images of the particles
+     * @assume: the shader drawing them, the camera and the lights are bound
+     * */
+    pub fn recordSprites(self, frame: u32, cmd: VkCommandBuffer) {
+        self._drawSet.select(frame, cmd);
+        vkCmdDrawIndirect(cmd, self._commands.getVulkanBuffer(frame), cast!u64(SPRITE_COMMAND), 1u32, 0u32);
+    }
+
+    /**
+     * Record the draws of the meshes of the particles
+     * @assume: the shader drawing them, the camera, the images of the materials and the geometries are bound
+     * @params:
+     *    - shader: the shader drawing them
+     * */
+    pub fn recordParts(self, frame: u32, cmd: VkCommandBuffer, dmut shader: &Shader) {
+        self._drawSet.select(frame, cmd);
+        for i, p in self._parts {
+            shader:.setPush(
+                cmd,
+                UniformNames::PART,
+                PartPush(center-> makeVec4(p.center, 0.0f), material-> p.materialID),
+            );
+            vkCmdDrawIndexedIndirect(
+                cmd,
+                self._commands.getVulkanBuffer(frame),
+                cast!u64(PART_COMMANDS + i * VkDrawIndexedIndirectCommand::size),
+                1u32,
+                0u32,
+            );
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          DISPOSING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Retire the memory of the particles, the recordings in use still drawing them
+     * @params:
+     *    - freeMaterial: gives back the material of a part of their mesh
+     * */
+    pub fn retire(mut self, dmut window: &Window, freeMaterial: dg (u32)-> void) {
+        window:.retire(alias self._moveSet);
+        window:.retire(alias self._drawSet);
+        window:.retire(alias self._particles);
+        window:.retire(alias self._params);
+        window:.retire(alias self._commands);
+        window:.retire(alias self._points);
+        if let Ok(dmut image) = alias self._image { image:.dispose(); }
+
+        for dmut p in alias self._parts {
+            window:.retire(alias p.geometry);
+            freeMaterial(p.materialID);
+            p.material:.detach();
+        }
+
+        self._image = none;
+        self._parts = [];
+    }
+}
+
+@companion
+pub mod ParticleDraws {
+
+    /**
+     * @returns: a buffer the GPU alone reads and writes, filled through the transfers
+     * */
+    pub fn localBuffer(dmut window: &Window, size: usize)-> dmut &Buffer
+        throws BalderError
+    {
+        window
+            :.getVulkanDevice()
+            :.getMemoryAllocator()
+            :.allocBuffer(
+                size,
+                cast!u32(VkBufferUsageFlagBits::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                         | VkBufferUsageFlagBits::VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                cast!u32(VkMemoryPropertyFlagBits::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+            )
+    }
+}

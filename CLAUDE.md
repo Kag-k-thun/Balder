@@ -62,6 +62,10 @@ occlusion and its post-process chain; read it before touching a pass. In short:
   (`lighting/lighting.glsl`); the composition lays them over the g-buffer lit, and the post chain follows.
   CPU culling (`VisibilityScene`, a BVH of the world boxes) is the fallback and the reference of
   the GPU one, and culls the shadow casters.
+- **Particles.** `ParticleSystem3D` plays a `ParticleEffect`; `ParticleRun` counts the births on the CPU, `ParticleScene`
+  (`scene/utils/particles.yr`) moves the particles in a compute pass after the late g-buffer (`particles/simulate.comp`, the `Params` of
+  `particles.glsl` mirrored by `ParticleParams`), draws their images in the forward pass, sorted with the blended materials, and their
+  meshes in the g-buffer.
 - **Shaders** are toml configs (`res/shaders/base/...`, `DefaultShaders`) naming SPIR-V files,
   the vertex entries (`VertexEntry`, interleaved floats in enum order), the descriptor sets and the
   push constants; `res/shaders/compile.sh` (glslc, the `shader_compile` command of `gyllir.toml`)

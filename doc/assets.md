@@ -163,6 +163,33 @@ folder right clicked, named in place; *Open*, a double click, or the `→` of a 
 *Documents* in `doc/editor.md`). The export of a game takes the data assets its scenes name and the files they name in
 turn, and reports a missing one, or one of another class than the property asks for.
 
+## Effects of particles
+
+A `.data` file with a `particle-effect` holds the values of a `ParticleEffect`, a data asset of Balder a `ParticleSystem3D` plays:
+
+```
+data 1;
+
+particle-effect {
+    rate: 60;
+    shape: cone;
+    radius: 0.2;
+}
+```
+
+The fields left out keep their defaults, and the comments of `ParticleEffect` tell each one:
+
+| What | Fields |
+|---|---|
+| when particles are born | `rate`, `bursts`, `duration`, `loops`, `startsFull`, `most` |
+| where | `shape` (`point`, `sphere`, `cone`, `box`, `mesh`), `radius`, `angle`, `box`, `onSurface`, `surface` |
+| how they move | `life`, `speed`, `inherited`, `gravity`, `wind`, `drag`, `turbulence`, `eddies`, `eddySpeed`, `follows` |
+| what they hit | `collides`, `bounce`, `slide`, `diesOnHit` |
+| how they look over their life | `size`, `sizes`, `colors`, `opacities`, `rotation`, `spin` |
+| their image, or their mesh | `image`, `columns`, `rows`, `imageRate`, `anyImage`, `blend`, `facing`, `stretch`, `strength`, `lit`, `softness`, `mesh` |
+
+`example/particles/main/activity/effects.yr` holds a fire, smoke, sparks, debris, motes and rain (`./particles`).
+
 ## The cache
 
 `Assets` holds the assets loaded, by their paths: `Assets::mesh(path, lods)` and `Assets::material(path)` load an asset

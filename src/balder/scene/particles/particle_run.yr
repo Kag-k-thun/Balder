@@ -1,0 +1,312 @@
+in particle_run;
+
+use balder::math::{bounds, matrix, vector};
+use balder::scene::particles::{curve_table, emission_clock, particle_effect, particle_params};
+
+use std::algorithm::comparison;
+
+/**
+ * The longest step the particles are moved by at once, in seconds: a longer one is cut (see simulate.comp)
+ * */
+def LONGEST_STEP = 1.0f / 30.0f;
+
+/**
+ * An effect being played: its time, where its node is, and what the shaders are told of each of its steps
+ * @info: the time goes by with the ticks of the scene, and the particles are moved once a frame, by all that went by since:
+ * an effect the camera does not see is not moved, and catches up with the first frame it is seen in (see step)
+ * */
+@final
+pub class ParticleRun {
+
+    let mut _effect: ParticleEffect = ParticleEffect();
+    let mut _clock: EmissionClock   = EmissionClock();
+
+    // What went by since the last step, in seconds
+    let mut _waiting: f64 = 0.0;
+
+    // Since the start, in seconds, moving the eddies
+    let mut _time: f64 = 0.0;
+
+    // Where the node is, and the way it went during the longest life of a particle, at most
+    let mut _world: mat4  = mat4();
+    let mut _placed: bool = false;
+    let mut _trail: f32   = 0.0f;
+
+    // True until a step is taken since the particles were all removed
+    let mut _fresh: bool = true;
+
+    // True once the particles changed out of a step: the node moved, some asked for or all removed
+    let mut _changed: bool = true;
+
+    // True while the camera does not see the effect
+    let mut _culled: bool = false;
+
+    // What the shaders are told, and the flags the same at every step
+    let mut _params: ParticleParams = ParticleParams();
+    let mut _flags: u32             = 0u32;
+
+    /**
+     * @params:
+     *    - effect: the effect played
+     *    - seed: what the random values of the particles are drawn from
+     *    - points: how many points of the surface of its mesh the particles are born at
+     *    - hasImage: false when its particles are soft discs, their image missing
+     * */
+    pub self (effect: ParticleEffect, seed: u32, points: u32 = 0u32, hasImage: bool = false)
+        with _effect = effect
+        , _clock = EmissionClock(effect)
+        , _params = ParticleRun::paramsOf(effect, seed, points)
+        , _flags = ParticleRun::flagsOf(effect, hasImage)
+    {}
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GETTERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    @field
+    pub fn effect(self)-> ParticleEffect {
+        self._effect
+    }
+
+    /**
+     * @returns: true iif particles are born by themselves
+     * */
+    @field
+    pub fn isEmitting(self)-> bool {
+        self._clock.isEmitting
+    }
+
+    /**
+     * @returns: true iif a particle may be there, or is to be born
+     * */
+    @field
+    pub fn isAlive(self)-> bool {
+        self._clock.isAlive
+    }
+
+    /**
+     * @returns: true iif there is something to draw: a particle, once a step was taken
+     * */
+    @field
+    pub fn isDrawn(self)-> bool {
+        !self._fresh && !self._culled && self._clock.isAlive
+    }
+
+    /**
+     * @returns: true iif the next step changes what is drawn, a frame being needed
+     * */
+    @field
+    pub fn needsFrame(self)-> bool {
+        !self._culled && (self._changed || (self._waiting > 0.0 && self._clock.isAlive))
+    }
+
+    @field
+    pub fn isCulled(self)-> bool {
+        self._culled
+    }
+
+    @field
+    pub fn isCulled(mut self, culled: bool) {
+        self._culled = culled;
+    }
+
+    /**
+     * @returns: a sphere the particles are all in, in the world
+     * */
+    @field
+    pub fn bounds(self)-> Sphere {
+        Sphere(ParticleRun::originOf(self._world), self._effect.reach * self.scale + self._trail)
+    }
+
+    /**
+     * @returns: the largest scale of the node
+     * */
+    @field
+    pub fn scale(self)-> f32 {
+        let x = (self._world * makeVec4(1.0f, 0.0f, 0.0f, 0.0f)).xyz.length();
+        let y = (self._world * makeVec4(0.0f, 1.0f, 0.0f, 0.0f)).xyz.length();
+        let z = (self._world * makeVec4(0.0f, 0.0f, 1.0f, 0.0f)).xyz.length();
+        max(max(x, y), z)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          PLAYING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Play the effect from its start, the particles there staying
+     * */
+    pub fn start(mut self) {
+        self._clock:.start();
+        if self._effect.startsFull && self._effect.loops { self._waiting = cast!f64(self._effect.life.most); }
+    }
+
+    /**
+     * Let no more particles be born by themselves, those there living on
+     * */
+    pub fn stop(mut self) {
+        self._clock:.stop();
+    }
+
+    /**
+     * Remove every particle, none being born until it is started again
+     * */
+    pub fn clear(mut self) {
+        self._clock = EmissionClock(self._effect);
+        self._waiting = 0.0;
+        self._fresh = true;
+        self._trail = 0.0f;
+        self._changed = true;
+    }
+
+    /**
+     * Let particles be born at once
+     * */
+    pub fn add(mut self, count: u32) {
+        self._clock:.add(count);
+        self._changed = true;
+    }
+
+    /**
+     * Put the node somewhere, the particles born until the next step being spread along the way
+     * */
+    pub fn place(mut self, world: mat4) {
+        if !self._placed {
+            self._placed = true;
+            self._params.world = world;
+        } else if !self._effect.follows {
+            self._trail += (ParticleRun::originOf(world) - ParticleRun::originOf(self._world)).length();
+        }
+
+        self._world = world;
+        self._changed = true;
+    }
+
+    /**
+     * Let time go by
+     * */
+    pub fn advance(mut self, seconds: f32) {
+        if !self._clock.isAlive { return; }
+
+        self._waiting += cast!f64(seconds);
+        self._time += cast!f64(seconds);
+        let life = max(self._effect.life.most, 1.0e-3f);
+        self._trail *= max(1.0f - seconds / life, 0.0f);
+
+        // an effect ending out of sight ends all the same, its particles never moved
+        if self._culled {
+            let mut after = self._clock;
+            after:.advance(self._effect, self._waiting);
+            if !after.isAlive {
+                self._clock = after;
+                self._waiting = 0.0;
+                self._fresh = true;
+            }
+        }
+    }
+
+    /**
+     * Take a step for a frame: the particles moved by all that went by since the last one
+     * @returns: what the shaders are told, and true iif the particles are to be moved
+     * */
+    pub fn step(mut self)-> (ParticleParams, bool) {
+        self._changed = false;
+        let from  = self._params.world;
+        let b     = self._clock:.advance(self._effect, self._waiting);
+        let moves = b.seconds > 0.0f || b.burst != 0u32;
+        self._waiting = 0.0;
+
+        let mut flags = self._flags;
+        if self._fresh { flags = flags | ParticleFlags::FRESH; }
+        if !moves { flags = flags | ParticleFlags::STILL; }
+        self._params.kinds[1] = flags;
+
+        self._params.worldBefore = if self._fresh { self._world } else { from };
+        self._params.world = self._world;
+        self._params.worldInverse = self._world.inversed();
+        self._params.sheet.w = self.scale;
+
+        let mut carried = vec3();
+        if b.seconds > 0.0f && !self._fresh {
+            carried = (ParticleRun::originOf(self._world) - ParticleRun::originOf(from))
+                       * (self._effect.inherited / b.seconds);
+        }
+
+        self._params.carried = makeVec4(carried, b.seconds);
+        self._params.eddies.z = cast!f32(self._time) * self._effect.eddySpeed;
+        self._params.births = makeVec4(b.start, b.every, b.burstAt, 0.0f);
+        self._params.ring[1] = b.first;
+        self._params.ring[2] = b.count;
+        self._params.ring[3] = b.burst;
+        self._params.seeds[1] = b.serial;
+        if moves { self._fresh = false; }
+
+        (self._params, moves)
+    }
+}
+
+@companion
+pub mod ParticleRun {
+
+    /**
+     * @returns: where a node is
+     * */
+    pub fn originOf(world: mat4)-> vec3 {
+        (world * makeVec4(0.0f, 0.0f, 0.0f, 1.0f)).xyz
+    }
+
+    /**
+     * @returns: what the shaders are told of an effect, the same at every step
+     * */
+    pub fn paramsOf(e: ParticleEffect, seed: u32, points: u32)-> ParticleParams {
+        let mut p = ParticleParams();
+        p.push = makeVec4(e.wind - makeVec3(0.0f, GRAVITY * e.gravity, 0.0f), max(e.drag, 0.0f));
+        p.box = makeVec4(e.box, max(e.radius, 0.0f));
+        p.speedLife = makeVec4(e.speed.least, e.speed.most, e.life.least, e.life.most);
+        p.sizeRotation = makeVec4(e.size.least, e.size.most, e.rotation.least, e.rotation.most);
+        p.spinAngleStretch = makeVec4(e.spin.least, e.spin.most, e.angle, e.stretch);
+        p.eddies = makeVec4(max(e.turbulence, 0.0f), 1.0f / max(e.eddies, 1.0e-3f), 0.0f, LONGEST_STEP);
+        p.hitsLook = makeVec4(e.bounce, e.slide, max(e.softness, 0.0f), max(e.strength, 0.0f));
+
+        let columns = cast!f32(max(e.columns, 1u32)), rows = cast!f32(max(e.rows, 1u32));
+        p.sheet = makeVec4(columns, rows, max(e.imageRate, 0.0f), 1.0f);
+
+        let shape: u32 = e.shape, facing: u32 = e.facing, blend: u32 = e.blend;
+        p.ring[0] = e.capacity;
+        p.kinds[0] = shape;
+        p.kinds[2] = facing;
+        p.kinds[3] = blend;
+        p.seeds[0] = seed;
+        p.seeds[2] = points;
+
+        let colors = tableOf(e.colors), opacities = tableOf(e.opacities), sizes = tableOf(e.sizes);
+        for i in 0us .. TABLE_POINTS {
+            p.colors[i] = makeVec4(colors[i], min(max(opacities[i], 0.0f), 1.0f));
+            p.sizes[i] = max(sizes[i], 0.0f);
+        }
+
+        p
+    }
+    /**
+     * @returns: the bits of what an effect does (see ParticleFlags)
+     * */
+    pub fn flagsOf(e: ParticleEffect, hasImage: bool)-> u32 {
+        let mut flags = 0u32;
+        if e.follows { flags = flags | ParticleFlags::FOLLOWS; }
+        if e.onSurface { flags = flags | ParticleFlags::ON_SURFACE; }
+        if e.collides { flags = flags | ParticleFlags::COLLIDES; }
+        if e.diesOnHit { flags = flags | ParticleFlags::DIES_ON_HIT; }
+        if e.anyImage { flags = flags | ParticleFlags::ANY_IMAGE; }
+        if e.lit { flags = flags | ParticleFlags::LIT; }
+        if hasImage { flags = flags | ParticleFlags::HAS_IMAGE; }
+        flags
+    }
+}

@@ -1,0 +1,314 @@
+#version 450 core
+
+// The pass moving the particles of a scene (see ParticleScene), one thread per place of the ring of a system and one dispatch per
+// system: those born during the step are put at the shape of the system, the others go on, all of them moved by what pushes them,
+// slowed by the air, taken by its eddies and stopped by what the g-buffer shows
+
+layout (local_size_x = 64) in;
+
+#define PARTICLES_SET 1
+#define PARTICLES_ACCESS
+#include "particles.glsl"
+
+// The projection is offset by the jitter of the frame, as the g-buffer is
+layout (set = 0, binding = 0) uniform Camera {
+    mat4 proj;
+    mat4 view;
+    mat4 viewProj;
+    vec3 eyePos;
+    float exposure;
+} camera;
+
+// The depth and the normals of the g-buffer, folded on an octahedron
+layout (set = 0, binding = 1) uniform sampler2D sceneDepth;
+layout (set = 0, binding = 2) uniform sampler2D normals;
+
+// A point of the surface of the mesh the particles are born on, in the space of the node
+struct SurfacePoint {
+    vec4 position;
+    vec4 normal;
+};
+
+layout (std430, set = 1, binding = 2) readonly buffer Points {
+    SurfacePoint points [];
+};
+
+const float PI = 3.14159265358979;
+
+// The most steps a frame moves a particle by, however long it was out of sight
+const float MOST_STEPS = 128.0;
+
+// The shapes (see EmitterShape)
+const uint SPHERE = 1u;
+const uint CONE = 2u;
+const uint BOX = 3u;
+const uint MESH = 4u;
+
+// The depth a surface stops the particles over at least, in metres: farther behind it, they pass behind what it is of
+const float THICKNESS = 0.3;
+
+/*!
+ * ====================================================================================================
+ * ====================================================================================================
+ * =====================================          EDDIES          =====================================
+ * ====================================================================================================
+ * ====================================================================================================
+ */
+
+/**
+ * @returns: three random values in [-1, 1] of a cell of space
+ */
+vec3 valuesOf (ivec3 cell) {
+    uint h = mixed (uint (cell.x) + mixed (uint (cell.y) + mixed (uint (cell.z))));
+    uint k = mixed (h + 1u);
+    return vec3 (h & 0xffffu, h >> 16, k & 0xffffu) / 32767.5 - 1.0;
+}
+
+/**
+ * @returns: three smooth values changing across space, over a unit
+ */
+vec3 smoothNoise (vec3 p) {
+    ivec3 c = ivec3 (floor (p));
+    vec3 f = fract (p);
+    vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+    vec3 x00 = mix (valuesOf (c), valuesOf (c + ivec3 (1, 0, 0)), u.x);
+    vec3 x10 = mix (valuesOf (c + ivec3 (0, 1, 0)), valuesOf (c + ivec3 (1, 1, 0)), u.x);
+    vec3 x01 = mix (valuesOf (c + ivec3 (0, 0, 1)), valuesOf (c + ivec3 (1, 0, 1)), u.x);
+    vec3 x11 = mix (valuesOf (c + ivec3 (0, 1, 1)), valuesOf (c + ivec3 (1, 1, 1)), u.x);
+    return mix (mix (x00, x10, u.y), mix (x01, x11, u.y), u.z);
+}
+
+/**
+ * @returns: the way the eddies go at a point, the curl of a noise: they turn without gathering the particles anywhere
+ */
+vec3 eddyAt (vec3 p) {
+    const float h = 0.1;
+    vec3 dx = smoothNoise (p + vec3 (h, 0.0, 0.0)) - smoothNoise (p - vec3 (h, 0.0, 0.0));
+    vec3 dy = smoothNoise (p + vec3 (0.0, h, 0.0)) - smoothNoise (p - vec3 (0.0, h, 0.0));
+    vec3 dz = smoothNoise (p + vec3 (0.0, 0.0, h)) - smoothNoise (p - vec3 (0.0, 0.0, h));
+    return vec3 (dy.z - dz.y, dz.x - dx.z, dx.y - dy.x) / (2.0 * h);
+}
+
+/*!
+ * ====================================================================================================
+ * ====================================================================================================
+ * =====================================          BIRTHS          =====================================
+ * ====================================================================================================
+ * ====================================================================================================
+ */
+
+/**
+ * @returns: a direction, every one as likely, of two random values
+ */
+vec3 anyDirection (float a, float b) {
+    float y = 2.0 * a - 1.0, r = sqrt (max (1.0 - y * y, 0.0));
+    return vec3 (r * cos (2.0 * PI * b), y, r * sin (2.0 * PI * b));
+}
+
+/**
+ * @returns: a particle as it is born
+ * @params:
+ *    - seed: what its random values are drawn from
+ *    - part: how far in the step it is born, from 0 to 1, the node being then between where it was and where it is
+ */
+Particle born (uint seed, float part) {
+    float a = randomOf (seed, 0u), b = randomOf (seed, 1u), c = randomOf (seed, 2u);
+    bool onSurface = (system.kinds.y & ON_SURFACE) != 0u;
+
+    vec3 at = vec3 (0.0), way = anyDirection (a, b);
+    uint shape = system.kinds.x;
+    if (shape == SPHERE) {
+        at = way * system.box.w * (onSurface ? 1.0 : pow (c, 1.0 / 3.0));
+    } else if (shape == CONE) {
+        // the farther from the axis, the more it leans, as light out of a torch
+        float r = onSurface ? 1.0 : sqrt (c);
+        vec2 round = vec2 (cos (2.0 * PI * b), sin (2.0 * PI * b));
+        float lean = system.spinAngleStretch.z * (system.box.w > 0.0 ? r : sqrt (a));
+        at = vec3 (round.x, 0.0, round.y) * system.box.w * r;
+        way = vec3 (round.x * sin (lean), cos (lean), round.y * sin (lean));
+    } else if (shape == BOX) {
+        at = vec3 (a, b, c) - 0.5;
+        if (onSurface) {
+            // a face drawn by its area
+            vec3 s = system.box.xyz;
+            vec3 areas = vec3 (s.y * s.z, s.x * s.z, s.x * s.y);
+            float pick = randomOf (seed, 3u) * 2.0 * (areas.x + areas.y + areas.z);
+            float side = randomOf (seed, 4u) < 0.5 ? -0.5 : 0.5;
+            if (pick < 2.0 * areas.x) at.x = side;
+            else if (pick < 2.0 * (areas.x + areas.y)) at.y = side;
+            else at.z = side;
+        }
+
+        at *= system.box.xyz;
+        way = vec3 (0.0, 1.0, 0.0);
+    } else if (shape == MESH && system.seeds.z != 0u) {
+        SurfacePoint p = points [min (uint (a * float (system.seeds.z)), system.seeds.z - 1u)];
+        at = p.position.xyz;
+        way = p.normal.xyz;
+    }
+
+    vec3 velocity = way * mix (system.speedLife.x, system.speedLife.y, randomOf (seed, 5u));
+    if ((system.kinds.y & FOLLOWS) == 0u) {
+        // the speed is in metres a second whatever the scale of the node
+        at = (mix (system.worldBefore [0], system.world [0], part) * at.x
+              + mix (system.worldBefore [1], system.world [1], part) * at.y
+              + mix (system.worldBefore [2], system.world [2], part) * at.z
+              + mix (system.worldBefore [3], system.world [3], part)).xyz;
+
+        float speed = length (velocity);
+        vec3 turned = mat3 (system.world) * velocity;
+        float len = length (turned);
+        velocity = (len > 0.0 ? turned * (speed / len) : vec3 (0.0)) + system.carried.xyz;
+    }
+
+    Particle p;
+    p.position = at;
+    p.age = 0.0;
+    p.velocity = velocity;
+    p.life = max (mix (system.speedLife.z, system.speedLife.w, randomOf (seed, 6u)), 1e-3);
+    p.previous = at;
+    p.size = mix (system.sizeRotation.x, system.sizeRotation.y, randomOf (seed, 7u));
+    p.rotation = mix (system.sizeRotation.z, system.sizeRotation.w, randomOf (seed, 8u));
+    p.spin = mix (system.spinAngleStretch.x, system.spinAngleStretch.y, randomOf (seed, 9u));
+    p.seed = seed;
+    p.padd = 0.0;
+    return p;
+}
+
+/*!
+ * ====================================================================================================
+ * ====================================================================================================
+ * ===================================          COLLISIONS          ===================================
+ * ====================================================================================================
+ * ====================================================================================================
+ */
+
+vec3 octDecode (vec2 e) {
+    vec3 n = vec3 (e, 1.0 - abs (e.x) - abs (e.y));
+    float t = max (-n.z, 0.0);
+    n.xy += vec2 (n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
+    return normalize (n);
+}
+
+/**
+ * Stop a point at the surface the camera sees in front of it
+ * @params:
+ *    - position: the point, in the world, put back out of the surface
+ *    - velocity: its speed, sent back from the surface and slowed along it
+ *    - radius: how far from the surface it is stopped
+ * @returns: true iif it hit the surface
+ */
+bool hit (inout vec3 position, inout vec3 velocity, float radius, float dt) {
+    mat4 p = camera.proj;
+    vec3 seen = (camera.view * vec4 (position, 1.0)).xyz;
+    vec4 clip = p * vec4 (seen, 1.0);
+    if (clip.w <= 0.0) return false;
+
+    vec2 ndc = clip.xy / clip.w;
+    if (any (greaterThan (abs (ndc), vec2 (1.0)))) return false;
+
+    ivec2 size = textureSize (sceneDepth, 0);
+    ivec2 texel = clamp (ivec2 ((ndc * 0.5 + 0.5) * vec2 (size)), ivec2 (0), size - 1);
+    float d = texelFetch (sceneDepth, texel, 0).x;
+    if (d >= 1.0) return false;
+
+    // the depths in the view of the point and of the surface, growing away from the eye
+    float away = p [2][3] != 0.0 ? sign (p [2][3]) : sign (p [2][2]);
+    float z = (p [3][2] - d * p [3][3]) / (d * p [2][3] - p [2][2]);
+    float behind = (seen.z - z) * away;
+    vec3 N = octDecode (texelFetch (normals, texel, 0).xy);
+
+    // how far the surface is along its normal: the point is at 'behind' under it along the depth
+    vec3 depthWay = transpose (mat3 (camera.view)) * vec3 (0.0, 0.0, away);
+    float under = behind * -dot (depthWay, N) + radius;
+    float into = dot (velocity, N);
+    if (under <= 0.0 || behind > max (THICKNESS, 2.0 * length (velocity) * dt)) return false;
+
+    position += N * under;
+    if (into < 0.0) velocity = (velocity - N * into) * system.hitsLook.y - N * into * system.hitsLook.x;
+    return true;
+}
+
+/*!
+ * ====================================================================================================
+ * ====================================================================================================
+ * ======================================          MAIN          ======================================
+ * ====================================================================================================
+ * ====================================================================================================
+ */
+
+/**
+ * Move a particle by a step
+ */
+void move (inout Particle p, float dt) {
+    bool follows = (system.kinds.y & FOLLOWS) != 0u;
+    vec3 push = system.push.xyz;
+    if (system.eddies.x > 0.0) {
+        push += eddyAt (p.position * system.eddies.y + vec3 (0.0, system.eddies.z, 0.0)) * system.eddies.x;
+    }
+
+    // what pushes them is in the world, whatever way the node is turned
+    if (follows) push = mat3 (system.worldInverse) * push;
+
+    // the exact slowing of the drag over the step, however long it is
+    float drag = system.push.w;
+    float kept = drag > 0.0 ? exp (-drag * dt) : 1.0;
+    float pushed = drag > 0.0 ? (1.0 - kept) / drag : dt;
+    vec3 before = p.velocity;
+    p.velocity = before * kept + push * pushed;
+    p.position += (before + p.velocity) * 0.5 * dt;
+    p.rotation += p.spin * dt;
+    p.age += dt;
+
+    if ((system.kinds.y & COLLIDES) != 0u) {
+        vec3 position = p.position, velocity = p.velocity;
+        if (follows) {
+            position = (system.world * vec4 (position, 1.0)).xyz;
+            velocity = mat3 (system.world) * velocity;
+        }
+
+        float radius = 0.5 * p.size * sizeAt (p.age / p.life) * system.sheet.w * 0.5;
+        if (hit (position, velocity, radius, dt)) {
+            if ((system.kinds.y & DIES_ON_HIT) != 0u) p.life = 0.0;
+            if (follows) {
+                position = (system.worldInverse * vec4 (position, 1.0)).xyz;
+                velocity = mat3 (system.worldInverse) * velocity;
+            }
+
+            p.position = position;
+            p.velocity = velocity;
+        }
+    }
+}
+
+void main () {
+    uint place = gl_GlobalInvocationID.x;
+    if (place >= system.ring.x) return;
+
+    float seconds = system.carried.w;
+    uint turn = (place + system.ring.x - system.ring.y) % system.ring.x;
+
+    Particle p;
+    if (turn < system.ring.z + system.ring.w) {
+        float at = turn < system.ring.z ? system.births.x + float (turn) * system.births.y : system.births.z;
+        at = clamp (at, 0.0, seconds);
+        p = born (mixed (system.seeds.x + system.seeds.y + turn), seconds > 0.0 ? at / seconds : 1.0);
+        seconds -= at;
+    } else {
+        if ((system.kinds.y & FRESH) != 0u) {
+            particles [place].life = 0.0;
+            return;
+        }
+
+        p = particles [place];
+        if (!isThere (p)) return;
+    }
+
+    p.previous = p.position;
+    float steps = clamp (ceil (seconds / system.eddies.w), 1.0, MOST_STEPS);
+    for (float i = 0.0; i < steps && isThere (p); i++) move (p, seconds / steps);
+
+    if (!isThere (p)) p.life = 0.0;
+    particles [place] = p;
+}

@@ -10,6 +10,7 @@ pub mod ::gizmo;
 pub mod ::logic;
 pub mod ::navigation;
 pub mod ::node;
+pub mod ::particles;
 pub mod ::physics;
 pub mod ::property;
 pub mod ::screens;
@@ -34,6 +35,7 @@ use balder::scene::node::node3D;
 use balder::scene::node::node3D::{body, camera, camera_rig, game_screen, hud_layer, joint, light, sensor, world};
 use balder::scene::node::node3D::visual;
 use balder::scene::node::node3D::visual::{material, mesh};
+use balder::scene::particles::particle_effect;
 use balder::scene::utils::_;
 use balder::scene::utils::local_shadow::stats;
 use balder::scene::utils::post::_;
@@ -45,27 +47,30 @@ use ::std::time;
  * The names of the subpasses, the passes and the resources of a scene in the render graph of its window, suffixed by the
  * name of the scene
  * */
-def DEFERRED     = "deferred";
-def COMPOSE      = "compose";
-def FORWARD      = "forward";
-def SHADOW       = "shadow";
-def CULL         = "cull";
-def GBUFFER      = "gbuffer";
-def PYRAMID      = "pyramid";
-def LATE_CULL    = "late_cull";
-def LATE_GBUFFER = "late_gbuffer";
-def OUTPUT       = "output";
-def RADIANCE     = "radiance";
-def BLENDED      = "blended";
-def ATLAS        = "shadow_atlas";
-def LOCAL_SHADOW = "local_shadow";
-def LOCAL_ATLAS  = "local_shadow_atlas";
-def DRAWS        = "draws";
-def LATE_DRAWS   = "late_draws";
-def CULL_STATE   = "cull_state";
-def HZB          = "hzb";
-def SKIN         = "skin";
-def SKINNED      = "skinned";
+def DEFERRED         = "deferred";
+def COMPOSE          = "compose";
+def FORWARD          = "forward";
+def SHADOW           = "shadow";
+def CULL             = "cull";
+def GBUFFER          = "gbuffer";
+def PYRAMID          = "pyramid";
+def LATE_CULL        = "late_cull";
+def LATE_GBUFFER     = "late_gbuffer";
+def OUTPUT           = "output";
+def RADIANCE         = "radiance";
+def BLENDED          = "blended";
+def ATLAS            = "shadow_atlas";
+def LOCAL_SHADOW     = "local_shadow";
+def LOCAL_ATLAS      = "local_shadow_atlas";
+def DRAWS            = "draws";
+def LATE_DRAWS       = "late_draws";
+def CULL_STATE       = "cull_state";
+def HZB              = "hzb";
+def SKIN             = "skin";
+def SKINNED          = "skinned";
+def PARTICLES        = "particles";
+def MOVE_PARTICLES   = "move_particles";
+def PARTICLE_GBUFFER = "particle_gbuffer";
 
 /**
  * The effect of the post-process chain drawing the debug segments of a scene, and the layer of its segments the debug
@@ -379,6 +384,7 @@ pub class Scene {
                 self._shaderToNode:.configure(
                     alias self._window,
                     self._deferred.depth,
+                    self._deferred.normals,
                     alias dpass,
                     alias fpass,
                     self._compose.lighting(self._shadow.ubo, self._localShadow.ubo),
@@ -434,7 +440,7 @@ pub class Scene {
         throws BalderError
     {
         let dmut pipeline = self._window:.getVulkanPipeline();
-        for b in copy [DRAWS, LATE_DRAWS, CULL_STATE, HZB, SKINNED] {
+        for b in copy [DRAWS, LATE_DRAWS, CULL_STATE, HZB, SKINNED, PARTICLES] {
             pipeline:.importBuffer(self.named(b));
         }
 
@@ -511,6 +517,28 @@ pub class Scene {
             recording-> (&self:.recordLateGbuffer)?,
         ));
 
+        // the particles are moved once the g-buffer they hit is drawn, those that are meshes then drawn in it: both passes are
+        // enabled while a system needs them
+        pipeline:.declarePass(GraphPass(
+            name-> self.named(MOVE_PARTICLES),
+            submission-> deferred,
+            kind-> PassKind::COMPUTE,
+            uses-> copy [
+                ResourceUse(resource-> self._deferred.depth, usage-> Usage::SAMPLED_COMPUTE),
+                ResourceUse(resource-> self._deferred.normals, usage-> Usage::SAMPLED_COMPUTE),
+                ResourceUse(resource-> self.named(PARTICLES), usage-> Usage::STORAGE_WRITE),
+            ],
+            recording-> (&self:.recordParticlesMove)?,
+        ));
+
+        pipeline:.declarePass(GraphPass(
+            name-> self.named(PARTICLE_GBUFFER),
+            submission-> deferred,
+            uses-> copy [ResourceUse(resource-> self.named(PARTICLES), usage-> Usage::VERTEX_READ, optional-> true)]
+                   ~ attachments,
+            recording-> (&self:.recordParticlesGbuffer)?,
+        ));
+
         self._occlusion:.declare(self.named(COMPOSE));
 
         pipeline:.declarePass(GraphPass(
@@ -522,6 +550,7 @@ pub class Scene {
                 ResourceUse(resource-> self.named(ATLAS), usage-> Usage::SAMPLED_FRAGMENT, optional-> true),
                 ResourceUse(resource-> self.named(LOCAL_ATLAS), usage-> Usage::SAMPLED_FRAGMENT, optional-> true),
                 self.skinnedUse(),
+                ResourceUse(resource-> self.named(PARTICLES), usage-> Usage::VERTEX_READ, optional-> true),
                 ResourceUse(resource-> self.named(BLENDED), usage-> Usage::COLOR_ATTACHMENT),
             ],
             recording-> (&self:.recordForward)?,
@@ -583,6 +612,7 @@ pub class Scene {
         };
 
         self:.enableSkin();
+        self:.enableParticles();
         self._isBlended = false;
         self._window:.getVulkanPipeline():.enablePass(self.named(FORWARD), false);
         self:.enableForward();
@@ -605,7 +635,21 @@ pub class Scene {
     }
 
     /**
-     * Enable the forward pass while a material is blended, its subpass not submitted and the composition laying nothing over
+     * Enable the pass moving the particles while the scene has a system, and the one drawing their meshes while it has one
+     * drawn so
+     * */
+    fn enableParticles(mut self) {
+        let (moved, meshes) = atomic self {
+            (self._shaderToNode.particles.hasSystems, self._shaderToNode.particles.hasMeshes)
+        };
+
+        let dmut pipeline = self._window:.getVulkanPipeline();
+        pipeline:.enablePass(self.named(MOVE_PARTICLES), moved);
+        pipeline:.enablePass(self.named(PARTICLE_GBUFFER), meshes);
+    }
+
+    /**
+     * Enable the forward pass while a material is blended or the particles of a system are images, its subpass not submitted and the composition laying nothing over
      * the opaque surfaces otherwise
      * @info: a frame drawn in between reads no image the forward pass did not draw
      * */
@@ -1387,6 +1431,7 @@ pub class Scene {
     fn onFrameSubmit(mut self, _: bool) {
         self._shaderToNode:.getMotion():.advanceFrame();
         atomic self {
+            self._shaderToNode.particles:.writeFrame();
             if let Ok(dmut k) = alias self._shadow.kept { k:.advanceFrame(); }
             if let Ok(dmut s) = alias self._shadow.still { s.kept:.advanceFrame(); }
             if let Ok(dmut k) = alias self._localShadow.kept { k:.advanceFrame(); }
@@ -1492,6 +1537,87 @@ pub class Scene {
         let cmd          = subpass.getDrawingCommandBuffer();
         atomic self {
             self._shaderToNode:.recordPyramid(frame, cmd);
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          PARTICLES          ===================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Give its place in the scene to the system of particles of a node entering it
+     * @params:
+     *    - owner: the uniq id of the node
+     *    - effect: the effect it plays, not started
+     *    - seed: what the random values of its particles are drawn from
+     * @returns: the system, given back by releaseParticles
+     * */
+    pub fn registerParticles(mut self, owner: usize, effect: ParticleEffect, seed: u32)-> dmut &ParticleDraws
+        throws BalderError
+    {
+        let dmut system = atomic self {
+            self._shaderToNode:.registerParticles(owner, effect, seed)
+        };
+
+        self:.enableParticles();
+        self:.enableForward();
+        self._window:.redrawPipeline();
+        alias system
+    }
+
+    /**
+     * Take the system of particles of a node out of the scene
+     * */
+    pub fn releaseParticles(mut self, owner: usize) {
+        atomic self {
+            self._shaderToNode:.releaseParticles(owner);
+        }
+
+        self:.enableParticles();
+        self:.enableForward();
+        self._window:.redrawPipeline();
+    }
+
+    /**
+     * Find the systems of particles the camera sees, a frame being drawn while the particles of one move
+     * */
+    fn cullParticles(mut self) {
+        let moves = atomic self {
+            if let Ok(cam) = self._tree.camera { self._shaderToNode.particles:.cull(cam) } else { false }
+        };
+
+        if moves { self._window:.requestFrame(); }
+    }
+
+    /**
+     * Record the pass moving the particles, stopped by what the g-buffer shows
+     * */
+    fn recordParticlesMove(mut self) {
+        let dmut subpass = alias self._deferred.subpass;
+        let frame = subpass.getCurrentFrame(), cmd = subpass.getDrawingCommandBuffer();
+        {
+            atomic self { self._shaderToNode.particles:.recordMove(frame, cmd); }
+        } catch {
+            err => { log::error #("Scene", "Failed to record the move of the particles", err); }
+        }
+    }
+
+    /**
+     * Record the draws of the particles that are meshes in the g-buffer
+     * */
+    fn recordParticlesGbuffer(mut self) {
+        if !self._tree.camera.hasValue { return; }
+
+        let dmut subpass = alias self._deferred.subpass;
+        let frame = subpass.getCurrentFrame(), cmd = subpass.getDrawingCommandBuffer();
+        {
+            atomic self { self._shaderToNode:.drawParticles(frame, cmd); }
+        } catch {
+            err => { log::error #("Scene", "Failed to draw the meshes of the particles", err); }
         }
     }
 
@@ -3001,6 +3127,7 @@ pub class Scene {
             self:.cull();
             self:.sortDraws();
             self:.selectLods(delta);
+            self:.cullParticles();
             self:.sortBlended();
             self:.updateShadows();
         } exit {
@@ -3383,7 +3510,7 @@ pub class Scene {
 
         if self._width != 0u32 && self._height != 0u32 {
             let dmut pipeline = self._window:.getVulkanPipeline();
-            for b in copy [DRAWS, LATE_DRAWS, CULL_STATE, HZB, SKINNED] {
+            for b in copy [DRAWS, LATE_DRAWS, CULL_STATE, HZB, SKINNED, PARTICLES] {
                 pipeline:.removeResource(self.named(b));
             }
         }

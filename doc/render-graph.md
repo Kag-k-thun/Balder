@@ -130,7 +130,8 @@ cd tools && gyllir build
 ## The graph of a scene
 
 With shadows, the culling on the GPU (the default when the device allows it), the occlusion culling and the ambient
-occlusion (`./demo --shadows --occlusion --ambient-occlusion`), and a material blended for the forward pass (`./glass`):
+occlusion (`./demo --shadows --occlusion --ambient-occlusion`), a material blended for the forward pass (`./glass`), and
+particles (`./particles`):
 
 ```mermaid
 flowchart LR
@@ -139,7 +140,7 @@ flowchart LR
         skin_pass[skin]
     end
     subgraph deferred
-        cull --> gbuffer --> pyramid --> late_cull --> late_gbuffer
+        cull --> gbuffer --> pyramid --> late_cull --> late_gbuffer --> move_particles --> particle_gbuffer
     end
     subgraph shadow
         shadow_map[shadow]
@@ -189,6 +190,7 @@ flowchart LR
 | `occlusion_coarse` | transient (`R32_SFLOAT`, storage, 4 times smaller than the g-buffer) | the coarse depth of the ambient occlusion | the horizons |
 | `occlusion_noisy`, `occlusion_rows`, `occlusion_out` | transient (`R16G16_SFLOAT`, storage, `occlusionScale` times the size of the g-buffer) | the horizons of the ambient occlusion, its blur along the rows, its blur along the columns | the blur along the rows, the blur along the columns, the composition (optional) |
 | `blended` | transient (`R16G16B16A16_SFLOAT`, a colour attachment) | the forward pass, while a material of the scene is blended | the composition (optional) |
+| `particles` | imported buffer (the particles of the systems, on the device only) | the pass moving them, while the scene has a system | the g-buffer of the particles that are meshes, the forward pass (vertices, optional) |
 | `radiance` | transient (`R16G16B16A16_SFLOAT`, storage) | the composition (the light the camera sees, linear and unbounded) | the first pass of the post-process chain |
 | `post_<effect>_out` | transient (`R16G16B16A16_SFLOAT` before the tone mapping, `R8G8B8A8_UNORM` after it, storage) | the last pass of an effect of the post-process chain, but the last effect | the first pass of the next effect |
 | `post_taa_resolved` | transient (`R16G16B16A16_SFLOAT`, storage) | the resolve of the anti-aliasing (the frame blended with the history) | the copy into the history, the sharpening |
@@ -248,6 +250,27 @@ is drawn by a pass of its own, `forward`, a subpass between the g-buffer and the
 What it does not do: a blended surface casts no shadow; the ambient occlusion does not darken it; the triangles of one mesh are
 not sorted, nor two meshes going through each other; its back faces are not drawn; what is behind it is not bent
 (no refraction); the outline of the editor does not surround it.
+
+## The particles
+
+A `ParticleSystem3D` plays a `ParticleEffect` (see `doc/assets.md`). The CPU decides how many particles are born and when
+(`EmissionClock`, `ParticleRun`), the GPU does the rest; the systems of a scene are held by a `ParticleScene`.
+
+- **The particles.** Each system has one ring of particles of 64 bytes in the memory of the device (`ParticleDraws`), as many as
+  its effect can have at once (`ParticleEffect::capacity`): a particle born takes the place of the oldest one, so nothing is
+  allocated nor sorted. The ring is moved in place, a barrier at the start of the pass keeping it from the frame before.
+- **Moving them.** `move_particles` (`particles/simulate.comp`) runs in the deferred subpass once the g-buffer is drawn. The births of a
+  step are spread over it and over the way the node went, so a torch carried fast leaves a whole trail. A particle that
+  collides is tested against the depth of the g-buffer, and bounces along its normals: it hits what the camera sees, and goes
+  through what it does not.
+- **Drawing them.** The images are quads the vertex shader makes out of the ring, no vertex buffer being bound, drawn in the
+  forward pass, a system being sorted among the blended materials as one of them; its own particles are not sorted among themselves.
+  The meshes are opaque instances drawn in the g-buffer by `particle_gbuffer`, with the fragment shader of the materials. They need the
+  array of textures of the scene, and cast no shadow.
+- **What changes at each frame** is the step of each system (`ParticleParams`) and its indirect commands, written when the frame is
+  submitted: the recordings are kept. A system out of the view has no particle moved nor drawn: the time waits, and is
+  caught up by a few steps when it is seen again, the longest life of its particles at most. An effect ends on time out of
+  sight too. A frame is requested while a system in the view has particles.
 
 ## The maps of the materials
 
