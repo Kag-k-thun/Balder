@@ -10,7 +10,7 @@ use balder::core::shader::texture;
 use balder::core::shader::buffers::ubo;
 use balder::math::{bounds, matrix, vector};
 use balder::scene::node::node3D::{camera, light};
-use balder::scene::utils::kept_views;
+use balder::scene::utils::{kept_views, still_shadow};
 use balder::scene::utils::cascade::fit;
 
 use ::etc::c::memory;
@@ -126,6 +126,9 @@ pub record CascadeShadowScene {
         // The cascades drawn when they change alone, none when the device draws them all at each frame
         let dmut _kept: (&KeptViews)? = none;
 
+        // The casters staying still, drawn apart, none when the views are all drawn at each frame
+        let dmut _still: (&StillShadow)? = none;
+
         // The atlas the cascades were drawn in last, one replacing it holding none of them
         let mut _drawnIn: (&OutputTexture)? = none;
     }
@@ -224,7 +227,18 @@ pub record CascadeShadowScene {
         self._resolution = size / 2u32;
         self._light = (alias light)?;
         self._fitted = [];
-        if keeps { self._kept = (copy KeptViews(alias device, cast!usize(CASCADES)))?; }
+        if keeps {
+            let count = cast!usize(CASCADES);
+            self._kept = (copy KeptViews(alias device, count))?;
+            self._still = (copy StillShadow(
+                alias win,
+                passName ~ STILL_SUFFIX,
+                atlasName ~ STILL_SUFFIX,
+                desc,
+                count,
+                pass,
+            ))?;
+        }
 
         alias pass
     }
@@ -243,9 +257,11 @@ pub record CascadeShadowScene {
             }
 
             if let Ok(dmut k) = alias self._kept { win:.retire(alias k); }
+            if let Ok(dmut s) = alias self._still { s:.retire(); }
         }
 
         self._kept = none;
+        self._still = none;
         self._drawnIn = none;
         self._fitted = [];
         self._due = [];
@@ -408,15 +424,21 @@ pub record CascadeShadowScene {
         let all         = !self._kept.hasValue || self._fitted.len != wanted.len || direction != self._direction;
         let dmut due    = copy [true; wanted.len];
         let dmut chosen = copy wanted;
-        for i, w in wanted if !all && i != 0us && i != turn {
-            if self._fitted[i].holds(w.slice) {
+        for i, w in wanted if !all && i != 0us {
+            if i == turn {
+                // what moves in it is drawn again, over the casters staying still it holds
+                if self._fitted[i].standsFor(w) { chosen[i] = self._fitted[i]; }
+            } else if self._fitted[i].holds(w.slice) {
                 due[i] = false;
                 chosen[i] = self._fitted[i];
             }
         }
 
         if let Ok(dmut k) = alias self._kept {
-            for i, c in chosen if all || c.viewProj != self._fitted[i].viewProj { k:.mark(i); }
+            for i, c in chosen if all || c.viewProj != self._fitted[i].viewProj {
+                k:.mark(i);
+                if let Ok(dmut s) = alias self._still { s.kept:.mark(i); }
+            }
         }
 
         self._fitted = chosen;
@@ -444,6 +466,14 @@ pub record CascadeShadowScene {
     }
 
     /**
+     * @returns: the casters staying still, drawn apart, none when the views are all drawn at each frame
+     * */
+    @field
+    pub fn still(mut self)-> dmut (&StillShadow)? {
+        alias self._still
+    }
+
+    /**
      * Draw every cascade by the frame being recorded when the atlas is not the one they were drawn in
      * */
     pub fn drawIn(mut self, atlas: &OutputTexture) {
@@ -456,16 +486,31 @@ pub record CascadeShadowScene {
     }
 
     /**
-     * Record what draws a cascade alone, in its tile cleared first, until endCascade
+     * Record what draws a cascade alone, in its tile holding the casters staying still first, until endCascade
      * @params:
      *    - cmd: the command buffer of the subpass, its render pass begun
      *    - frame: the frame recorded
      *    - cascade: the index of the cascade
      * */
     pub fn beginCascade(self, cmd: VkCommandBuffer, frame: u32, cascade: u32) {
-        self.selectCascade(cmd, cascade);
-        if let Ok(k) = self._kept {
-            k.begin(cmd, frame, cast!usize(cascade));
+        if let Ok(k) = self._kept { self.beginKept(k, cmd, frame, cascade); } else { self.selectCascade(cmd, cascade); }
+        if let Ok(s) = self._still { s.copyTile(cmd, frame); }
+    }
+
+    /**
+     * End what draws a cascade (see beginCascade)
+     * */
+    pub fn endCascade(self, cmd: VkCommandBuffer) {
+        if let Ok(k) = self._kept { k.end(cmd); }
+    }
+
+    /**
+     * Record what draws the casters staying still in a cascade alone, in its tile cleared first, until endStill
+     * @params: those of beginCascade, the subpass being the one of the casters staying still
+     * */
+    pub fn beginStill(self, cmd: VkCommandBuffer, frame: u32, cascade: u32) {
+        if let Ok(s) = self._still {
+            self.beginKept(s.kept, cmd, frame, cascade);
             clearTile(
                 cmd,
                 (cascade & 1u32) * self._resolution,
@@ -476,10 +521,18 @@ pub record CascadeShadowScene {
     }
 
     /**
-     * End what draws a cascade (see beginCascade)
+     * End what draws the casters staying still in a cascade (see beginStill)
      * */
-    pub fn endCascade(self, cmd: VkCommandBuffer) {
-        if let Ok(k) = self._kept { k.end(cmd); }
+    pub fn endStill(self, cmd: VkCommandBuffer) {
+        if let Ok(s) = self._still { s.kept.end(cmd); }
+    }
+
+    /**
+     * Draw in the tile of a cascade from now on, under the condition of the cascade
+     * */
+    fn beginKept(self, kept: &KeptViews, cmd: VkCommandBuffer, frame: u32, cascade: u32) {
+        self.selectCascade(cmd, cascade);
+        kept.begin(cmd, frame, cast!usize(cascade));
     }
 
     /**
