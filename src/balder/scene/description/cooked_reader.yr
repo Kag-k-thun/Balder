@@ -1,0 +1,374 @@
+in cooked_reader;
+
+use balder::core::error;
+use balder::math::vector;
+use balder::scene::actors::{node_classes, node_connection};
+use balder::scene::asset::{assets, material_asset};
+use balder::scene::description::{cooked_format, kind, node_description};
+use balder::scene::property::{kind, node_property, value};
+
+use std::{pack, uuid};
+
+/**
+ * A property of a type of a cooked scene, as the program reading it has it
+ * */
+@data
+record CookedProperty {
+
+    // Its name in the file
+    pub let name: [c8] = "";
+
+    // The property and its place in the schema, none when the class has none of that name and of that shape
+    pub let found: ((usize, &NodeProperty))? = none;
+}
+
+/**
+ * A type of the nodes of a cooked scene
+ * */
+@data
+record CookedType {
+
+    // Its name, a kind of node or an actor class
+    pub let name: [c8] = "";
+
+    // Its properties, in the order of the file
+    pub let properties: [CookedProperty] = [];
+}
+
+/**
+ * Reader of a cooked scene into the descriptions of its nodes (see CookedFormat for its layout), the same as those of the
+ * scene file it was cooked from
+ * @info: what a scene file is checked for (its ids, its parents, its connections) was when it was cooked
+ * */
+pub class CookedReader {
+
+    // The path of the file, quoted in the errors
+    let _file: [c8];
+
+    // The paths of the files being read that hold this one, this one the last (see Assets::prefab)
+    let _within: [[c8]];
+
+    // The texts, by their indices
+    let mut _texts: [[c8]] = [];
+
+    // The words, and the next one read
+    let mut _words: [u32] = [];
+    let mut _at: usize    = 0us;
+
+    // The types of the nodes
+    let mut _types: [CookedType] = [];
+
+    // The materials local to the file, and the nodes under the root, once read
+    let mut _materials: [&MaterialAsset] = [];
+    let mut _nodes: [NodeDescription]    = [];
+
+    /**
+     * Read a cooked scene
+     * @params:
+     *    - content: the content of the file
+     *    - file: its path
+     *    - within: the paths of the files being read that hold this one, this one the last
+     * @throws:
+     *    - &BalderError: if it is not a cooked scene, is of another version, gives a property its class does not have
+     *                    any more or has of another kind, or names a prefab that cannot be read
+     * */
+    pub self (content: [u8], file: [c8], within: [[c8]] = [])
+        with _file = file
+        , _within = within
+        throws BalderError
+    {
+        let (text, ends, words) = {
+            unpack!{([c8], [u32], [u32])} (content)
+        } catch {
+            err: &UnpackError => { throw self.error(f"it cannot be read, ${err.msg}"); }
+        };
+
+        self._texts = self.split(text, ends);
+        self._words = words;
+        if self:.next() != COOKED_MAGIC { throw self.error("it is not a cooked scene"); }
+
+        let version = self:.next();
+        if version != COOKED_VERSION {
+            throw self.error(
+                f"it is of the version ${version}, this Balder reading the version ${COOKED_VERSION}: export the game again",
+            );
+        }
+
+        for _ in 0us .. self:.count() { self._types ~= [self:.type_()]; }
+        for _ in 0us .. self:.count() { self._materials ~= [self:.material()]; }
+        self._nodes = self:.nodes();
+        if self._at != self._words.len { throw self.error("it holds more than its nodes"); }
+    }
+
+    /**
+     * @returns: the nodes under the root, in order, each with the nodes under it
+     * */
+    @field
+    pub fn nodes(self)-> [NodeDescription] {
+        self._nodes
+    }
+
+    /**
+     * @returns: the materials local to the file
+     * */
+    @field
+    pub fn materials(self)-> [&MaterialAsset] {
+        self._materials
+    }
+
+    /**
+     * @returns: the texts, from where each ends
+     * */
+    fn split(self, text: [c8], ends: [u32])-> [[c8]]
+        throws BalderError
+    {
+        let mut res: [[c8]] = [];
+        let mut start       = 0us;
+        for e in ends {
+            let end = cast!usize(e);
+            if end < start || end > text.len { throw self.error("its texts are cut short"); }
+            res ~= [text[start .. end]];
+            start = end;
+        }
+
+        res
+    }
+
+    /**
+     * Read the type of nodes, its properties found in the schema the program has for it
+     * */
+    fn type_(mut self)-> CookedType
+        throws BalderError
+    {
+        let name = self:.string();
+        let kind = if let Ok(k) = kindNamed(name) { k } else { NodeKind::ACTOR };
+        if kind == NodeKind::ACTOR && !actorClass(name).hasValue {
+            throw self.error(f"it has nodes of the class '${name}', which the game does not declare");
+        }
+
+        let schema                            = schemaOfClass(kind, name);
+        let mut properties: [CookedProperty] = [];
+        for i in 0us .. self:.count() {
+            let named = self:.string(), shape = self:.string();
+
+            // at the same place, but in a class changed since
+            let mut found: ((usize, &NodeProperty))? = none;
+            if i < schema.properties.len && schema.properties[i].name == named {
+                found = (i, schema.properties[i])?;
+            } else {
+                for j, p in schema.properties if p.name == named { found = (j, p)?; }
+            }
+
+            if let Ok(f) = found { if CookedFormat::shapeOf(f._1) != shape { found = none; } }
+            properties ~= [CookedProperty(name-> named, found-> found)];
+        }
+
+        CookedType(name-> name, properties-> properties)
+    }
+
+    /**
+     * Read a material local to the file
+     * */
+    fn material(mut self)-> &MaterialAsset
+        throws BalderError
+    {
+        let path = self:.string(), name = self:.string();
+
+        let entries                             = MaterialAsset::entries();
+        let given                               = self:.mask(entries.len);
+        let mut values: [([c8], PropertyValue)] = [];
+        for i, e in entries if given[i] {
+            let v = match e._1 {
+                PropertyKind::COLOR  => { PropertyValue::color(self:.vector()) }
+                PropertyKind::NUMBER => { PropertyValue::number(self:.number()) }
+                PropertyKind::STRING => { PropertyValue::text(self:.string()) }
+                _                    => { PropertyValue::asset(self:.string()) }
+            };
+            values ~= [(e._0, v)];
+        }
+
+        copy MaterialAsset::fromValues(path, name, values)
+    }
+
+    /**
+     * Read a list of nodes, each with the nodes under it
+     * */
+    fn nodes(mut self)-> [NodeDescription]
+        throws BalderError
+    {
+        let mut res: [NodeDescription] = [];
+        for _ in 0us .. self:.count() { res ~= [self:.node()]; }
+        res
+    }
+
+    /**
+     * Read a node, then the nodes under it, those of its prefab for an instance
+     * */
+    fn node(mut self)-> NodeDescription
+        throws BalderError
+    {
+        let id = self:.id(), type_ = cast!usize(self:.next()), name = self:.string(), prefab = cast!usize(self:.next());
+        if type_ >= self._types.len { throw self.error("it has a node of no type"); }
+
+        let t     = self._types[type_];
+        let mut d = if prefab != 0us {
+            Assets::prefab(self.text(prefab - 1us), within-> self._within).instance(id, name)
+        } else if let Ok(k) = kindNamed(t.name) {
+            NodeDescription(name, k)
+        } else {
+            NodeDescription::actor(name, t.name)
+        };
+
+        d.id = id;
+        if d.typeName() != t.name {
+            throw self.error(f"'${name}' is a ${t.name}, the node of its prefab being a ${d.typeName()}");
+        }
+
+        let mut connections: [NodeConnection] = [];
+        for _ in 0us .. self:.count() {
+            let signal = self:.string(), target = self:.id(), slot = self:.string();
+            connections ~= [NodeConnection(signal-> signal, target-> target, slot-> slot)];
+        }
+
+        d.connections = connections;
+
+        let given                                = self:.mask(t.properties.len);
+        let mut values: [(usize, PropertyValue)] = [];
+        for i, p in t.properties if given[i] {
+            if let Ok(f) = p.found { values ~= [(f._0, self:.value(f._1))]; } else {
+                throw self.error(
+                    f"it gives the ${p.name} of the ${t.name} '${name}', which its class does not have any more, or of another kind: export the game again",
+                );
+            }
+        }
+
+        if values.len != 0us { d:.setAt(values); }
+
+        let under = self:.nodes();
+        if prefab == 0us { d.children = under; }
+        d
+    }
+
+    /**
+     * Read a value of a property, of its shape (see CookedFormat::shapeOf)
+     * */
+    fn value(mut self, p: &NodeProperty)-> PropertyValue
+        throws BalderError
+    {
+        match p.kind {
+            PropertyKind::NUMBER => { return PropertyValue::number(self:.number()); }
+            PropertyKind::VECTOR => { return PropertyValue::vector(self:.vector()); }
+            PropertyKind::COLOR  => { return PropertyValue::color(self:.vector()); }
+            PropertyKind::BOOL   => { return PropertyValue::flag(self:.next() != 0u32); }
+            PropertyKind::COUNT  => { return PropertyValue::count(self:.next()); }
+            PropertyKind::LAYERS => { return PropertyValue::layers(self:.next()); }
+            PropertyKind::NODE   => { return PropertyValue::node(self:.id()); }
+            PropertyKind::CHOICE => { return PropertyValue::choice(self:.string()); }
+            PropertyKind::STRING => { return PropertyValue::text(self:.string()); }
+            PropertyKind::TEXTS  => { return PropertyValue::texts(self:.strings()); }
+            PropertyKind::ASSETS => { return PropertyValue::assets(self:.strings()); }
+            PropertyKind::LIST => {
+                let element                    = p.parts()[0];
+                let mut items: [PropertyValue] = [];
+                for _ in 0us .. self:.count() { items ~= [self:.value(element)]; }
+                return PropertyValue::list(items);
+            }
+            PropertyKind::STRUCTURE => {
+                let mut fields: [PropertyValue] = [];
+                for f in p.parts() { fields ~= [self:.value(f)]; }
+                return PropertyValue::structure(fields);
+            }
+            _ => {}
+        }
+
+        PropertyValue::asset(self:.string())
+    }
+
+    /**
+     * Read which values of some properties follow
+     * */
+    fn mask(mut self, properties: usize)-> [bool]
+        throws BalderError
+    {
+        let mut res: [bool] = [];
+        for w in 0us .. CookedFormat::maskLen(properties) {
+            let bits = self:.next();
+            for b in 0us .. 32us if w * 32us + b < properties { res ~= [(bits & (1u32 << cast!u32(b))) != 0u32]; }
+        }
+
+        res
+    }
+
+    fn vector(mut self)-> vec3
+        throws BalderError
+    {
+        let x = self:.number(), y = self:.number(), z = self:.number();
+        makeVec3(x, y, z)
+    }
+
+    fn number(mut self)-> f32
+        throws BalderError
+    {
+        let bits = self:.next();
+        unsafe { *(cast!{*f32} (cast!{*void} (&bits))) }
+    }
+
+    fn id(mut self)-> Uuid
+        throws BalderError
+    {
+        let dmut bytes = [0u8; 16];
+        for w in 0us .. 4us {
+            let bits = self:.next();
+            for b in 0us .. 4us { bytes[w * 4us + b] = cast!u8((bits >> cast!u32(b * 8us)) & 0xFFu32); }
+        }
+
+        Uuid(bytes)
+    }
+
+    fn strings(mut self)-> [[c8]]
+        throws BalderError
+    {
+        let mut res: [[c8]] = [];
+        for _ in 0us .. self:.count() { res ~= [self:.string()]; }
+        res
+    }
+
+    fn string(mut self)-> [c8]
+        throws BalderError
+    {
+        self.text(cast!usize(self:.next()))
+    }
+
+    /**
+     * @returns: the text of an index
+     * */
+    fn text(self, index: usize)-> [c8]
+        throws BalderError
+    {
+        if index >= self._texts.len { throw self.error("it names a text it does not have"); }
+        self._texts[index]
+    }
+
+    /**
+     * Read the length of a list, each of its elements being a word at least
+     * */
+    fn count(mut self)-> usize
+        throws BalderError
+    {
+        let n = cast!usize(self:.next());
+        if n > self._words.len - self._at { throw self.error("it is cut short"); }
+        n
+    }
+
+    fn next(mut self)-> u32
+        throws BalderError
+    {
+        if self._at >= self._words.len { throw self.error("it is cut short"); }
+        self._at += 1us;
+        self._words[self._at - 1us]
+    }
+
+    fn error(self, why: [c8])-> &BalderError {
+        copy BalderError(f"The cooked scene ${self._file} is refused: ${why}")
+    }
+}
