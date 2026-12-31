@@ -1,0 +1,293 @@
+in activity;
+
+use balder::math::_;
+use balder::core::{_, application::_};
+use balder::interface;
+use balder::interface::widget::layout::_;
+use balder::scene::{asset::_, asset::assets, asset::material_asset, asset::mesh_asset};
+use balder::scene::animation::held_shape;
+use balder::scene::node::node3D::{_, camera, light, mesh_instance};
+use balder::scene::node::node3D::visual::material;
+use balder::utils::log;
+
+use sdl3::{keycode, mouse};
+
+use std::{math, time};
+use std::algorithm::comparison;
+
+/**
+ * The clip and the mood the face starts with, and the angle the camera starts at, set by '--clip', '--mood' and '--yaw'
+ * */
+pub lazy mut __CLIP__: [mut [c8]] = copy ["Expressions"];
+pub lazy mut __MOOD__: [mut [c8]] = copy [""];
+pub lazy dmut __YAW__             = copy [15.0f];
+
+/**
+ * The model of the face, its clips weighing its shapes
+ * */
+def FACE = "res:/models/face/Face.gltf";
+
+/**
+ * The size of the bust, sunk a little in the ground it is cut by, and the point the camera turns about
+ * */
+def SIZE   = 1.25f;
+def CENTRE = makeVec3(0.0f, 0.78f, 0.0f);
+
+/**
+ * The time a mood takes to come or to go, in seconds
+ * */
+def MOOD_TIME = 0.35f;
+
+/**
+ * The keys of the moods, none for the last one
+ * */
+def MOODS = [(SDLK_H, "happy"), (SDLK_S, "sad"), (SDLK_A, "angry"), (SDLK_W, "surprised"), (SDLK_N, "")];
+
+/**
+ * A face changing shape, no joint moving it: its clips weigh its shapes (it speaks, it goes through expressions), and the code
+ * holds a mood over them, a face speaking as it smiles, by the shapes the mood names alone
+ * */
+pub class FaceActivity over Activity {
+
+    let dmut _scene: (&Scene)?           = none;
+    let dmut _cam: (&PerspectiveCamera)? = none;
+    let dmut _face: (&MeshInstance3D)?   = none;
+
+    // The clip played, by its place among those of the face
+    let mut _clip: usize = 0us;
+
+    // The shapes of the mood, and those of the moods going away, at the weights they are held at
+    let mut _mood: [HeldShape] = [];
+    let mut _held: [HeldShape] = [];
+
+    // The camera turning about the centre: its yaw and its pitch, in degrees, and its distance
+    let mut _yaw: f32              = __YAW__[0];
+    let mut _pitch: f32            = -4.0f;
+    let mut _distance: f32         = 2.6f;
+    let mut _turning: bool         = false;
+    let mut _turnStart: (i32, i32) = (0, 0);
+
+    pub self (uid: usize, dmut app: &Application, dmut window: &Window)
+        with super(uid, alias app, alias window)
+    {}
+
+    over onStart(mut self) {
+        self.input:.quit():.connect(self.box, &self:.onQuit);
+        self.input:.mouse(MouseInfo(SDL_BUTTON_RIGHT, KeyEvent::DOWN)):.connect(self.box, &self:.onTurnStart);
+        self.input:.mouse(MouseInfo(SDL_BUTTON_RIGHT, KeyEvent::RELEASE)):.connect(self.box, &self:.onTurnEnd);
+        self.input:.mouseMotion():.connect(self.box, &self:.onMouseMove);
+        self.input:.mouseWheel():.connect(self.box, &self:.onWheel);
+        self.input:.keyboard(KeyInfo(SDLK_SPACE, KeyEvent::DOWN)):.connect(self.box, &self:.onNextClip);
+        for m in MOODS { self.input:.keyboard(KeyInfo(m._0, KeyEvent::DOWN)):.connect(self.box, &self:.onMood); }
+
+        {
+            self.gui:.loadStyleFile("res:/config/face.style");
+            self.gui:.loadGUIFile("res:/config/face.gui");
+            if let Ok(dmut w: &Scene3DLayout) = self.gui:.find("scene") {
+                self._scene = w:.getScene();
+            }
+
+            if let Ok(dmut s: &Scene) = alias self._scene {
+                s.ambientOcclusion = true;
+                s:.setEnvironment("res:/environments/kloofendal_48d_partly_cloudy_1k.hdr");
+                self:.createLights(alias s);
+                self:.createGround(alias s);
+                self:.createFace(alias s);
+                self:.createCamera(alias s);
+            }
+        } catch {
+            err => {
+                log::error #("Face", "Failed to create the scene", err);
+            }
+        }
+    }
+
+    over onUpdate(mut self, delta: Duration) {
+        self:.easeMood(cast!f32(delta.allMicros) / 1_000_000.0f);
+
+        // the camera moved between two frames, never in the middle of one
+        self.window:.lockFrame();
+        self:.followCentre();
+        self.window:.unlockFrame();
+    }
+
+    pub fn onQuit(mut self) {
+        self.app:.close(alias self);
+    }
+
+    pub fn onTurnStart(mut self, x: i32, y: i32, _: MouseInfo) {
+        self._turning = true;
+        self._turnStart = (x, y);
+    }
+
+    pub fn onTurnEnd(mut self, _: i32, _: i32, _: MouseInfo) {
+        self._turning = false;
+    }
+
+    pub fn onMouseMove(mut self, x: i32, y: i32, _: f32, _: f32) {
+        if !self._turning { return; }
+
+        self._yaw -= cast!f32(x - self._turnStart._0) * 0.3f;
+        self._pitch = clamp(self._pitch - cast!f32(y - self._turnStart._1) * 0.3f, -60.0f, 20.0f);
+        self._turnStart = (x, y);
+    }
+
+    pub fn onWheel(mut self, _: i32, _: i32, _: i32, y: i32) {
+        self._distance = clamp(self._distance - cast!f32(y) * 0.25f, 1.5f, 12.0f);
+    }
+
+    /**
+     * Play the next clip of the face, from the one it plays
+     * */
+    pub fn onNextClip(mut self, _: KeyInfo) {
+        if let Ok(dmut face) = alias self._face {
+            let clips = face.clips();
+            if clips.len == 0us { return; }
+
+            self._clip = (self._clip + 1us) % clips.len;
+            {
+                face:.play(clips[self._clip].name, fade-> 0.3f);
+            } catch {
+                err => { log::error #("Face", "The clip is not played", err); }
+            }
+        }
+    }
+
+    /**
+     * Hold the mood of a key
+     * */
+    pub fn onMood(mut self, info: KeyInfo) {
+        self._mood = [];
+        for m in MOODS if m._0 == info.code { self._mood = moodOf(m._1); }
+    }
+
+    /**
+     * Bring the shapes held to those of the mood, the shapes of the mood before going back to 0, then to the clips
+     * */
+    fn easeMood(mut self, seconds: f32) {
+        if self._held.len == 0us && self._mood.len == 0us { return; }
+
+        let step                  = seconds / MOOD_TIME;
+        let mut next: [HeldShape] = [];
+        for m in self._mood {
+            next ~= [HeldShape(name-> m.name, weight-> towards(weightIn(self._held, m.name), m.weight, step))];
+        }
+
+        for h in self._held if !isIn(self._mood, h.name) && h.weight > step {
+            next ~= [HeldShape(name-> h.name, weight-> h.weight - step)];
+        }
+
+        self._held = next;
+        if let Ok(dmut face) = alias self._face { face.heldShapes = next; }
+    }
+
+    fn createLights(mut self, dmut s: &Scene) {
+        let dmut sun = copy Light("sun", s:.getRootNode(), castShadow-> true);
+        sun.direction = makeVec3(0.55f, -0.7f, 0.9f);
+        sun.intensity = 2.0f;
+        sun.color = makeVec3(1.0f, 0.95f, 0.88f);
+    }
+
+    fn createGround(mut self, dmut s: &Scene)
+        throws BalderError
+    {
+        let mut c = MaterialConfig();
+        c.baseColor = makeVec3(0.10f, 0.12f, 0.15f);
+        c.roughness = 0.9f;
+        let ground = copy MaterialAsset("ground", "ground", config-> c);
+        let dmut floor = copy MeshInstance3D(
+            "floor",
+            alias s:.getRootNode(),
+            alias Assets::mesh(MeshAsset::PLANE),
+            materials-> copy [(ground)?],
+        );
+        floor.scale = makeVec3(40.0f, 1.0f, 40.0f);
+    }
+
+    fn createFace(mut self, dmut s: &Scene)
+        throws BalderError
+    {
+        let dmut face = copy MeshInstance3D::fromFile("face", alias s:.getRootNode(), FACE);
+        face.scale = makeVec3(SIZE, SIZE, SIZE);
+        for i, c in face.clips() if c.name == __CLIP__[0] { self._clip = i; }
+
+        face:.play(__CLIP__[0]);
+        face.position = makeVec3(0.0f, -0.03f, 0.0f);
+        self._mood = moodOf(__MOOD__[0]);
+        self._face = (alias face)?;
+    }
+
+    fn createCamera(mut self, dmut s: &Scene) {
+        let dmut cam = copy PerspectiveCamera("cam", s:.getRootNode());
+        cam.fov = 35.0f;
+        cam.far = 100.0f;
+        self._cam = (alias cam)?;
+        self:.followCentre();
+    }
+
+    /**
+     * Place the camera about the centre, along the yaw and the pitch, in front of the face for the yaw 0
+     * */
+    fn followCentre(mut self) {
+        if let Ok(dmut cam) = alias self._cam {
+            let pitch = math::utils::radian(self._pitch), yaw = math::utils::radian(self._yaw);
+            let look     = makeVec3(cos(pitch) * sin(yaw), sin(pitch), cos(pitch) * cos(yaw));
+            let position = CENTRE - look * self._distance;
+            if position != cam.position {
+                cam.position = position;
+                cam.target = CENTRE;
+            }
+        }
+    }
+}
+
+/**
+ * @returns: the shapes of a mood, none for a name of no mood; the lids and the gaze are left to the clips, the face blinking
+ * whatever its mood, and so is the jaw but for the surprise, the face speaking
+ * */
+fn moodOf(name: [c8])-> [HeldShape] {
+    match name {
+        "happy" => { pair("mouthSmile", 0.9f) ~ pair("cheekSquint", 0.7f) ~ pair("eyeSquint", 0.4f) }
+        "sad" => {
+            pair("mouthFrown", 1.0f) ~ pair("mouthSmile", 0.0f) ~ [HeldShape(name-> "browInnerUp", weight-> 1.0f)]
+        }
+        "angry" => {
+            pair("browDown", 1.0f) ~ pair("eyeSquint", 0.7f) ~ pair("noseSneer", 0.7f) ~ pair("mouthFrown", 0.5f)
+        }
+        "surprised" => {
+            pair("eyeWide", 1.0f) ~ pair("browOuterUp", 1.0f)
+            ~ [HeldShape(name-> "browInnerUp", weight-> 1.0f), HeldShape(name-> "jawOpen", weight-> 0.6f)]
+        }
+        _ => { [] }
+    }
+}
+
+/**
+ * @returns: a shape of each side of the face, at the same weight
+ * */
+fn pair(name: [c8], weight: f32)-> [HeldShape] {
+    copy [HeldShape(name-> name ~ "Left", weight-> weight), HeldShape(name-> name ~ "Right", weight-> weight)]
+}
+
+/**
+ * @returns: a weight brought to another one by a step at most
+ * */
+fn towards(from: f32, to: f32, step: f32)-> f32 {
+    if from < to { min(from + step, to) } else { max(from - step, to) }
+}
+
+/**
+ * @returns: true iif a shape is among others
+ * */
+fn isIn(shapes: [HeldShape], name: [c8])-> bool {
+    for s in shapes if s.name == name { return true; }
+    false
+}
+
+/**
+ * @returns: the weight of a shape among others, 0 when it is not there
+ * */
+fn weightIn(shapes: [HeldShape], name: [c8])-> f32 {
+    for s in shapes if s.name == name { return s.weight; }
+    0.0f
+}
