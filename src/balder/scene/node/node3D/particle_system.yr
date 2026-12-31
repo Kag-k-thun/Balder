@@ -1,8 +1,10 @@
 in particle_system;
 
 use balder::core::application::signal;
-use balder::scene::node::node3D::icon;
+use balder::scene::asset::assets;
+use balder::scene::node::node3D::{icon, mesh_instance};
 use balder::scene::particles::particle_effect;
+use balder::scene::property::{group, kind, name_kind, name_source, node_schema, typed_property};
 use balder::scene::utils::particle_draws;
 use balder::utils::log;
 
@@ -11,7 +13,9 @@ use std::time;
 /**
  * An effect of particles played in a scene: fire, smoke, sparks, rain, leaves (see ParticleEffect)
  * @info: the particles are moved and drawn by the GPU, those of an effect the camera does not see waiting for it to be back.
- * An effect which does not loop ends with its last particle, which finished tells, and can be played again
+ * An effect which does not loop ends with its last particle, which finished tells, and can be played again.
+ *
+ * Under a skinned mesh, the effect can be played at an event of its clips (see event): sparks as a blade hits, dust at each step
  * @example:
  * ```
  * let dmut sparks = copy ParticleSystem3D("sparks", alias sword, effect, plays-> false);
@@ -20,10 +24,21 @@ use std::time;
  * */
 pub class ParticleSystem3D over Node3D {
 
-    let mut _effect: ParticleEffect;
+    // The effect played, none for a node waiting for one, and the project path of the file it was read from, empty for none
+    let mut _effect: (ParticleEffect)? = none;
+    let mut _file: [c8]                = "";
 
-    // True while particles are to be born by themselves, an effect played before its node is in a scene starting with it
-    let mut _plays: bool;
+    // True for an effect played as its node enters a scene, and while particles are to be born by themselves
+    let mut _starts: bool = true;
+    let mut _plays: bool  = true;
+
+    // The event of the clips of the mesh above playing the effect, empty for none, and how long an effect without an end is
+    // played for since an event that does not last, in seconds
+    let mut _event: [c8] = "";
+    let mut _left: f32   = 0.0f;
+
+    // True while an event that lasts plays the effect
+    let mut _within: bool = false;
 
     // What the random values of the particles are drawn from
     let mut _seed: u32 = 0u32;
@@ -35,6 +50,19 @@ pub class ParticleSystem3D over Node3D {
     let dmut _finished: &Signal!{()} = copy Signal!{()} ();
 
     /**
+     * A system waiting for an effect, or for the file of one
+     * @params:
+     *    - name: the name of the node
+     *    - parent: the node the system is attached to
+     * */
+    pub self (name: [c8], dmut parent: &Node)
+        with super(name, alias parent)
+    {
+        self._seed = ParticleSystem3D::seedOf(self.uid);
+        self.ticked = true;
+    }
+
+    /**
      * @params:
      *    - name: the name of the node
      *    - parent: the node the system is attached to
@@ -42,12 +70,13 @@ pub class ParticleSystem3D over Node3D {
      *    - plays: false for an effect waiting to be played
      * */
     pub self (name: [c8], dmut parent: &Node, effect: ParticleEffect, plays: bool = true)
+        // the effect is there before the node is attached, entering the scene of its parent
         with super(name, alias parent)
-        , _effect = effect
+        , _effect = effect?
+        , _starts = plays
         , _plays = plays
     {
-        // two systems of a same effect do not play it the same
-        self._seed = cast!u32(self.uid) * 2654435761u32;
+        self._seed = ParticleSystem3D::seedOf(self.uid);
         self.ticked = true;
     }
 
@@ -56,8 +85,8 @@ pub class ParticleSystem3D over Node3D {
     }
 
     pub over onExit(mut self, dmut scene: &Scene) {
-        if self._draws.hasValue { scene:.releaseParticles(self.uid); }
-        self._draws = none;
+        self:.leave(alias scene);
+        self._plays = self._starts && self._event.len == 0us;
     }
 
     /*!
@@ -68,21 +97,102 @@ pub class ParticleSystem3D over Node3D {
      * ====================================================================================================
      */
 
+    /**
+     * @returns: the effect played, none for a node waiting for one
+     * */
     @field
-    pub fn effect(self)-> ParticleEffect {
+    pub fn effect(self)-> (ParticleEffect)? {
         self._effect
     }
 
     /**
-     * Change the effect played, its particles being removed, those of the new one born from now on if it was playing
+     * Change the effect played, the particles there staying when its values alone changed (see ParticleRun::retune), removed
+     * otherwise, the new ones born from the start of the effect if it was playing
      * */
     @field
-    pub fn effect(mut self, effect: ParticleEffect) {
+    pub fn effect(mut self, effect: (ParticleEffect)?) {
         self._effect = effect;
+        if let Ok(e) = effect {
+            if let Ok(dmut d) = alias self._draws { if d.run:.retune(e) { return; } }
+        }
+
         if let Ok(dmut scene) = alias self:.getScene() {
-            self:.onExit(alias scene);
+            self:.leave(alias scene);
             self:.enter(alias scene);
         }
+    }
+
+    /**
+     * @returns: the project path of the file the effect was read from, empty for an effect of the program
+     * */
+    @field
+    pub fn file(self)-> [c8] {
+        self._file
+    }
+
+    /**
+     * Play the effect of a data asset (see ParticleEffect), nothing being played for an empty path, nor for a file which cannot be
+     * read, which is logged
+     * */
+    @field
+    pub fn file(mut self, path: [c8]) {
+        self._file = path;
+        self.effect = ParticleSystem3D::read(path);
+    }
+
+    /**
+     * @returns: true iif the effect is played as its node enters a scene
+     * */
+    @field
+    pub fn starts(self)-> bool {
+        self._starts
+    }
+
+    /**
+     * Play the effect as its node enters a scene, or let it wait to be played; it is played, or stopped, at once
+     * */
+    @field
+    pub fn starts(mut self, starts: bool) {
+        self._starts = starts;
+        if self._event.len != 0us { return; }
+        if starts { self:.play(); } else { self:.stop(); }
+    }
+
+    /**
+     * @returns: the name of the event of the clips the effect is played at, empty when it is played all the time
+     * */
+    @field
+    pub fn event(self)-> [c8] {
+        self._event
+    }
+
+    /**
+     * Play the effect each time the clips of the closest skinned mesh above it cross an event of a name (see
+     * AnimationClip.addEvent) and at no other time, whatever starts tells, or as starts tells for an empty name
+     * @info: an effect without an end is played while an event that lasts does, and for its duration at another one
+     * */
+    @field
+    pub fn event(mut self, name: [c8]) {
+        self._event = name;
+        self._left = 0.0f;
+        self._within = false;
+        if name.len == 0us && self._starts { self:.play(); } else { self:.stop(); }
+    }
+
+    /**
+     * @returns: the closest skinned mesh above the system, whose clips have its event, none when there is none
+     * */
+    pub fn mesh(self)-> (&MeshInstance3D)? {
+        let mut at = self._parent;
+        while let Ok(n) = at {
+            if let m: &MeshInstance3D = n {
+                if m.skeleton().hasValue { return m?; }
+            }
+
+            at = n.getParent();
+        }
+
+        none
     }
 
     /**
@@ -155,17 +265,42 @@ pub class ParticleSystem3D over Node3D {
         if let Ok(dmut d) = alias self._draws { d.run:.add(count); }
     }
 
+    /**
+     * Follow the event of the clips, then let time go by
+     * */
     pub over onTick(mut self, delta: Duration) {
+        let seconds = cast!f32(delta.allMicros) / 1_000_000.0f;
+        if self._event.len != 0us { self:.followEvent(seconds); }
+
         let mut ended = false;
         if let Ok(dmut d) = alias self._draws {
             let dmut run = alias d.run;
-            let before   = run.isAlive || self._plays;
-            run:.advance(cast!f32(delta.allMicros) / 1_000_000.0f);
+            let before   = run.isAlive;
+            run:.advance(seconds);
             self._plays = run.isEmitting;
             ended = before && !run.isAlive;
         }
 
         if ended { self._finished:.emit(); }
+    }
+
+    /**
+     * Play the effect when the clips crossed its event, and stop one without an end after it
+     * */
+    fn followEvent(mut self, seconds: f32) {
+        let mesh    = if let Ok(m) = self.mesh() { m } else { return; };
+        let endless = if let Ok(e) = self._effect { e.isEndless } else { return; };
+        let within  = mesh.isWithin(self._event);
+
+        if mesh.hasCrossed(self._event) {
+            self:.play();
+            self._left = if let Ok(e) = self._effect { e.duration } else { 0.0f };
+        } else if endless && self._plays && !within {
+            self._left -= seconds;
+            if self._within || self._left <= 0.0f { self:.stop(); }
+        }
+
+        self._within = within;
     }
 
     /*!
@@ -188,8 +323,9 @@ pub class ParticleSystem3D over Node3D {
      * Take the place of the particles in a scene
      * */
     fn enter(mut self, dmut scene: &Scene) {
+        let effect = if let Ok(e) = self._effect { e } else { return; };
         {
-            let dmut draws = scene:.registerParticles(self.uid, self._effect, self._seed);
+            let dmut draws = scene:.registerParticles(self.uid, effect, self._seed);
             draws.run:.place(self.transformation);
             if self._plays { draws.run:.start(); }
             self._draws = (alias draws)?;
@@ -199,9 +335,92 @@ pub class ParticleSystem3D over Node3D {
     }
 
     /**
+     * Give back the place of the particles in a scene
+     * */
+    fn leave(mut self, dmut scene: &Scene) {
+        if self._draws.hasValue { scene:.releaseParticles(self.uid); }
+        self._draws = none;
+    }
+
+    /**
      * @returns: the glyph of a system of particles, sparks
      * */
     pub over editorIcon(self)-> (NodeIcon)? {
         NodeIcon::particles()?
+    }
+}
+
+/**
+ * The properties of the systems of particles
+ * */
+@companion
+pub mod ParticleSystem3D {
+
+    /**
+     * The group of the properties of a system, its section of the inspector
+     * */
+    pub def GROUP = "Particles";
+
+    /**
+     * @returns: the schema of the systems of particles: the file of their effect, and when it is played
+     * */
+    pub fn schema()-> &NodeSchema {
+        copy NodeSchema(
+            "particles",
+            groups-> copy [PropertyGroup(name-> GROUP)],
+            properties-> copy [
+                copy Property!{&ParticleSystem3D, [c8]} (
+                    "effect",
+                    "",
+                    |dmut p| => p.file,
+                    set-> (|dmut p, f| => { p.file = f; })?,
+                    kind-> PropertyKind::ASSET,
+                    asset-> "data",
+                    dataClass-> "particle-effect",
+                    label-> "Effect",
+                    group-> GROUP,
+                ),
+                copy Property!{&ParticleSystem3D, bool} (
+                    "starts",
+                    true,
+                    |dmut p| => p.starts,
+                    set-> (|dmut p, s| => { p.starts = s; })?,
+                    label-> "Starts by itself",
+                    group-> GROUP,
+                ),
+                copy Property!{&ParticleSystem3D, [c8]} (
+                    "event",
+                    "",
+                    |dmut p| => p.event,
+                    set-> (|dmut p, e| => { p.event = e; })?,
+                    label-> "Played at the event",
+                    group-> GROUP,
+                    names-> NameSource(kind-> NameKind::MARK)?,
+                    suits-> (|p| => p.mesh().hasValue)?,
+                ),
+            ],
+        )
+    }
+
+    /**
+     * @returns: what the random values of a system are drawn from: two systems of a same effect do not play it the same
+     * */
+    pub fn seedOf(uid: usize)-> u32 {
+        cast!u32(uid) * 2654435761u32
+    }
+
+    /**
+     * @returns: the effect of a data asset, none for an empty path, or a file which cannot be read, which is logged
+     * */
+    pub fn read(path: [c8])-> (ParticleEffect)? {
+        if path.len == 0us { return none; }
+        {
+            let effect = Assets::data(path).to!{ParticleEffect} ();
+            return effect?;
+        } catch {
+            err => { log::error #("ParticleSystem3D", f"The effect ${path} cannot be read", err); }
+        }
+
+        none
     }
 }
