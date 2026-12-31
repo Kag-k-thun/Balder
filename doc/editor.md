@@ -409,6 +409,12 @@ history of its own, a dot on its tab while they are unsaved, and Ctrl+S writes i
 loaded again the document keeps its text and reads it with the new classes, unsaved changes kept and its history starting
 again; when its class is gone, the tab says so and the text is kept as it was.
 
+An effect of particles (`particle-effect`, see `doc/assets.md`) is played beside its fields (`EffectPreview`), over a ground its
+particles hit, which *Ground* removes: the mouse turns the eye as in the other previews, an effect with an end is played again and
+again, and *Restart* plays it from its start. A change is seen at once, in the preview and in the scenes opened playing the file
+(`tuneEffects`), the particles there staying unless their number, their image or their mesh changed; closing the tab without saving
+gives the scenes the effect of the file again. The effects of a scene are played in the viewport while it is edited.
+
 A blueprint is a document too (`BlueprintDocument`), a `.blueprint` file made by *New blueprint* in the menu of the Files
 panel, which lists the kinds registered (`registerBlueprints`, see `BlueprintView` in `doc/gui.md`), and opened from this
 panel. The file says its kind, whose library gives the nodes. The blueprint editor (`BlueprintPanel`,
@@ -951,6 +957,7 @@ is the order of the nodes (`Node::getChildrenInOrder`), which the outline shows 
 | `light`, `color`, `intensity`, `direction`, `range`, `inner-angle`, `outer-angle`, `shadows` | light | `direction`, `point` or `spot`, then as `Light` has them |
 | `purpose`, `tags` | marker | `generic`, `spawn`, `waypoint` or `socket`; strings (`tags: "enemy" "boss";`) |
 | `choices`, `active`, `total`, `together`, `delay`, `gone` | spawner | structures of a `prefab` and a `weight`; whether it creates instances; how many in all, at once, and the seconds between two; the numbers of those gone (see *The spawners* in `doc/actors.md`) |
+| `effect`, `starts`, `event` | particles | the data asset of its effect (`effect: @fire;`); whether it is played as it enters the scene; the event of the clips above it that it is played at (see *Effects of particles* in `doc/assets.md`) |
 | `joint` | marker, `socket` | the name of the joint it follows, of the skinned mesh it is right under (`joint: "handslot.r";`) |
 | `curve`, `closed` | path | `catmull-rom` or `bezier`; whether the curve goes back to its first point (`false`) |
 | `shape`, `size`, `radius`, `height` | volume, sensor | `box`, `sphere` or `capsule`; the sides of a box, the radius of a sphere or a capsule, the height of a capsule, its caps included (only the entries of its shape are written) |
