@@ -270,6 +270,7 @@ The nodes of Balder have signals too, connected in the same way, those of an act
 | interface layer | `chosen` | a text |
 | screen | `opened`, `closed`, and `chosen` as a layer | none, a text |
 | spawner | `spawned`, an instance created; `emptied`, all of them gone | a node, none |
+| particles | `finished`, the last particle of the effect gone | none |
 
 A `SensorHit` tells the sensor, the body, the point, the normal and the direction (see *Sensors* in `doc/physics.md`). A
 signal of the class of one of these names hides it.
@@ -277,7 +278,8 @@ signal of the class of one of these names hides it.
 ### `#[slot (name)]`, on a method: a slot
 
 The screens have slots of their own, `open` and `close` (see *The screens*), an actor over `GameScreen` too, and the spawners
-`start`, `stop` and `restart` (see *The spawners*).
+`start`, `stop` and `restart` (see *The spawners*). The systems of particles have `play`, `stop` and `restart` (see *Effects of
+particles* in `doc/assets.md`).
 
 A method taking the payload of the signals connected to it: `open (mut self)` takes the signals of no payload,
 `push (mut self, force: f32)` the signals of a number. A signal is connected to a slot only when the types match

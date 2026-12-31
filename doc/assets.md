@@ -188,6 +188,24 @@ The fields left out keep their defaults, and the comments of `ParticleEffect` te
 | how they look over their life | `size`, `sizes`, `colors`, `opacities`, `rotation`, `spin` |
 | their image, or their mesh | `image`, `columns`, `rows`, `imageRate`, `anyImage`, `blend`, `facing`, `stretch`, `strength`, `lit`, `softness`, `mesh` |
 
+A node `particles` of a scene (`ParticleSystem3D`, *Add ▸ Particles*) plays one:
+
+```
+asset fire data "res:/effects/fire.data";
+
+node #44444444-4444-4444-8444-444444444444 particles "fire" {
+    position: 0 0 2;
+    effect: @fire;
+}
+```
+
+- **`starts`**, true by default: the effect is played as its node enters the scene. Otherwise it waits for `play`, called by the code of an
+  actor or by a signal connected to it. `restart` removes the particles there first, `stop` lets them live on.
+- **`event`**: under a skinned mesh, at any depth, the effect is played each time the clips cross the event of that name, and at no other
+  time: sparks as a blade hits, dust at each step. An effect which loops is played while an event that lasts does, and for its `duration`
+  at another one.
+- **`finished`** is the signal of an effect with an end, once its last particle is gone.
+
 `example/particles/main/activity/effects.yr` holds a fire, smoke, sparks, debris, motes and rain (`./particles`).
 
 ## The cache
