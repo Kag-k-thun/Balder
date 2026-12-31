@@ -1,0 +1,549 @@
+in field_draws;
+
+use balder::{math::_, math::bounds, math::matrix, math::vector};
+use balder::core::_;
+use balder::core::application::window;
+use balder::core::config::shader::_;
+use balder::core::memory::{buffer, in_flight};
+use balder::core::shader::{_, buffers::_};
+use balder::scene::asset::mesh_asset;
+use balder::scene::instances::{field_params, field_view, instance_look, instance_place, place_chunks};
+use balder::scene::utils::{field_part, particle_draws};
+
+use std::algorithm::comparison;
+
+use ::vulkan::core;
+
+/**
+ * The most instances of a field, the shaders telling one by 26 bits (see instances.glsl)
+ * */
+pub def MOST_INSTANCES = 67108863us;
+
+/**
+ * What a draw is told of the part of the mesh drawn (see instances.vert and cut.glsl)
+ * */
+@data
+record FieldPush {
+    pub let material: u32 = 0u32;
+    pub let cut: f32      = 0.0f;
+    pub let pad0: u32     = 0u32;
+    pub let pad1: u32     = 0u32;
+}
+
+/**
+ * A field of instances in a scene (see InstancedMesh3D): the memory they are in, the commands finding those each view sees, and
+ * those drawing them
+ * @info: the recordings are the same whatever is seen: what changes at each frame is written in the buffers they read (see
+ * writeFrame), a field no view sees being told to find and to draw nothing
+ * */
+@final
+pub class FieldDraws {
+
+    // The uniq id of its node, and the mesh of the instances
+    pub let owner: usize;
+    pub let mesh: &MeshAsset;
+
+    let _look: InstanceLook;
+    let _chunks: &PlaceChunks;
+
+    // The sphere around the mesh in its space, its height, and the largest error of each of its levels of detail
+    let _sphere: Sphere;
+    let _height: f32;
+    let _errors: [f32];
+
+    // The parts of the mesh, retired with the field unless another one took them
+    let dmut _parts: [&FieldPart];
+    let mut _ownsParts: bool = true;
+
+    // The instances, those found by the frames, one buffer for each in flight
+    let dmut _places: &Buffer;
+    let dmut _visible: [&Buffer] = [];
+
+    // What the shaders are told of each frame: the field, the chunks to go through, and the commands
+    let dmut _params: &InFlightBuffer;
+    let dmut _seen: &InFlightBuffer;
+    let dmut _finds: &InFlightBuffer;
+    let dmut _commands: &InFlightBuffer;
+
+    // The sets of the pass finding the instances, of the shader in the g-buffer and in the shadow map
+    let dmut _findSet: &DescriptorSet;
+    let dmut _drawSet: &DescriptorSet;
+    let dmut _shadowSet: &DescriptorSet;
+
+    // Where the node is, and where the last frame drew it, none before the first one
+    let mut _world: mat4     = mat4();
+    let mut _drawn: (mat4)?  = none;
+    let mut _drawnWind: vec4 = vec4();
+    let mut _boxes: [Aabb]   = [];
+    let mut _bounds: Aabb    = Aabb();
+    let mut _isPlaced: bool  = false;
+
+    // What the last tick saw: the view, and the chunks each view of the shaders goes through
+    let mut _view: FieldView = FieldView();
+    let mut _lists: [[u32]]  = [];
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          CTOR          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @params:
+     *    - owner: the uniq id of the node
+     *    - window: the window of the scene
+     *    - finder: the shader finding the instances seen
+     *    - draw: the shader drawing them
+     *    - chunks: the instances, one at least
+     *    - look: how they are seen
+     *    - mesh: the mesh
+     *    - parts: the parts of the mesh, one at least
+     * */
+    pub self (
+        owner: usize,
+        dmut window: &Window,
+        dmut finder: &Shader,
+        dmut draw: &Shader,
+        chunks: &PlaceChunks,
+        look: InstanceLook,
+        mesh: &MeshAsset,
+        dmut parts: [&FieldPart],
+    )
+        with owner = owner
+        , mesh = mesh
+        , _look = look
+        , _chunks = chunks
+        , _sphere = mesh.aabb.boundingSphere
+        , _height = max(mesh.aabb.max.y, 0.0f)
+        , _errors = FieldDraws::errorsOf(parts)
+        , _parts = alias parts
+        , _places = ParticleDraws::localBuffer(alias window, chunks.places.len * InstancePlace::size)
+        , _params = FieldDraws::frameBuffer(alias window, FieldParams::size)
+        , _seen = FieldDraws::frameBuffer(alias window, chunks.boxes.len * cast!usize(FIELD_VIEWS) * u32::size)
+        , _finds = FieldDraws::frameBuffer(
+            alias window,
+            cast!usize(FIELD_VIEWS) * VkDispatchIndirectCommand::size,
+        )
+        , _commands = FieldDraws::frameBuffer(
+            alias window,
+            cast!usize(FieldDraws::LISTS) * parts.len * VkDrawIndexedIndirectCommand::size,
+        )
+        , _findSet = finder:.allocateDescriptorSet(DescriptorContext::OBJECT)
+        , _drawSet = draw:.allocateDescriptorSet(DescriptorContext::OBJECT)
+        , _shadowSet = draw:.allocateDescriptorSet(DescriptorContext::OBJECT)
+        throws BalderError
+    {
+        self._places:.updateAt(0us, chunks.places);
+
+        // the lists of the cascades are not there for a field without shadows
+        let lists = if look.castShadow { FieldDraws::LISTS } else { FIELD_LEVELS };
+        let size  = chunks.places.len * cast!usize(lists) * u32::size;
+        for f in 0u32 .. cast!u32(window:.getVulkanDevice():.getSwapchain().nbFrames) {
+            let dmut found = ParticleDraws::localBuffer(alias window, size);
+            for dmut s in alias [alias self._findSet, alias self._drawSet, alias self._shadowSet] {
+                s:.setBuffer(UniformNames::PLACES, self._places, f);
+                s:.setBuffer(UniformNames::PARAMS, self._params, f);
+                s:.setBuffer(UniformNames::VISIBLE, found, f);
+            }
+
+            self._findSet:.setBuffer(UniformNames::CHUNKS, self._seen, f);
+            self._findSet:.setBuffer(UniformNames::COMMANDS, self._commands, f);
+            self._visible ~= [alias found];
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GETTERS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the box enclosing the instances casting shadows, in the world, empty for none
+     * */
+    @field
+    pub fn casterBounds(self)-> Aabb {
+        if self._look.castShadow { self._bounds } else { Aabb() }
+    }
+
+    /**
+     * @returns: true iif the instances cast shadows
+     * */
+    @field
+    pub fn castsShadow(self)-> bool {
+        self._look.castShadow
+    }
+
+    /**
+     * @returns: true iif the shader drawing the instances leaves the holes of their material out
+     * */
+    @field
+    pub fn isCut(self)-> bool {
+        self._look.cutout > 0.0f
+    }
+
+    /**
+     * @returns: true iif the wind moves the instances
+     * */
+    @field
+    pub fn isSwaying(self)-> bool {
+        self._look.sway > 0.0f
+    }
+
+    /**
+     * @returns: the number of instances
+     * */
+    @field
+    pub fn count(self)-> usize {
+        self._chunks.places.len
+    }
+
+    /**
+     * @returns: the number of instances of the chunks the camera may see, those the GPU goes through
+     * */
+    @field
+    pub fn searched(self)-> usize {
+        if self._lists.len == 0us { 0us } else { min(self._lists[0us].len * CHUNK, self.count) }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CULLING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Put the field where its node is
+     * */
+    pub fn place(mut self, world: mat4) {
+        if self._isPlaced && self._world == world { return; }
+
+        // the wind moves the top of an instance out of the box it is still in
+        let reach = self._look.sway * self._height * self._chunks.largest;
+        let sway  = makeVec3(reach, reach, reach);
+        self._world = world;
+        self._isPlaced = true;
+        self._bounds = Aabb();
+        let dmut boxes = copy [Aabb(); self._chunks.boxes.len];
+        for i, b in self._chunks.boxes {
+            boxes[i] = Aabb(b.min - sway, b.max + sway).transformed(world);
+            self._bounds = self._bounds.merged(boxes[i]);
+        }
+
+        self._boxes = boxes;
+    }
+
+    /**
+     * Find the chunks each view may see
+     * @returns: true iif the camera may see an instance
+     * */
+    pub fn cull(mut self, view: FieldView)-> bool {
+        self._view = view;
+        let mut lists: [[u32]] = copy [self.chunksIn(view.frustum, view.eye, self._look.distance)];
+        if self._look.castShadow {
+            let far = if self._look.distance > 0.0f { min(self._look.distance, self._look.shadowDistance) } else {
+                self._look.shadowDistance
+            };
+
+            for c in view.cascades { lists ~= copy [self.chunksIn(c, view.eye, max(far, 1.0e-3f))]; }
+        }
+
+        self._lists = lists;
+        lists[0us].len != 0us
+    }
+
+    /**
+     * @returns: the parts of the mesh, no longer retired with this field: those of the field taking its place
+     * */
+    pub fn takeParts(mut self)-> dmut [&FieldPart] {
+        self._ownsParts = false;
+        alias self._parts
+    }
+
+    /**
+     * @returns: true iif a cascade may see an instance the last tick
+     * */
+    pub fn isIn(self, cascade: usize)-> bool {
+        cascade + 1us < self._lists.len && self._lists[cascade + 1us].len != 0us
+    }
+
+    /**
+     * @returns: the chunks a volume may see, closer to the eye than a distance unless it is 0
+     * */
+    fn chunksIn(self, frustum: Frustum, eye: vec3, distance: f32)-> [u32] {
+        if !frustum.intersects(self._bounds) { return []; }
+
+        let dmut found = copy [0u32; self._boxes.len];
+        let mut count  = 0us;
+        for i, b in self._boxes {
+            if FieldDraws::isBetween(b, eye, self._look.from, distance) && frustum.intersects(b) {
+                found[count] = cast!u32(i);
+                count += 1us;
+            }
+        }
+
+        found[0us .. count]
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          DRAWING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Write what a frame finds and draws, called while it is submitted
+     * */
+    pub fn writeFrame(mut self) {
+        for v in 0us .. cast!usize(FIELD_VIEWS) {
+            let list         = if v < self._lists.len { self._lists[v] } else { [] };
+            let mut dispatch = VkDispatchIndirectCommand();
+            dispatch.x = cast!u32(list.len);
+            dispatch.y = 1u32;
+            dispatch.z = 1u32;
+            self._finds:.setFrameData(v * VkDispatchIndirectCommand::size, dispatch);
+            self._seen:.setFrameData(v * self._chunks.boxes.len * u32::size, list);
+        }
+
+        let dmut commands = copy [VkDrawIndexedIndirectCommand(); cast!usize(FieldDraws::LISTS) * self._parts.len];
+        for l in 0us .. cast!usize(FieldDraws::LISTS) {
+            let level = if l < cast!usize(FIELD_LEVELS) { l } else { self.cascadeLevel(l - cast!usize(FIELD_LEVELS)) };
+            for i, p in self._parts {
+                let drawn = p.level(level);
+                let mut c = VkDrawIndexedIndirectCommand();
+                c.indexCount = drawn.count;
+                c.firstIndex = p.geometry.firstIndex + drawn.firstIndex;
+                c.vertexOffset = cast!i32(p.geometry.vertexOffset);
+                c.firstInstance = cast!u32(l * self._chunks.places.len);
+                commands[l * self._parts.len + i] = c;
+            }
+        }
+
+        self._commands:.setFrameData(0us, commands);
+        self._params:.setFrameData(0us, self:.params());
+    }
+
+    /**
+     * Record the search of the instances the camera sees, or of those the cascades do
+     * @assume: the shader finding them is bound
+     * */
+    pub fn recordFind(self, frame: u32, cmd: VkCommandBuffer, dmut finder: &Shader, shadow: bool) {
+        if shadow && !self._look.castShadow { return; }
+
+        self._findSet.select(frame, cmd);
+        for v in (if shadow { 1u32 } else { 0u32 }) .. (if shadow { FIELD_VIEWS } else { 1u32 }) {
+            finder:.setPush(cmd, UniformNames::SEEN, v);
+            vkCmdDispatchIndirect(
+                cmd,
+                self._finds.getVulkanBuffer(frame),
+                cast!u64(v) * cast!u64(VkDispatchIndirectCommand::size),
+            );
+        }
+    }
+
+    /**
+     * Bind the materials the shader drawing the instances reads, before their draws are recorded
+     * @params:
+     *    - shadow: true for the draws of the shadow map
+     * */
+    pub fn prepareDraw(mut self, frame: u32, materials: &StorageBufferObject, shadow: bool) {
+        let dmut set = if shadow { alias self._shadowSet } else { alias self._drawSet };
+        set:.setBuffer(UniformNames::MATERIAL, materials, frame-> cast!i32(frame));
+    }
+
+    /**
+     * Record the draws of the instances in the g-buffer
+     * @assume: the shader drawing them, the camera, the images of the materials and the geometries are bound
+     * */
+    pub fn recordDraws(self, frame: u32, cmd: VkCommandBuffer, dmut shader: &Shader) {
+        self._drawSet.select(frame, cmd);
+        for i, p in self._parts {
+            shader:.setPush(cmd, UniformNames::PART, FieldPush(material-> p.materialID, cut-> self._look.cutout));
+            for l in 0us .. self._errors.len { self.recordCommand(frame, cmd, l, i); }
+        }
+    }
+
+    /**
+     * Record the draws of the instances in a cascade of the shadow map
+     * @assume: as recordDraws, the camera being the one of the cascade
+     * */
+    pub fn recordShadow(self, frame: u32, cmd: VkCommandBuffer, dmut shader: &Shader, cascade: usize) {
+        if !self._look.castShadow { return; }
+
+        self._shadowSet.select(frame, cmd);
+        for i, p in self._parts {
+            shader:.setPush(cmd, UniformNames::PART, FieldPush(material-> p.materialID, cut-> self._look.cutout));
+            self.recordCommand(frame, cmd, cast!usize(FIELD_LEVELS) + cascade, i);
+        }
+    }
+
+    fn recordCommand(self, frame: u32, cmd: VkCommandBuffer, list: usize, part: usize) {
+        vkCmdDrawIndexedIndirect(
+            cmd,
+            self._commands.getVulkanBuffer(frame),
+            cast!u64((list * self._parts.len + part) * VkDrawIndexedIndirectCommand::size),
+            1u32,
+            0u32,
+        );
+    }
+
+    /**
+     * @returns: the level of detail drawn in a cascade, the coarsest whose error is under a texel
+     * */
+    fn cascadeLevel(self, cascade: usize)-> usize {
+        if cascade >= self._view.texels.len { return 0us; }
+
+        let scale      = self._chunks.largest * self.worldScale();
+        let mut chosen = 0us;
+        for i, e in self._errors if e * scale <= self._view.texels[cascade] { chosen = i; }
+        chosen
+    }
+
+    fn worldScale(self)-> f32 {
+        let s = axesScale(self._world);
+        max(max(s.x, s.y), s.z)
+    }
+
+    /**
+     * @returns: what the shaders are told of the field for a frame, the place of the node and the wind kept for the one after it
+     * */
+    fn params(mut self)-> FieldParams {
+        let wind  = makeVec4(self._view.wind, self._view.seconds);
+        let mut p = FieldParams();
+        p.world = self._world;
+        p.worldBefore = if let Ok(w) = self._drawn { w } else { self._world };
+        p.wind = wind;
+        p.windBefore = if self._drawn.hasValue { self._drawnWind } else { wind };
+        p.eye = makeVec4(self._view.eye, self.worldScale());
+        p.sphere = makeVec4(self._sphere.center, self._sphere.radius);
+        p.reach = makeVec4(self._look.from, self._look.distance, self._look.thinning, self._look.shadowDistance);
+        p.errors = makeVec4(self.errorAt(1us), self.errorAt(2us), self.errorAt(3us), 0.0f);
+        p.detail = makeVec4(self._view.pixels, self._view.threshold, self._look.sway, self._height);
+        p.counts = [
+            cast!u32(self._chunks.places.len),
+            cast!u32(self._chunks.boxes.len),
+            cast!u32(self._parts.len),
+            cast!u32(self._errors.len),
+        ];
+
+        for i, plane in self._view.frustum.planes { p.planes[i] = makeVec4(plane.normal, plane.distance); }
+        for c, f in self._view.cascades if c + 1us < cast!usize(FIELD_VIEWS) {
+            for i, plane in f.planes { p.planes[(c + 1us) * 6us + i] = makeVec4(plane.normal, plane.distance); }
+        }
+
+        self._drawn = (self._world)?;
+        self._drawnWind = wind;
+        p
+    }
+
+    fn errorAt(self, level: usize)-> f32 {
+        if level < self._errors.len { self._errors[level] } else { 0.0f }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          DISPOSING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Retire the memory of the instances, the recordings in use still drawing them
+     * @params:
+     *    - freeMaterial: gives back the material of a part of their mesh
+     * */
+    pub fn retire(mut self, dmut window: &Window, freeMaterial: dg (u32)-> void) {
+        window:.retire(alias self._findSet);
+        window:.retire(alias self._drawSet);
+        window:.retire(alias self._shadowSet);
+        window:.retire(alias self._places);
+        window:.retire(alias self._params);
+        window:.retire(alias self._seen);
+        window:.retire(alias self._finds);
+        window:.retire(alias self._commands);
+        for dmut v in alias self._visible { window:.retire(alias v); }
+        if self._ownsParts {
+            for dmut p in alias self._parts {
+                window:.retire(alias p.geometry);
+                freeMaterial(p.materialID);
+                p.material:.detach();
+            }
+        }
+
+        self._visible = [];
+        self._parts = [];
+    }
+}
+
+@companion
+pub mod FieldDraws {
+
+    /**
+     * The lists of the instances found: one for each level of detail for the camera, then one for each cascade
+     * */
+    pub def LISTS = 8u32;
+
+    /**
+     * @returns: true iif a box may hold a point between two distances from the eye, the second being 0 for no end
+     * @info: the instances begin fading in a little before the first one (see scatter.comp)
+     * */
+    pub fn isBetween(box: Aabb, eye: vec3, from: f32, distance: f32)-> bool {
+        let c = box.center, e = box.extent;
+        let offset = c - eye;
+        let near = makeVec3(
+            max(max(offset.x, -offset.x) - e.x, 0.0f),
+            max(max(offset.y, -offset.y) - e.y, 0.0f),
+            max(max(offset.z, -offset.z) - e.z, 0.0f),
+        );
+
+        let far = makeVec3(
+            max(offset.x, -offset.x) + e.x,
+            max(offset.y, -offset.y) + e.y,
+            max(offset.z, -offset.z) + e.z,
+        );
+
+        (distance <= 0.0f || near.length() < distance) && far.length() >= from * 0.85f
+    }
+
+    /**
+     * @returns: the largest error of each level of detail of the parts of a mesh, as many as the part having the most of them, a
+     * part without a level being drawn at its last one
+     * */
+    pub fn errorsOf(parts: [&FieldPart])-> [f32] {
+        let mut count = 1us;
+        for p in parts { count = max(count, p.levels.len); }
+        count = min(count, cast!usize(FIELD_LEVELS));
+
+        let dmut errors = copy [0.0f; count];
+        for i in 0us .. count {
+            for p in parts { errors[i] = max(errors[i], p.level(i).error); }
+        }
+
+        errors
+    }
+
+    /**
+     * @returns: a buffer the CPU writes for each frame, read by the shaders and as commands
+     * */
+    pub fn frameBuffer(dmut window: &Window, size: usize)-> dmut &InFlightBuffer
+        throws BalderError
+    {
+        window
+            :.getVulkanDevice()
+            :.getMemoryAllocator()
+            :.allocInFlightBuffer(
+                size,
+                cast!u32(VkBufferUsageFlagBits::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                         | VkBufferUsageFlagBits::VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT),
+            )
+    }
+}

@@ -1,0 +1,521 @@
+in fields;
+
+use balder::core::{_, application::_, application::window};
+use balder::core::config::shader::{_, loader};
+use balder::core::driver::subpass;
+use balder::core::shader;
+use balder::core::shader::buffers::_;
+use balder::math::{bounds, matrix};
+use balder::scene::asset::mesh_asset;
+use balder::scene::instances::{field_view, instance_look, place_chunks};
+use balder::scene::node::node3D::visual::material::{_, maps, pbr};
+use balder::scene::utils::{field_draws, field_part, field_shader, image_table, material};
+use balder::utils::{dense_map, log};
+
+use ::vulkan::core;
+
+/**
+ * The fields of instances of a scene: a compute pass finds those the camera sees, then draws them in the g-buffer, and another one
+ * those each cascade of the shadow map sees
+ * @info: the fields have no recording of their own: what is seen of them changes what the recordings read (see FieldDraws), one
+ * entering or leaving the scene alone makes them be done again
+ * */
+@final
+pub class FieldScene {
+
+    let dmut _window: (&Window)?             = none;
+    let dmut _deferred: (&DrawSubpass)?      = none;
+    let mut _camera: (&UniformBufferObject)? = none;
+
+    // The fields, by the uniq id of their node
+    let dmut _fields: &DenseMap!{usize, dmut &FieldDraws} = copy DenseMap!{usize, dmut &FieldDraws} ();
+
+    // The shader finding the instances, loaded with the first field
+    let dmut _finder: (&RefCount!{&Shader})? = none;
+
+    // The shaders drawing them, whole or with the holes of their material, by their name, loaded with the first field of each
+    let dmut _shaders: [[c8] => &FieldShader] = copy [];
+
+    // The geometries of the meshes
+    let dmut _geometry: (&GeometryPool)? = none;
+
+    // The shadow map drawn in, none while no direction light casts shadows
+    let dmut _shadow: (&DrawSubpass)?         = none;
+    let mut _cameras: (&UniformBufferObject)? = none;
+    let mut _offsets: [usize]                 = [];
+
+    // True when a field entered, left or moved since the shadows were asked about it
+    let mut _hasChanged: bool = false;
+
+    pub self () {}
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =================================          CONFIGURATION          ==================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @params:
+     *    - window: the window of the scene
+     *    - deferred: the subpass of the deferred, finding the instances and drawing them
+     * */
+    pub fn configure(mut self, dmut window: &Window, dmut deferred: &DrawSubpass) {
+        self._window = (alias window)?;
+        self._deferred = (alias deferred)?;
+    }
+
+    pub fn setCamera(mut self, ubo: &UniformBufferObject) {
+        self._camera = ubo?;
+        for _, dmut s in alias self._shaders { s:.setCamera(ubo); }
+    }
+
+    /**
+     * @returns: true iif a field is in the scene
+     * */
+    @field
+    pub fn hasFields(self)-> bool {
+        self._fields.len != 0us
+    }
+
+    /**
+     * @returns: true iif a field casts shadows
+     * */
+    @field
+    pub fn hasCasters(self)-> bool {
+        for f in self._fields.values if f.castsShadow { return true; }
+        false
+    }
+
+    /**
+     * @returns: how many instances the fields hold, and how many of them the GPU goes through for the camera
+     * */
+    @field
+    pub fn counts(self)-> (usize, usize) {
+        let mut all = 0us, mut searched = 0us;
+        for f in self._fields.values {
+            all += f.count;
+            searched += f.searched;
+        }
+
+        (all, searched)
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          FIELDS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Give its place in the scene to the field of a node, in place of the one it had
+     * @params:
+     *    - owner: the uniq id of the node
+     *    - mesh: the mesh of the instances
+     *    - chunks: the instances
+     *    - look: how they are seen
+     *    - images: the images of the materials of the scene
+     *    - materials: the materials of the scene
+     * @returns: the field, none for one of no instance
+     * @throws: BalderError when the device cannot draw it, or the mesh cannot be read
+     * */
+    pub fn register(
+        mut self,
+        owner: usize,
+        mesh: &MeshAsset,
+        chunks: &PlaceChunks,
+        look: InstanceLook,
+        dmut images: &ImageTable,
+        dmut materials: &MaterialArray,
+    )-> dmut (&FieldDraws)?
+        throws BalderError
+    {
+        let dmut window = if let Ok(dmut w) = alias self._window { alias w } else {
+            throw copy BalderError("Instances in a scene which is not configured");
+        };
+
+        if chunks.places.len == 0us {
+            self:.release(owner, alias materials);
+            return none;
+        }
+
+        if chunks.places.len > MOST_INSTANCES {
+            throw copy BalderError(f"A field holds ${MOST_INSTANCES} instances at most, not ${chunks.places.len}");
+        }
+
+        if !images.isUsable { throw copy BalderError("The device cannot index the images of the materials"); }
+
+        let dmut drawer = self:.loadShader(alias window, look.cutout > 0.0f);
+
+        // the same mesh at other places: its geometry and the images of its materials stay
+        let dmut parts: [&FieldPart] = [];
+        if let Ok(dmut old) = alias self._fields :[owner] {
+            if old.mesh is mesh { parts = alias old:.takeParts(); }
+        }
+
+        self:.release(owner, alias materials);
+        if parts.len == 0us { parts = alias self:.partsOf(alias window, mesh, alias images, alias materials); }
+        if parts.len == 0us { throw copy BalderError("The mesh of the instances has no triangle"); }
+
+        let dmut finder = self:.loadFinder(alias window);
+        let dmut shader = alias drawer.shader;
+        let dmut field = copy FieldDraws(
+            owner,
+            alias window,
+            alias finder,
+            alias shader,
+            chunks,
+            look,
+            mesh,
+            alias parts,
+        );
+
+        self._fields[owner] = alias field;
+        self._hasChanged = true;
+        (alias field)?
+    }
+
+    /**
+     * Take the field of a node out of the scene
+     * */
+    pub fn release(mut self, owner: usize, dmut materials: &MaterialArray) {
+        if let Ok(dmut window) = alias self._window {
+            if let Ok(dmut f) = alias self._fields :[owner] {
+                f:.retire(alias window, &materials:.release);
+                self._fields:.remove(owner);
+                self._hasChanged = true;
+            }
+        }
+    }
+
+    /**
+     * Put the field of a node where the node is
+     * */
+    pub fn place(mut self, owner: usize, world: mat4) {
+        if let Ok(dmut f) = alias self._fields :[owner] {
+            f:.place(world);
+            self._hasChanged = true;
+        }
+    }
+
+    /**
+     * @returns: the box enclosing the fields casting shadows, in the world
+     * */
+    pub fn casterBounds(self)-> Aabb {
+        let mut box = Aabb();
+        for f in self._fields.values { box = box.merged(f.casterBounds); }
+        box
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          CULLING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Find what each view may see of the fields
+     * @returns: true iif the wind moves what the camera sees, a frame being needed
+     * */
+    pub fn cull(mut self, view: FieldView)-> bool {
+        let winds = view.wind.length() > 1.0e-3f, mut moves = false;
+        for dmut f in alias self._fields.values {
+            if f:.cull(view) && winds && f.isSwaying { moves = true; }
+        }
+
+        moves
+    }
+
+    /**
+     * @returns: the cascades to draw again: all of them once a field entered, left or moved, and those close to the eye while the
+     * wind moves a field in them
+     * */
+    pub fn changedCascades(mut self, count: usize, winds: bool)-> [bool] {
+        let dmut changed = copy [self._hasChanged; count];
+        self._hasChanged = false;
+        if winds {
+            for f in self._fields.values if f.isSwaying && f.castsShadow {
+                for i in 0us .. count if i < FieldScene::SWAYING_CASCADES && f.isIn(i) { changed[i] = true; }
+            }
+        }
+
+        changed
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          SHADOWS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Draw the fields in the cascades of a shadow map, those of the shaders loaded later too
+     * @params:
+     *    - pass: the subpass of the shadow map
+     *    - cameras: the buffer holding the view of the light of each cascade
+     *    - offsets: the offset of the camera of each cascade in the buffer
+     * */
+    pub fn castShadows(mut self, dmut pass: &DrawSubpass, cameras: &UniformBufferObject, offsets: [usize]) {
+        self._shadow = (alias pass)?;
+        self._cameras = cameras?;
+        self._offsets = offsets;
+        if let Ok(dmut window) = alias self._window {
+            for _, dmut s in alias self._shaders { self:.castShader(alias window, alias s); }
+        }
+    }
+
+    /**
+     * Draw the fields in no shadow map
+     * */
+    pub fn stopShadows(mut self) {
+        if let Ok(dmut window) = alias self._window {
+            for _, dmut s in alias self._shaders { s:.stopShadows(alias window); }
+        }
+
+        self._shadow = none;
+        self._cameras = none;
+        self._offsets = [];
+    }
+
+    fn castShader(mut self, dmut window: &Window, dmut shader: &FieldShader) {
+        if let Ok(pass) = self._shadow {
+            if let Ok(cameras) = self._cameras {
+                {
+                    shader:.castShadows(alias window, pass, cameras, self._offsets);
+                } catch {
+                    err => { log::error #("Scene", "Failed to draw the shadows of the instances", err); }
+                }
+            }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          DRAWING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Write what a frame finds and draws, called while it is submitted
+     * */
+    pub fn writeFrame(mut self) {
+        for dmut f in alias self._fields.values { f:.writeFrame(); }
+    }
+
+    /**
+     * Record the pass finding the instances the camera sees, or those the cascades do
+     * */
+    pub fn recordFind(mut self, frame: u32, cmd: VkCommandBuffer, shadow: bool)
+        throws BalderError
+    {
+        if let Ok(dmut finder) = alias self._finder {
+            let dmut sh = alias finder:.get();
+            sh.select(cmd);
+            for f in self._fields.values { f.recordFind(frame, cmd, alias sh, shadow); }
+        }
+    }
+
+    /**
+     * Record the draws of the instances in the g-buffer
+     * @params:
+     *    - materials, images: the materials of the scene and their images
+     * */
+    pub fn recordDraws(
+        mut self,
+        frame: u32,
+        cmd: VkCommandBuffer,
+        materials: (&StorageBufferObject)?,
+        images: &ImageTable,
+    )
+        throws BalderError
+    {
+        let pool  = if let Ok(p) = self._geometry { p } else { return; };
+        let array = if let Ok(m) = materials { m } else { return; };
+        for name, dmut s in alias self._shaders {
+            s:.bindImages(frame, images, shadow-> false);
+            s.select(frame, cmd);
+            pool.select(cmd);
+            let dmut sh = alias s.shader;
+            for dmut f in alias self._fields.values if FieldScene::shaderOf(f.isCut) == name {
+                f:.prepareDraw(frame, array, shadow-> false);
+                f.recordDraws(frame, cmd, alias sh);
+            }
+        }
+    }
+
+    /**
+     * Record the draws of the instances in a cascade of the shadow map
+     * @info: what the draws read is bound with the first cascade
+     * @assume: the viewport is the one of the cascade, the cascades are recorded in their order under one lock
+     * @params:
+     *    - materials, images: the materials of the scene and their images
+     * */
+    pub fn recordShadows(
+        mut self,
+        frame: u32,
+        cmd: VkCommandBuffer,
+        cascade: usize,
+        materials: (&StorageBufferObject)?,
+        images: &ImageTable,
+    )
+        throws BalderError
+    {
+        let pool  = if let Ok(p) = self._geometry { p } else { return; };
+        let array = if let Ok(m) = materials { m } else { return; };
+        if cascade == 0us {
+            for _, dmut s in alias self._shaders { s:.bindImages(frame, images, shadow-> true); }
+            for dmut f in alias self._fields.values { f:.prepareDraw(frame, array, shadow-> true); }
+        }
+
+        for name, dmut s in alias self._shaders {
+            if !s.selectShadow(frame, cmd, cascade) { continue; }
+            pool.select(cmd);
+            let dmut sh = alias s.shader;
+            for f in self._fields.values if FieldScene::shaderOf(f.isCut) == name {
+                f.recordShadow(frame, cmd, alias sh, cascade);
+            }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          LOADING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the shader finding the instances, loaded the first time
+     * */
+    fn loadFinder(mut self, dmut window: &Window)-> dmut &Shader
+        throws BalderError
+    {
+        if let Ok(dmut f) = alias self._finder { return alias f:.get(); }
+
+        let dmut finder = window:.loadResource!{&ComputeShader} (DefaultShaders::INSTANCES_FIND_3D);
+        self._finder = (alias finder)?;
+        alias finder:.get()
+    }
+
+    /**
+     * @returns: the shader drawing the instances, whole or cut out, loaded the first time
+     * */
+    fn loadShader(mut self, dmut window: &Window, cut: bool)-> dmut &FieldShader
+        throws BalderError
+    {
+        let name = FieldScene::shaderOf(cut);
+        if let Ok(dmut s) = alias self._shaders[name] { return alias s; }
+
+        if let Ok(pass) = self._deferred {
+            let cfg = loadRasterShaderConfig(name);
+            let dmut shader = window:.loadResource!{&RasterShader} (
+                cfg.name,
+                cfg,
+                pass.getRenderPass(),
+                pass.getDimension()._0,
+                pass.getDimension()._1,
+                pass.getColorCount(),
+            );
+
+            let dmut loaded = copy FieldShader(alias shader, self._camera);
+            self:.castShader(alias window, alias loaded);
+            self._shaders[name] = alias loaded;
+            return alias loaded;
+        }
+
+        throw copy BalderError("The scene has no g-buffer");
+    }
+
+    /**
+     * @returns: the parts of a mesh, placed
+     * */
+    fn partsOf(
+        mut self,
+        dmut window: &Window,
+        mesh: &MeshAsset,
+        dmut images: &ImageTable,
+        dmut materials: &MaterialArray,
+    )-> dmut [&FieldPart]
+        throws BalderError
+    {
+        // the vertices are the same with the holes of the material or without
+        let cfg = loadRasterShaderConfig(DefaultShaders::INSTANCES_3D);
+        if !self._geometry.hasValue {
+            let mut stride = 0u32;
+            for _, e in cfg.entries { stride += e._1; }
+            self._geometry = (copy GeometryPool(alias window:.getVulkanDevice(), stride / 4u32))?;
+        }
+
+        let dmut parts: [&FieldPart] = [];
+        if let Ok(dmut pool) = alias self._geometry {
+            for s in mesh.subMeshes if s.geometry.lods.levels.len != 0us {
+                let (vertices, indices) = s.geometry.compact(cfg);
+                let maps                = if s.textured { s.material.maps } else { MaterialMaps() };
+                let dmut material       = copy MetallicRoughnessMaterial(maps, s.material.config);
+                material:.attach(alias window, (alias images)?);
+                let id         = materials:.register(material.config, maps-> material.mapIndices);
+                let dmut range = pool:.alloc(vertices, indices);
+                parts ~= [copy FieldPart(alias material, id, alias range, s.geometry.lods.levels)];
+            }
+        }
+
+        alias parts
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          DISPOSING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Retire the fields and the shaders
+     * */
+    pub fn clear(mut self, dmut materials: &MaterialArray) {
+        if let Ok(dmut window) = alias self._window {
+            for dmut f in alias self._fields.values { f:.retire(alias window, &materials:.release); }
+            for _, dmut s in alias self._shaders { s:.retire(alias window); }
+            if let Ok(dmut f) = alias self._finder { f:.dispose(); }
+            if let Ok(dmut g) = alias self._geometry { window:.retire(alias g); }
+        }
+
+        self._fields:.clear();
+        self._shaders = copy [];
+        self._finder = none;
+        self._geometry = none;
+        self._shadow = none;
+        self._cameras = none;
+        self._camera = none;
+        self._deferred = none;
+        self._window = none;
+    }
+}
+
+@companion
+pub mod FieldScene {
+
+    /**
+     * The cascades the shadows sway in, those close to the eye: the ones of the others stay as they were drawn last
+     * */
+    pub def SWAYING_CASCADES = 2us;
+
+    /**
+     * @returns: the shader drawing the fields, those cut out by the alpha of their material or the others
+     * */
+    pub fn shaderOf(cut: bool)-> [c8] {
+        if cut { DefaultShaders::INSTANCES_CUT_3D } else { DefaultShaders::INSTANCES_3D }
+    }
+}
