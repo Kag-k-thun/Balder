@@ -335,7 +335,8 @@ Image "res:/images/logo.png";
   `::area`, `on-change` giving where it is from the top left corner. `setColor` and `setPoint` set the colour and the
   thumb, `setThumbColor` what fills it.
 - **A slider, a spin box and a progress bar show a value between `min` and `max`** (0 and 100 by default), a whole
-  number of `step` from `min` (any value without one, 1 for a spin box), the value given by any attribute order. A
+  number of `step` from `min` (any value without one, 1 for a spin box; `snaps: false` lets a spin box take any value,
+  its step only moving it), the value given by any attribute order. A
   slider drags its `::thumb` along its `::track`, the part under the value being its `::fill`; its style property
   `direction` lays it along a row (the lowest value on the left) or a column (the lowest value at the bottom). The wheel
   moves a slider by a step, a hundredth of the range without one, and a spin box only while it has the focus, the
@@ -1336,7 +1337,7 @@ The attributes of a type are set in the block of a node, `max-length: 64;`, its 
 
 ### `SpinBox`
 
-- **Attributes:** `tab-index`: an integer; `tooltip`: a string; `tooltip-shortcut`: a string; `value`: a number; `min`: a number; `max`: a number; `step`: a number; `decimals`: an integer of 0 or more; `prefix`: a string
+- **Attributes:** `tab-index`: an integer; `tooltip`: a string; `tooltip-shortcut`: a string; `value`: a number; `min`: a number; `max`: a number; `step`: a number; `snaps`: true or false; `decimals`: an integer of 0 or more; `prefix`: a string
 - **Default attribute:** `value`
 - **Children:** none
 - **Attributes of the children:** none
