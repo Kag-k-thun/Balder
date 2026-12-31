@@ -327,6 +327,10 @@ of the scene, as the cascades do, when the views or the instances changed. A cas
 not see drawing nothing; a view of the atlas lays out those it sees alone, 96 views times the casters of the scene being
 too many, so the subpass is recorded again when the tiles change and when a caster enters a view.
 
+A recording reads none of these draws again: the batch of a view (`InstanceBatch`) holds them, given once when the caster
+enters and updated as they change, so laying a cascade out only counts them (`layAll`, as for the instances the camera
+draws), and a view of the atlas keeps the layout of its last recording while it sees the same casters (`keep`).
+
 The composition looks a point up in the view seeing it, the face along the largest coordinate of the direction from a
 point light, moved along its normal (`Light::shadowNormalOffset`, 1.5 texels) and toward the light (`Light::shadowBias`,
 1 texel) by texels of the view at the depth of the point, the casters being drawn with a depth bias growing with their
