@@ -859,7 +859,8 @@ From the schemas, the scene files read and write the entries of a node (`NodeDes
 property of its kind, the default until it is given another one, `d.value("intensity")`, `d:.set("intensity",
 PropertyValue::number(2.0f))`), the inspector builds its rows, and `PropertyCommand` changes any property through a
 `PropertyEdit` (`balder::scene::edit`, the value before and after). A new node class declares its schema, and the
-scene files and the inspector take it with no other change but its kind (`description/kind.yr`). Two classes
+scene files and the inspector take it with no other change but its kind (`description/kind.yr`). `schemaOf` makes the
+schema of a kind once and gives the same one to every node: ask it, not `Light::schema()`, for each node. Two classes
 declaring a property of the same group and name share it (the radius of a body and of a character), the inspector
 showing it for nodes of both.
 
