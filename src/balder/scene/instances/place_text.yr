@@ -1,0 +1,167 @@
+in place_text;
+
+use balder::core::error;
+use balder::math::{bounds, quaternion, vector};
+use balder::scene::instances::instance_place;
+
+use std::{encoding, math};
+use std::algorithm::comparison;
+
+/**
+ * The version of the layout, the bytes before the instances and the bytes of each
+ * */
+def VERSION = 1u8;
+def HEADER  = 18us;
+def STRIDE  = 12us;
+
+/**
+ * The steps of the scales, the largest being 64, and the steps of the parts of the quaternions
+ * */
+def SCALE_STEPS = 1023.0f;
+def TURN_STEPS  = 127.0f;
+
+/**
+ * The most times a metre is halved for the step of the positions, a millimetre, and the steps along an axis
+ * */
+def MOST_HALVES = 10u32;
+def STEPS       = 65535.0f;
+
+/**
+ * Instances written as a text, kept in the property of a node by the scene files: 16 characters each
+ * @info: a position is rounded to a millimetre, more for instances spread over more than 64 metres (8 millimetres for 500), and
+ * reading then writing a text gives the same one as long as they do not spread farther
+ * */
+pub mod PlaceText {
+
+    /**
+     * @returns: the text of instances, empty for none
+     * */
+    pub fn write(places: [InstancePlace])-> [c8] {
+        if places.len == 0us { return ""; }
+
+        let mut box = Aabb();
+        for p in places { box = box.merged(Aabb(p.position, p.position)); }
+        let origin = [
+            cast!i32(math::floor(box.min.x)),
+            cast!i32(math::floor(box.min.y)),
+            cast!i32(math::floor(box.min.z)),
+        ];
+        let corner  = makeVec3(cast!f32(origin[0]), cast!f32(origin[1]), cast!f32(origin[2]));
+        let spread  = box.max - corner;
+        let longest = max(max(spread.x, spread.y), spread.z);
+
+        // the origin on a whole metre and the step a part of it by a power of two, for the same places to be found again
+        let mut halves = MOST_HALVES;
+        while halves > 0u32 && longest * stepsOf(halves) > STEPS { halves -= 1u32; }
+
+        let steps      = stepsOf(halves);
+        let dmut bytes = copy [0u8; HEADER + places.len * STRIDE];
+        bytes[0us] = VERSION;
+        bytes[1us] = cast!u8(halves);
+        for i in 0us .. 3us { put(alias bytes, 2us + i * 4us, cast!u32(origin[i]), 4us); }
+        put(alias bytes, 14us, cast!u32(places.len), 4us);
+        for i, p in places {
+            let at = HEADER + i * STRIDE, q = p.rotation.normalized();
+            put(alias bytes, at, rounded((p.position.x - corner.x) * steps, STEPS), 2us);
+            put(alias bytes, at + 2us, rounded((p.position.y - corner.y) * steps, STEPS), 2us);
+            put(alias bytes, at + 4us, rounded((p.position.z - corner.z) * steps, STEPS), 2us);
+            put(alias bytes, at + 6us, rounded(p.scale * SCALE_STEPS, STEPS), 2us);
+            for j, part in [q.x, q.y, q.z, q.w] {
+                put(alias bytes, at + 8us + j, rounded((part + 1.0f) * TURN_STEPS, 254.0f), 1us);
+            }
+        }
+
+        base64::encode(bytes)
+    }
+
+    /**
+     * @returns: the instances of a text
+     * @throws: BalderError when the text was not written by write
+     * */
+    pub fn read(text: [c8])-> [InstancePlace]
+        throws BalderError
+    {
+        if text.len == 0us { return []; }
+
+        let bytes = {
+            base64::decode(text)
+        } catch {
+            _ => { throw copy BalderError("The places of the instances are not a text in base64"); }
+        };
+
+        if bytes.len < HEADER || bytes[0us] != VERSION {
+            throw copy BalderError("The places of the instances are not of a known version");
+        }
+
+        let count = cast!usize(take(bytes, 14us, 4us));
+        if bytes.len != HEADER + count * STRIDE {
+            throw copy BalderError("The places of the instances are cut short");
+        }
+
+        let steps = stepsOf(cast!u32(bytes[1us]));
+        let corner = makeVec3(
+            cast!f32(cast!i32(take(bytes, 2us, 4us))),
+            cast!f32(cast!i32(take(bytes, 6us, 4us))),
+            cast!f32(cast!i32(take(bytes, 10us, 4us))),
+        );
+
+        let dmut places = copy [InstancePlace(); count];
+        for i in 0us .. count {
+            let at = HEADER + i * STRIDE;
+            places[i] = InstancePlace(
+                position-> corner
+                           + makeVec3(
+                                 cast!f32(take(bytes, at, 2us)),
+                                 cast!f32(take(bytes, at + 2us, 2us)),
+                                 cast!f32(take(bytes, at + 4us, 2us)),
+                             ) / steps,
+                scale-> cast!f32(take(bytes, at + 6us, 2us)) / SCALE_STEPS,
+                rotation-> Quaternion(
+                    x-> turnOf(bytes[at + 8us]),
+                    y-> turnOf(bytes[at + 9us]),
+                    z-> turnOf(bytes[at + 10us]),
+                    w-> turnOf(bytes[at + 11us]),
+                ).normalized(),
+            );
+        }
+
+        places
+    }
+}
+
+/**
+ * @returns: the steps of a metre halved a number of times
+ * */
+fn stepsOf(halves: u32)-> f32 {
+    cast!f32(1u32 << halves)
+}
+
+/**
+ * @returns: the part of a quaternion a byte holds
+ * */
+fn turnOf(byte: u8)-> f32 {
+    cast!f32(cast!u32(byte)) / TURN_STEPS - 1.0f
+}
+
+/**
+ * @returns: the closest whole number, from 0 to a most
+ * */
+fn rounded(x: f32, most: f32)-> u32 {
+    cast!u32(min(max(x + 0.5f, 0.0f), most))
+}
+
+/**
+ * Write the low bytes of a number, the lowest first
+ * */
+fn put(dmut bytes: [u8], at: usize, value: u32, count: usize) {
+    for i in 0us .. count { bytes[at + i] = cast!u8((value >> (cast!u32(i) * 8u32)) & 0xffu32); }
+}
+
+/**
+ * @returns: the number whose low bytes were written, the lowest first
+ * */
+fn take(bytes: [u8], at: usize, count: usize)-> u32 {
+    let mut value = 0u32;
+    for i in 0us .. count { value = value | (cast!u32(bytes[at + i]) << (cast!u32(i) * 8u32)); }
+    value
+}
