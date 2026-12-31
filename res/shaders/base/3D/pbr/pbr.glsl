@@ -1,7 +1,9 @@
 // The g-buffer of the metallic/roughness materials, compiled by pbr.frag, reading their maps in one array of textures, and
 // by pbr_bound.frag (BALDER_BOUND_MAPS), the maps bound one by one: on a device which cannot index such an array, and for the
 // materials made as graphs (BALDER_GRAPH, see SurfaceShader); and of the forward pass drawing the blended ones (BALDER_FORWARD,
-// compiled by pbr_forward.frag and pbr_bound_forward.frag), the same surface being lit there rather than written in the g-buffer
+// compiled by pbr_forward.frag and pbr_bound_forward.frag), the same surface being lit there rather than written in the g-buffer;
+// the materials cut out by the alpha of their base colour (BALDER_CUT, compiled by pbr_cut.frag) are those of the instances of
+// the fields only (see InstancedMesh3D), the others drawing no hole
 
 layout (location = 0) in vec3 inNormals;
 layout (location = 1) in vec2 inUV;
@@ -69,48 +71,11 @@ layout (set = 0, binding = 8) uniform sampler2D heightMap;
 layout (set = 2, binding = 0) uniform sampler2D images [4096];
 #endif
 
-// A metallic/roughness material (MaterialConfig), laid out as the composition reads it
-struct Material {
-    vec3 baseColor;
-    float metallic;
-    vec3 emissive;
-    float roughness;
-    float specular;
-    float occlusion;
+#include "material.glsl"
 
-    // How far the normal map bends the normals, scaling the slopes it gives them
-    float normalStrength;
-    float emissiveStrength;
-
-    // The tiling and the offset of the texture coordinates of the maps
-    vec2 tiling;
-    vec2 offset;
-
-    // What the material gives the parameters of its graph (see SurfaceParameter)
-    float parameters [16];
-
-    // The indices of the maps in the images of the scene, 0 for those the material has not and when they are bound
-    uint baseColorImage;
-    uint metallicRoughnessImage;
-    uint normalImage;
-    uint occlusionImage;
-    uint emissiveImage;
-    uint heightImage;
-
-    // How far under the surface the black of the height map is, in world units
-    float heightDepth;
-
-    // How much the surface hides what is behind it, from 0 to 1, how it is blended (see BlendMode), and the depth over which it
-    // fades in front of what is behind it, in world units, read by the forward pass
-    float opacity;
-    uint blend;
-    float softness;
-};
-
-// The materials of the scene, by the index the material word of an object holds
-layout (std430, set = 0, binding = 7) readonly buffer Materials {
-    Material materials [];
-};
+#ifdef BALDER_CUT
+#include "cut.glsl"
+#endif
 
 // The bits of the material word set when the object is outlined, and dimmed, the other bits holding its material
 const uint OBJECT_FLAGS = 0xC0000000u;
@@ -570,6 +535,20 @@ void main() {
     }
 
     Surface s = mappedSurface (mat, uv);
+
+#ifdef BALDER_CUT
+    if (mat.baseColorImage != 0u
+        && isHole (s.opacity, textureQueryLod (images [nonuniformEXT (mat.baseColorImage)], uv).x)) {
+        discard;
+    }
+
+    // both faces are drawn, each lit on its own side, but for the normals that are not those of the face: a blade of grass lit as the
+    // ground it stands on is the same from both sides
+    vec3 face = normalize (cross (dFdx (inFromEye), dFdy (inFromEye)));
+    if (!gl_FrontFacing && abs (dot (face, s.normal)) > 0.6) {
+        s.normal = -s.normal;
+    }
+#endif
 
 #ifdef BALDER_GRAPH
     applyGraph (mat, uv, s);
