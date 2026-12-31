@@ -670,7 +670,7 @@ played, back once it is stopped.
     files renamed follow them, the status bar telling the files still naming their old path), *Duplicate* (Ctrl+D,
     beside it, `crate_2.obj`), *Delete* (Delete: once confirmed, moved to the trash of the desktop, as Godot does, the
     question telling the scene files, the material files and the data assets naming them), *New folder* (in the folder
-    right clicked, named in place), *New data asset* (of a class of the game, there too), *Copy the path* (`res:/…`) and *Show in the file manager* (selected in its folder). The button
+    right clicked, named in place), *New data asset* (of a class of the game, there too), *Copy the path* (`res:/…`), *Open in VS Code* and *Show in the file manager* (selected in its folder). The button
     beside the filter creates a folder too. The convex hulls of a model are shown by its mesh node (see below), not by
     its file.
 - **Inspector**: a head telling the node selected last, its icon beside its name, edited in place (applied when
@@ -869,6 +869,15 @@ The value of a list or of a structure holds others (`PropertyValue.items`), each
 first field of the third element (`PropertyValue::at`, `replacing`). The tab of an actor adds the address to the key of the
 row (`Attack/combo|2|0`) and gives the whole value to one `PropertyCommand`, an edit of an element being undone as any
 other. Its rows are built again when the library of the game loads, with the properties of its actor classes.
+
+## The files in VS Code
+
+*VS Code*, after the tabs, opens the file behind the tab shown (`CodeMenu`): the scene, the blueprint, the material, the data
+asset, the interface or the events of the clips; for the tab of an actor, the source of its class, at the line of its
+`#[actor]`, looked for in `src/` of the project then of its plugins. *Open the class in VS Code*, in the tab of an actor and in
+the inspector of one, does the same for a class. The file is a tab of the VS Code window which has the folder of the project
+opened; a window is opened on that folder when there is none. What is opened is the file: changes not saved yet are not in it,
+which the status bar tells. It needs the command `code`.
 
 ## Scene files
 
