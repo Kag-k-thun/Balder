@@ -37,6 +37,18 @@ The events of the clips of a file are saved next to it (`ClipEvents`, `walk.glb`
 with the clips (`Assets::clips`), and shipped with them by the export; a file that cannot be read is logged, the clips having
 no events.
 
+The shapes of a glTF (its morph targets, the shape keys of Blender) are read with their names (`mesh.extras.targetNames`) and their
+weights at rest, the shapes of one name in several meshes of the file being one: the jaw moves the skin and the teeth. A
+clip weighs them by its own tracks, blended between the clips, the layers and the states of a machine as the joints are, and the
+code holds some over the clips; *Shapes held* does it in the inspector, and in the scene file. `./face` shows a face of fifty-two.
+
+```
+let dmut face = copy MeshInstance3D::fromFile("face", alias level, "res:/models/face/Face.gltf");
+face:.play("Talk");
+face:.holdShape("browInnerUp", 0.8f);   // whatever the clip says of it
+face:.releaseShape("browInnerUp");      // the clip again
+```
+
 ## Materials
 
 A `MaterialAsset` is the factors and the maps of a surface (a `MaterialConfig` and a `MaterialMaps`), named by its path:
@@ -101,7 +113,7 @@ the plane, and wraps the sphere once.
 
 A material blended is drawn after the opaque ones, from the farthest mesh to the closest (see *The blended materials* in
 `doc/render-graph.md`; `./glass` shows some). A glTF material of the `alphaMode` `BLEND` is blended, with the alpha of its base
-colour for opacity, and so is a material of an OBJ file less than opaque.
+colour for opacity and no `softness`, brows or a decal lying on a surface, and so is a material of an OBJ file less than opaque.
 
 The height map gives a surface a depth without a triangle more (see *The heights of the materials* in
 `doc/render-graph.md`): red, its white is the surface of the mesh and its black `height-depth` under it. glTF has no such
