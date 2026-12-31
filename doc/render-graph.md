@@ -177,6 +177,7 @@ flowchart LR
 | `gbuffer_*` (7 images: normals, base colour and occlusion, materials, metalness and roughness, emissive colour, velocity, depth) | transient | both g-buffers | the pyramid (depth), the ambient occlusion (depth and normals), the composition (positions rebuilt from the depth, the texels of the maps multiplying the factors of the materials, all but the velocity), the post effects reading them (the anti-aliasing: depth and velocity) |
 | `shadow_atlas` | persistent (depth), transient on a device that cannot keep its views (see The views kept) | the shadow map | the composition (optional) |
 | `local_shadow_atlas` | as `shadow_atlas` (`atlas` texels on a side, depth) | the views of the point and spot lights, each in its tile | the composition (optional) |
+| `shadow_atlas_still`, `local_shadow_atlas_still` | persistent, as the atlas they are named after, when its views are kept | the casters staying still, in the same tiles (see The casters staying still) | the shadow map they are named after (its tiles copied) |
 | `occlusion_coarse` | transient (`R32_SFLOAT`, storage, 4 times smaller than the g-buffer) | the coarse depth of the ambient occlusion | the horizons |
 | `occlusion_noisy`, `occlusion_rows`, `occlusion_out` | transient (`R16G16_SFLOAT`, storage, `occlusionScale` times the size of the g-buffer) | the horizons of the ambient occlusion, its blur along the rows, its blur along the columns | the blur along the rows, the blur along the columns, the composition (optional) |
 | `radiance` | transient (`R16G16B16A16_SFLOAT`, storage) | the composition (the light the camera sees, linear and unbounded) | the first pass of the post-process chain |
@@ -372,6 +373,24 @@ buffer (`KeptViews`), written for each frame at its submission, telling the GPU 
   (`VulkanDevice::isOneQueue`). A new atlas is drawn whole (`drawIn`).
 - **Without them.** On a device without the extension (`VulkanDevice::isConditional`), or with two queues, the atlases are
   transient and every view is drawn at each frame.
+
+### The casters staying still
+
+A guard walking under a lamp changes the views of the lamp at each frame, but not the walls they see. The casters staying still
+are drawn in an atlas of their own (`StillShadow`), a subpass of the same views before the one of the shadow map. A view of the
+shadow map drawn again copies its tile from there (`shadow/copy.frag`, over all the tile held, so it needs no clear), then draws
+the casters moving over it.
+
+- **Which casters.** `VisibilityScene` holds those moving: an instance that moved, or whose vertices moved, leaves the casters
+  staying still at once and joins them again after `STILL_TICKS` ticks without a move (`settle`). A map and the one of its still
+  casters are two `ShadowMap`s of the same views, each caster being in one of them (`ShaderGroup::cullShadows`).
+- **What changes a still view.** Its projection or its tile, and what happens to a still caster it sees: one leaving, joining,
+  entering the scene or changing its level of detail (`VisibilityScene::stillsSince`). The view of the shadow map is drawn
+  again with it.
+- **The cascades** past the first one keep their projection at their turn while it still sees their slice and the casters in
+  front of it (`Cascade::standsFor`): only what moves in them is drawn again.
+- **Its cost** is one more depth image per shadow map, as large as its atlas (64 MiB for 4096 texels on a side in 32 bits), and
+  the copy of the tiles drawn again. It exists when the views are kept only.
 
 ## The poses of the skinned meshes
 
