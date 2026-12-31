@@ -261,8 +261,8 @@ A `ParticleSystem3D` plays a `ParticleEffect` (see `doc/assets.md`). The CPU dec
   allocated nor sorted. The ring is moved in place, a barrier at the start of the pass keeping it from the frame before.
 - **Moving them.** `move_particles` (`particles/simulate.comp`) runs in the deferred subpass once the g-buffer is drawn. The births of a
   step are spread over it and over the way the node went, so a torch carried fast leaves a whole trail. A particle that
-  collides is tested against the depth of the g-buffer, and bounces along its normals: it hits what the camera sees, and goes
-  through what it does not.
+  collides is tested against the depth of the g-buffer, and bounces along its normals, its spin slowed as its way along the
+  surface is: it hits what the camera sees, and goes through what it does not.
 - **Drawing them.** The images are quads the vertex shader makes out of the ring, no vertex buffer being bound, drawn in the
   forward pass, a system being sorted among the blended materials as one of them; its own particles are not sorted among themselves.
   The meshes are opaque instances drawn in the g-buffer by `particle_gbuffer`, with the fragment shader of the materials. They need the
@@ -432,8 +432,9 @@ buffer (`KeptViews`), written for each frame at its submission, telling the GPU 
   it (`VisibilityScene::touchedSince`), or the vertices of a node moving in it (`VisibilityScene::posedSince`). A node set
   where it already is does not move. When too many nodes moved to be known, every view is drawn.
 - **The cascades.** The first one follows the camera at each tick. The others see a tenth more than their slice of the view
-  and are fitted again in turn, one at each tick (1, 2, 1, 3), or at once when their slice leaves what they see: what moves
-  far from the camera has a shadow up to four ticks late.
+  and are fitted again in turn, one at each tick (1, 2, 1, 3), or at once when their slice leaves what they see
+  (`drawnCascades`). What moves is drawn again in all of them at each tick: a shadow some ticks late would fall on what cast it,
+  darkening something fast going away from the light.
 - **The atlases** are persistent images used by two subpasses (`ImageDesc.acrossSubpasses`): the frames are ordered by
   barriers, no semaphore being between two frames, so the draws and the dispatches must go to one queue
   (`VulkanDevice::isOneQueue`). A new atlas is drawn whole (`drawIn`).
