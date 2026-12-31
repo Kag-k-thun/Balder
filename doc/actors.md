@@ -176,6 +176,7 @@ The field is mutable, private ones included, of one of the types of the properti
 | `degrees` | `false` | an angle in radians, given in degrees by the scene files and the inspector |
 | `clip` | none | a `[c8]` naming a clip of a mesh, the property of the actor giving that mesh (see *Clips*): a dropdown of its clips |
 | `instance` | `false` | meant to differ from an instance of a prefab to another: shown by the inspector for an instance (see `doc/assets.md`) |
+| `hidden` | `false` | written by the scene files and shown by no row of the inspector: what is painted in the viewport (see *What is painted*) |
 | `set` | none | a method `(mut self, T)` giving the value instead of the field being written |
 
 The default of a property is the value of the field in a node just built. The members of an enum are named in kebab
@@ -778,6 +779,33 @@ the scene changes and before the game ends. `saveSlots()` lists the saves with t
 
 Another run (`startRun`) forgets the state of the scenes and the values of the game: a new game starts with one. A save made
 before an update gives back what the scenes still have; one made by a later version of the engine is refused.
+
+## What is painted
+
+An actor painted over the surfaces of the scene (grass, stones, decals) is a `PaintedNode3D`: selected, it gives the editor its
+*Paint* tool (see `doc/editor.md`). It tells the property holding what is painted, a text of any form, and receives the strokes:
+
+```
+#[actor ("moss", category-> "Gameplay")]
+pub class Moss over PaintedNode3D {
+
+    #[export (hidden-> true)]
+    pub let mut places: [c8] = "";
+
+    pub over paintedProperty (self)-> [c8] { "places" }
+
+    pub over beginStroke (mut self) { … }
+    pub over paint (mut self, hit: SurfaceHit, brush: Brush) { … }   // where the brush is, once per place it goes through
+    pub over endStroke (mut self) { … }                              // the property is written here
+}
+```
+
+What `paint` changes is shown at once, by the actor itself; the property is read before the stroke and after `endStroke`, the
+two being one change of the history. `paintRefusal` tells why nothing can be painted (*choose a plant first*), in the status bar.
+
+`Scene::surfaceUnder (ray)` gives the surface a ray hits first, its point and the way it faces, by the triangles drawn: it needs no
+body, unlike `raycast`. Thousands of instances of a mesh are one `InstancedMesh3D` (see `doc/render-graph.md`) rather than a
+node each, and `PlaceText` writes their places as a text.
 
 ## Random choices
 
