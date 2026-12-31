@@ -1,0 +1,137 @@
+#version 450 core
+
+// Finds the instances of a field a view sees: the camera, by level of detail, or a cascade of the shadow map. A workgroup goes
+// through a chunk of them, the chunks the view may see being listed by the CPU, and adds those seen to the commands drawing them
+
+#define INSTANCES_SET 0
+#define VISIBLE_ACCESS writeonly
+#include "instances.glsl"
+
+layout (local_size_x = 64) in;
+
+// The chunks each view may see, those of a view following those of the one before
+layout (std430, set = 0, binding = 3) readonly buffer Chunks {
+    uint chunks [];
+};
+
+// A VkDrawIndexedIndirectCommand
+struct Command {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+// A command by part of the mesh, for each level seen by the camera then for each cascade, told by the CPU with no instance
+layout (std430, set = 0, binding = 4) buffer Commands {
+    Command commands [];
+};
+
+layout (push_constant) uniform Seen {
+    // The view: 0 for the camera, then the cascades
+    uint view;
+} seen;
+
+const uint CHUNK = 64u;
+
+// The part of the distance an instance ends at it fades over
+const float FADE = 0.15;
+
+// The instances found by the group for each level, and the place of the first of them among those seen
+shared uint found [LEVELS];
+shared uint first [LEVELS];
+
+/**
+ * @returns: true iff the view sees an instance
+ * @params:
+ *    - level: set to its level of detail, 0 in a cascade, which draws them all at the same one
+ *    - fade: set to its fade, 0 for an instance drawn whole
+ */
+bool isSeen (uint index, out uint level, out uint fade) {
+    level = 0u;
+    fade = 0u;
+
+    Place p = places [index];
+    float scale = p.scale * field.eye.w;
+    if (scale <= 0.0) {
+        return false;
+    }
+
+    vec3 centre = (field.world * vec4 (p.position + turned (p.turn, field.sphere.xyz) * p.scale, 1.0)).xyz;
+    float radius = (field.sphere.w + field.detail.z * field.detail.w) * scale;
+    for (uint i = 0u; i < 6u; i++) {
+        vec4 plane = field.planes [seen.view * 6u + i];
+        if (dot (plane.xyz, centre) + plane.w < -radius) {
+            return false;
+        }
+    }
+
+    float far = distance (field.eye.xyz, (field.world * vec4 (p.position, 1.0)).xyz);
+    float end = field.reach.y * (1.0 - field.reach.z * (1.0 - valueOf (index)));
+    float begin = field.reach.x;
+    if (seen.view != 0u) {
+        float most = end > 0.0 ? min (end, field.reach.w) : field.reach.w;
+        return far >= begin * (1.0 - FADE * 0.5) && far < most;
+    }
+
+    if (end > 0.0) {
+        float left = (end - far) / (end * FADE);
+        if (left <= 0.0) {
+            return false;
+        }
+
+        fade = left >= 1.0 ? 0u : max (uint (left * float (FADE_STEPS)), 1u);
+    }
+
+    // the pixels the field ending here gives up, and no other
+    if (begin > 0.0 && far < begin) {
+        float left = (begin - far) / (begin * FADE);
+        if (left >= 1.0) {
+            return false;
+        }
+
+        fade = COMPLEMENT | min (max (uint (left * float (FADE_STEPS)), 1u), FADE_STEPS - 1u);
+    }
+
+    float pixels = field.detail.x * scale / max (far - radius, 1e-2);
+    while (level + 1u < field.counts.w && field.errors [level] * pixels <= field.detail.y) {
+        level += 1u;
+    }
+
+    return true;
+}
+
+void main () {
+    if (gl_LocalInvocationIndex < LEVELS) {
+        found [gl_LocalInvocationIndex] = 0u;
+    }
+
+    barrier ();
+
+    uint index = chunks [seen.view * field.counts.y + gl_WorkGroupID.x] * CHUNK + gl_LocalInvocationIndex;
+    uint level = 0u, fade = 0u, slot = 0u;
+    bool drawn = index < field.counts.x && isSeen (index, level, fade);
+    if (drawn) {
+        slot = atomicAdd (found [level], 1u);
+    }
+
+    barrier ();
+
+    // the parts of the mesh are drawn for the same instances
+    uint list = seen.view == 0u ? gl_LocalInvocationIndex : LEVELS + seen.view - 1u;
+    if (gl_LocalInvocationIndex < LEVELS && found [gl_LocalInvocationIndex] != 0u) {
+        uint count = found [gl_LocalInvocationIndex];
+        first [gl_LocalInvocationIndex] = atomicAdd (commands [list * field.counts.z].instanceCount, count);
+        for (uint part = 1u; part < field.counts.z; part++) {
+            atomicAdd (commands [list * field.counts.z + part].instanceCount, count);
+        }
+    }
+
+    barrier ();
+
+    if (drawn) {
+        uint into = seen.view == 0u ? level : LEVELS + seen.view - 1u;
+        visible [into * field.counts.x + first [level] + slot] = index | (fade << FADE_SHIFT);
+    }
+}

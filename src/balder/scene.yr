@@ -7,6 +7,7 @@ pub mod ::debug;
 pub mod ::edit;
 pub mod ::editable;
 pub mod ::gizmo;
+pub mod ::instances;
 pub mod ::logic;
 pub mod ::navigation;
 pub mod ::node;
@@ -28,6 +29,8 @@ use balder::core::shader::{desc_set, texture};
 use balder::core::shader::buffers::ubo;
 use balder::math::{bounds, matrix, quaternion, rigid_transform, vector};
 use balder::scene::{debug, physics, screens};
+use balder::scene::asset::mesh_asset;
+use balder::scene::instances::{field_view, instance_look, place_chunks};
 use balder::scene::logic::scene_logic;
 use balder::scene::navigation::nav_graph;
 use balder::scene::node;
@@ -41,7 +44,9 @@ use balder::scene::utils::local_shadow::stats;
 use balder::scene::utils::post::_;
 use balder::scene::utils::post::tonemap::operator;
 
-use ::std::time;
+use ::std::{math, time};
+
+use ::vulkan::core;
 
 /**
  * The names of the subpasses, the passes and the resources of a scene in the render graph of its window, suffixed by the
@@ -71,6 +76,10 @@ def SKINNED          = "skinned";
 def PARTICLES        = "particles";
 def MOVE_PARTICLES   = "move_particles";
 def PARTICLE_GBUFFER = "particle_gbuffer";
+def FIELDS           = "fields";
+def SHADOW_FIELDS    = "shadow_fields";
+def FIND_FIELDS      = "find_fields";
+def FIELD_GBUFFER    = "field_gbuffer";
 
 /**
  * The effect of the post-process chain drawing the debug segments of a scene, and the layer of its segments the debug
@@ -109,6 +118,9 @@ pub class Scene {
 
     // The seconds the scene was ticked for, those it was held or waited for a screen left out, as its materials read them
     let mut _time: f64 = 0.0;
+
+    // The wind the instances of the fields sway in, in metres a second
+    let mut _wind: vec3 = vec3();
 
     // The slot emitter, used to trigger signals from scene events
     let dmut _box: &SlotEmitter = copy SlotEmitter();
@@ -440,7 +452,7 @@ pub class Scene {
         throws BalderError
     {
         let dmut pipeline = self._window:.getVulkanPipeline();
-        for b in copy [DRAWS, LATE_DRAWS, CULL_STATE, HZB, SKINNED, PARTICLES] {
+        for b in copy [DRAWS, LATE_DRAWS, CULL_STATE, HZB, SKINNED, PARTICLES, FIELDS, SHADOW_FIELDS] {
             pipeline:.importBuffer(self.named(b));
         }
 
@@ -515,6 +527,26 @@ pub class Scene {
                        self.skinnedUse(),
                    ] ~ attachments,
             recording-> (&self:.recordLateGbuffer)?,
+        ));
+
+        // the instances of the fields the camera sees, found then drawn in the g-buffer: both passes are enabled while the scene
+        // has a field
+        pipeline:.declarePass(GraphPass(
+            name-> self.named(FIND_FIELDS),
+            submission-> deferred,
+            kind-> PassKind::COMPUTE,
+            uses-> copy [ResourceUse(resource-> self.named(FIELDS), usage-> Usage::STORAGE_WRITE)],
+            recording-> (&self:.recordFieldSearch)?,
+        ));
+
+        pipeline:.declarePass(GraphPass(
+            name-> self.named(FIELD_GBUFFER),
+            submission-> deferred,
+            uses-> copy [
+                       ResourceUse(resource-> self.named(FIELDS), usage-> Usage::INDIRECT, optional-> true),
+                       ResourceUse(resource-> self.named(FIELDS), usage-> Usage::VERTEX_READ, optional-> true),
+                   ] ~ attachments,
+            recording-> (&self:.recordFieldGbuffer)?,
         ));
 
         // the particles are moved once the g-buffer they hit is drawn, those that are meshes then drawn in it: both passes are
@@ -613,6 +645,7 @@ pub class Scene {
 
         self:.enableSkin();
         self:.enableParticles();
+        self:.enableFields();
         self._isBlended = false;
         self._window:.getVulkanPipeline():.enablePass(self.named(FORWARD), false);
         self:.enableForward();
@@ -646,6 +679,21 @@ pub class Scene {
         let dmut pipeline = self._window:.getVulkanPipeline();
         pipeline:.enablePass(self.named(MOVE_PARTICLES), moved);
         pipeline:.enablePass(self.named(PARTICLE_GBUFFER), meshes);
+    }
+
+    /**
+     * Enable the passes finding and drawing the instances of the fields while the scene has one, and the one finding those the
+     * cascades of the shadow map see while one casts shadows
+     * */
+    fn enableFields(mut self) {
+        let (drawn, shadowed) = atomic self {
+            (self._shaderToNode.fields.hasFields, self._shaderToNode.fields.hasCasters)
+        };
+
+        let dmut pipeline = self._window:.getVulkanPipeline();
+        pipeline:.enablePass(self.named(FIND_FIELDS), drawn);
+        pipeline:.enablePass(self.named(FIELD_GBUFFER), drawn);
+        if self._shadow.isCasting { pipeline:.enablePass(self.named(SHADOW_FIELDS), shadowed); }
     }
 
     /**
@@ -1432,6 +1480,7 @@ pub class Scene {
         self._shaderToNode:.getMotion():.advanceFrame();
         atomic self {
             self._shaderToNode.particles:.writeFrame();
+            self._shaderToNode.fields:.writeFrame();
             if let Ok(dmut k) = alias self._shadow.kept { k:.advanceFrame(); }
             if let Ok(dmut s) = alias self._shadow.still { s.kept:.advanceFrame(); }
             if let Ok(dmut k) = alias self._localShadow.kept { k:.advanceFrame(); }
@@ -1643,6 +1692,157 @@ pub class Scene {
             atomic self { self._shaderToNode:.drawParticles(frame, cmd); }
         } catch {
             err => { log::error #("Scene", "Failed to draw the meshes of the particles", err); }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          FIELDS          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Give its place in the scene to the field of instances of a node, in place of the one it had
+     * @info: under the lock of the frames: a field entering between the writing of what a frame reads and its recording would be
+     * drawn with commands never written
+     * @params:
+     *    - owner: the uniq id of the node
+     *    - mesh: the mesh of the instances
+     *    - chunks: the instances
+     *    - look: how they are seen
+     *    - world: where the node is
+     * @throws: BalderError when the device cannot draw it, or the mesh cannot be read
+     * */
+    pub fn registerField(
+        mut self,
+        owner: usize,
+        mesh: &MeshAsset,
+        chunks: &PlaceChunks,
+        look: InstanceLook,
+        world: mat4,
+    )
+        throws BalderError
+    {
+        self._window:.lockFrame();
+        {
+            atomic self { self._shaderToNode:.registerField(owner, mesh, chunks, look, world); }
+        } exit {
+            self:.enableFields();
+            self._window:.redrawPipeline();
+            self._window:.unlockFrame();
+        }
+    }
+
+    /**
+     * Put the field of instances of a node where the node is
+     * */
+    pub fn placeField(mut self, owner: usize, world: mat4) {
+        atomic self { self._shaderToNode.fields:.place(owner, world); }
+        self._window:.requestFrame();
+    }
+
+    /**
+     * Take the field of instances of a node out of the scene
+     * */
+    pub fn releaseField(mut self, owner: usize) {
+        self._window:.lockFrame();
+        atomic self { self._shaderToNode:.releaseField(owner); }
+        self:.enableFields();
+        self._window:.redrawPipeline();
+        self._window:.unlockFrame();
+    }
+
+    /**
+     * @returns: how many instances the fields of the scene hold, and how many the GPU goes through for the camera
+     * */
+    @field
+    pub fn instanceCounts(mut self)-> (usize, usize) {
+        atomic self { self._shaderToNode.fields.counts }
+    }
+
+    /**
+     * @returns: the wind the instances of the fields sway in, its direction and its speed, in metres a second
+     * */
+    @field
+    pub fn wind(self)-> vec3 {
+        self._wind
+    }
+
+    /**
+     * Change the wind the instances of the fields sway in (see InstanceLook.sway), none for a wind of no speed
+     * */
+    @field
+    pub fn wind(mut self, wind: vec3) {
+        atomic self { self._wind = wind; }
+        self._window:.requestFrame();
+    }
+
+    /**
+     * Find what the camera and the cascades of the shadow map may see of the fields, a frame being drawn while the wind moves one
+     * @params:
+     *    - cascades: what each cascade sees
+     *    - texels: the size of a texel of each, in metres
+     * */
+    fn cullFields(mut self, cascades: [Frustum], texels: [f32]) {
+        let moves = atomic self {
+            if let Ok(cam) = self._tree.camera {
+                let dmut fields = alias self._shaderToNode.fields;
+                if fields.hasFields {
+                    fields:.cull(FieldView(
+                        eye-> cam.eye,
+                        frustum-> Frustum(cam.viewProj),
+                        pixels-> math::abs(cam.proj.b2) * cast!f32(self._height) / 2.0f,
+                        threshold-> self._lodThreshold,
+                        cascades-> cascades,
+                        texels-> texels,
+                        wind-> self._wind,
+                        seconds-> cast!f32(self._time),
+                    ))
+                } else { false }
+            } else { false }
+        };
+
+        if moves && !self._held { self._window:.requestFrame(); }
+    }
+
+    /**
+     * Record the pass finding the instances the camera sees
+     * */
+    fn recordFieldSearch(mut self) {
+        let dmut subpass = alias self._deferred.subpass;
+        self:.recordFind(subpass.getCurrentFrame(), subpass.getDrawingCommandBuffer(), shadow-> false);
+    }
+
+    /**
+     * Record the pass finding the instances the cascades of the shadow map see
+     * */
+    fn recordShadowFieldSearch(mut self) {
+        let dmut subpass = alias self._shadow.subpass;
+        self:.recordFind(subpass.getCurrentFrame(), subpass.getDrawingCommandBuffer(), shadow-> true);
+    }
+
+    fn recordFind(mut self, frame: u32, cmd: VkCommandBuffer, shadow: bool) {
+        {
+            atomic self { self._shaderToNode.fields:.recordFind(frame, cmd, shadow); }
+        } catch {
+            err => { log::error #("Scene", "Failed to record the search of the instances", err); }
+        }
+    }
+
+    /**
+     * Record the draws of the instances of the fields in the g-buffer
+     * */
+    fn recordFieldGbuffer(mut self) {
+        if !self._tree.camera.hasValue { return; }
+
+        let dmut subpass = alias self._deferred.subpass;
+        let frame = subpass.getCurrentFrame(), cmd = subpass.getDrawingCommandBuffer();
+        {
+            atomic self { self._shaderToNode:.drawFields(frame, cmd); }
+        } catch {
+            err => { log::error #("Scene", "Failed to draw the instances of the fields", err); }
         }
     }
 
@@ -2735,7 +2935,12 @@ pub class Scene {
                 );
             }
 
-            let mut uses = copy [ResourceUse(resource-> atlas, usage-> Usage::DEPTH_ATTACHMENT), self.skinnedUse()];
+            let mut uses = copy [
+                ResourceUse(resource-> atlas, usage-> Usage::DEPTH_ATTACHMENT),
+                self.skinnedUse(),
+                ResourceUse(resource-> self.named(SHADOW_FIELDS), usage-> Usage::INDIRECT, optional-> true),
+                ResourceUse(resource-> self.named(SHADOW_FIELDS), usage-> Usage::VERTEX_READ, optional-> true),
+            ];
             if let Ok(dmut s) = alias self._shadow.still {
                 s.subpass:.onPrepare():.connect(&self:.onStillCascadesPrepare);
                 uses ~= [
@@ -2748,6 +2953,21 @@ pub class Scene {
                     ),
                 ];
             }
+
+            self._window
+                :.getVulkanPipeline()
+                :.declarePass(
+                    GraphPass(
+                        name-> self.named(SHADOW_FIELDS),
+                        submission-> sname,
+                        kind-> PassKind::COMPUTE,
+                        uses-> copy [
+                            ResourceUse(resource-> self.named(SHADOW_FIELDS), usage-> Usage::STORAGE_WRITE),
+                        ],
+                        recording-> (&self:.recordShadowFieldSearch)?,
+                    ),
+                    before-> self.named(FORWARD),
+                );
 
             self._window
                 :.getVulkanPipeline()
@@ -2772,6 +2992,7 @@ pub class Scene {
             }
         }
 
+        self:.enableFields();
         self._window:.redrawPipeline();
     }
 
@@ -3396,6 +3617,7 @@ pub class Scene {
      * cascades or the instances changed, recording the commands again when the device draws without multi-draw
      * */
     fn updateCascades(mut self) {
+        let mut seen: [Frustum] = [], mut texels: [f32] = [];
         let changed = atomic self {
             if !self._shadow.isCasting {
                 false
@@ -3405,7 +3627,13 @@ pub class Scene {
                 if let Ok(dmut k) = alias self._shadow.kept {
                     let changed = self._shaderToNode:.changedViews(ShadowMap::CASCADES, volumes);
                     self:.drawAgain(alias k, changed);
+
+                    let winds = self._wind.length() > 1.0e-3f && !self._held;
+                    self:.drawAgain(alias k, self._shaderToNode.fields:.changedCascades(volumes.len, winds));
                 }
+
+                seen = copy [v.frustum for v in volumes];
+                texels = self._shadow.texels;
 
                 let threshold = self._shadow.casterThreshold();
                 let still = if let Ok(dmut s) = alias self._shadow.still {
@@ -3418,6 +3646,7 @@ pub class Scene {
             } else { false }
         };
 
+        self:.cullFields(seen, texels);
         if changed {
             self._window:.redrawPipeline();
         }
@@ -3533,7 +3762,7 @@ pub class Scene {
 
         if self._width != 0u32 && self._height != 0u32 {
             let dmut pipeline = self._window:.getVulkanPipeline();
-            for b in copy [DRAWS, LATE_DRAWS, CULL_STATE, HZB, SKINNED, PARTICLES] {
+            for b in copy [DRAWS, LATE_DRAWS, CULL_STATE, HZB, SKINNED, PARTICLES, FIELDS, SHADOW_FIELDS] {
                 pipeline:.removeResource(self.named(b));
             }
         }

@@ -130,8 +130,8 @@ cd tools && gyllir build
 ## The graph of a scene
 
 With shadows, the culling on the GPU (the default when the device allows it), the occlusion culling and the ambient
-occlusion (`./demo --shadows --occlusion --ambient-occlusion`), a material blended for the forward pass (`./glass`), shapes (`./face`), and
-particles (`./particles`):
+occlusion (`./demo --shadows --occlusion --ambient-occlusion`), a material blended for the forward pass (`./glass`), shapes (`./face`), particles
+(`./particles`), and instances without a node (`./meadow`):
 
 ```mermaid
 flowchart LR
@@ -140,10 +140,10 @@ flowchart LR
         skin_pass[skin]
     end
     subgraph deferred
-        cull --> gbuffer --> pyramid --> late_cull --> late_gbuffer --> move_particles --> particle_gbuffer
+        cull --> gbuffer --> pyramid --> late_cull --> late_gbuffer --> find_fields --> field_gbuffer --> move_particles --> particle_gbuffer
     end
     subgraph shadow
-        shadow_map[shadow]
+        shadow_fields --> shadow_map[shadow]
     end
     subgraph local_shadow
         local_shadow_map[local_shadow]
@@ -191,6 +191,7 @@ flowchart LR
 | `occlusion_noisy`, `occlusion_rows`, `occlusion_out` | transient (`R16G16_SFLOAT`, storage, `occlusionScale` times the size of the g-buffer) | the horizons of the ambient occlusion, its blur along the rows, its blur along the columns | the blur along the rows, the blur along the columns, the composition (optional) |
 | `blended` | transient (`R16G16B16A16_SFLOAT`, a colour attachment) | the forward pass, while a material of the scene is blended | the composition (optional) |
 | `particles` | imported buffer (the particles of the systems, on the device only) | the pass moving them, while the scene has a system | the g-buffer of the particles that are meshes, the forward pass (vertices, optional) |
+| `fields`, `shadow_fields` | imported buffers (the instances found and the commands drawing them) | the pass finding the instances the camera sees, the one finding those the cascades do, while the scene has a field | the g-buffer of the fields, the shadow map (indirect, vertices, optional) |
 | `radiance` | transient (`R16G16B16A16_SFLOAT`, storage) | the composition (the light the camera sees, linear and unbounded) | the first pass of the post-process chain |
 | `post_<effect>_out` | transient (`R16G16B16A16_SFLOAT` before the tone mapping, `R8G8B8A8_UNORM` after it, storage) | the last pass of an effect of the post-process chain, but the last effect | the first pass of the next effect |
 | `post_taa_resolved` | transient (`R16G16B16A16_SFLOAT`, storage) | the resolve of the anti-aliasing (the frame blended with the history) | the copy into the history, the sharpening |
@@ -250,6 +251,34 @@ is drawn by a pass of its own, `forward`, a subpass between the g-buffer and the
 What it does not do: a blended surface casts no shadow; the ambient occlusion does not darken it; the triangles of one mesh are
 not sorted, nor two meshes going through each other; its back faces are not drawn; what is behind it is not bent
 (no refraction); the outline of the editor does not surround it.
+
+## The instances without a node
+
+An `InstancedMesh3D` holds thousands of instances of one mesh (grass, trees, stones), a place of 32 bytes for each
+(`InstancePlace`) rather than a node: nothing on the CPU goes through them one by one once they are given. The scene holds
+these fields in a `FieldScene`, each a `FieldDraws`.
+
+- **The chunks.** `PlaceChunks` orders the places along a Morton curve and cuts them in chunks of 64, each with its box. At
+  each tick the CPU finds the chunks the camera and each cascade may see (their box, the distance), and that is all it does.
+- **Finding the instances.** `find_fields` (`instances/scatter.comp`, a group for each chunk) goes through the instances of these chunks:
+  those in the view and within their distance, thinned out by a value of their own, are added to the commands of their level of
+  detail, chosen by its error on screen as the other meshes do. `shadow_fields` does the same for the cascades, in the subpass of the shadow map, one
+  level for each, the coarsest whose error is under a texel.
+- **Drawing them.** `field_gbuffer` draws each level of each part of the mesh by one indirect command, with the fragment shader
+  of the materials: they need the array of textures, and are not drawn on a device without it, which is told. The instances found
+  are not culled by the depth pyramid.
+- **Distances** (`InstanceLook`). They fade out before `distance` by the pattern of the cross-fades of the levels. A field whose `from` is the `distance` of
+  another takes its place there, a stand-in of a few triangles for instance, its pixels being those the other gives up.
+- **Holes.** With `cutout`, the texels whose alpha is under it are left out in the g-buffer and in the shadows, and both faces are
+  drawn (`instances_cut.toml`): leaves on cards. The other materials of the scene have no hole.
+- **The wind** (`Scene.wind`, `InstanceLook.sway`) bends them in the vertex shader, which finds the place of the frame before too, for the motion
+  vectors. A frame is requested while the camera sees one swaying. The shadows sway in the two first cascades, drawn again at each tick for it;
+  the others keep those they were drawn with.
+- **Shadows** are those of a direction light, up to `shadowDistance`. The point and spot lights draw none.
+- **What changes at each frame** is what the shaders are told (`FieldParams`), the lists of chunks and the commands, written as the frame is
+  submitted: the recordings are kept. Changing the places or the look makes the field again.
+
+`PlaceText` writes places as a text of 16 characters each, for the property of a node to hold them.
 
 ## The particles
 

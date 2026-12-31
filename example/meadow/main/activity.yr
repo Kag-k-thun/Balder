@@ -1,0 +1,243 @@
+in activity;
+
+use balder::math::_;
+use balder::core::{_, application::_};
+use balder::interface;
+use balder::interface::widget::{layout::_, text::_};
+use balder::scene::asset::{assets, material_asset, mesh_asset};
+use balder::scene::instances::{instance_look, instance_place};
+use balder::scene::node::node3D::{_, camera, instanced_mesh, light, mesh_instance};
+use balder::scene::node::node3D::visual::material;
+use balder::utils::log;
+
+use sdl3::mouse;
+
+use std::{math, time};
+use std::algorithm::comparison;
+
+/**
+ * The speed the camera turns at, in degrees a second, the angle and the distance it starts at, the speed of the wind in metres a
+ * second and the tufts of grass, set by '--turn', '--yaw', '--distance', '--wind' and '--count'
+ * */
+pub lazy dmut __TURN__     = copy [12.0f];
+pub lazy dmut __YAW__      = copy [20.0f];
+pub lazy dmut __DISTANCE__ = copy [14.0f];
+pub lazy dmut __WIND__     = copy [5.0f];
+pub lazy dmut __COUNT__    = copy [100000u32];
+
+/**
+ * The point the camera turns about, half the side of the meadow and the number of trees
+ * */
+def CENTRE = makeVec3(0.0f, 1.5f, 0.0f);
+def HALF   = 80.0f;
+def TREES  = 500u32;
+
+/**
+ * The clearing in the middle, in metres
+ * */
+def CLEARING = 17.0f;
+
+/**
+ * A meadow of a hundred thousand tufts of grass and of trees, two nodes for them all (see InstancedMesh3D), swaying in the wind;
+ * the camera turns by itself, the right button turns it, the wheel zooms
+ * */
+pub class MeadowActivity over Activity {
+
+    let dmut _scene: (&Scene)?           = none;
+    let dmut _cam: (&PerspectiveCamera)? = none;
+
+    // What the frames cost, written each second, and the seconds since it was
+    let dmut _state: (&Label)? = none;
+    let mut _waited: f32       = 0.0f;
+
+    // The camera turning about the centre: its yaw and its pitch, in degrees, and its distance
+    let mut _yaw: f32              = __YAW__[0];
+    let mut _pitch: f32            = -8.0f;
+    let mut _distance: f32         = __DISTANCE__[0];
+    let mut _turning: bool         = false;
+    let mut _turnStart: (i32, i32) = (0, 0);
+
+    pub self (uid: usize, dmut app: &Application, dmut window: &Window)
+        with super(uid, alias app, alias window)
+    {}
+
+    over onStart(mut self) {
+        self.input:.quit():.connect(self.box, &self:.onQuit);
+        self.input:.mouse(MouseInfo(SDL_BUTTON_RIGHT, KeyEvent::DOWN)):.connect(self.box, &self:.onTurnStart);
+        self.input:.mouse(MouseInfo(SDL_BUTTON_RIGHT, KeyEvent::RELEASE)):.connect(self.box, &self:.onTurnEnd);
+        self.input:.mouseMotion():.connect(self.box, &self:.onMouseMove);
+        self.input:.mouseWheel():.connect(self.box, &self:.onWheel);
+
+        {
+            self.gui:.loadStyleFile("res:/config/meadow.style");
+            self.gui:.loadGUIFile("res:/config/meadow.gui");
+            if let Ok(dmut w: &Scene3DLayout) = self.gui:.find("scene") {
+                self._scene = w:.getScene();
+                if let Ok(dmut l: &Label) = self.gui:.find("state") { self._state = (alias l)?; }
+                if let Ok(dmut s) = alias self._scene {
+                    s.background = makeVec3(0.35f, 0.55f, 0.85f);
+                    s.ambient = makeVec3(0.35f, 0.4f, 0.45f);
+                    s.ambientOcclusion = true;
+                    s.wind = makeVec3(0.8f, 0.0f, 0.6f) * __WIND__[0];
+                    self:.createGround(alias s);
+                    self:.createPlants(alias s);
+                    self:.createCamera(alias s);
+                }
+            }
+        } catch {
+            err => {
+                log::error #("Meadow", "Failed to create the scene", err);
+            }
+        }
+    }
+
+    over onUpdate(mut self, delta: Duration) {
+        let seconds = cast!f32(delta.allMicros) / 1_000_000.0f;
+        if !self._turning { self._yaw += __TURN__[0] * seconds; }
+
+        // the camera moved between two frames, never in the middle of one
+        self.window:.lockFrame();
+        self:.followCentre();
+        self.window:.unlockFrame();
+        self._waited += seconds;
+        if self._waited >= 1.0f { self:.tellCosts(); }
+    }
+
+    /**
+     * Write what a frame costs, and how many instances the GPU goes through for the camera
+     * */
+    fn tellCosts(mut self) {
+        self._waited = 0.0f;
+        if let Ok(dmut s) = alias self._scene {
+            let stats = self.window.getFrameStats(), counts = s.instanceCounts;
+            if let Ok(dmut l) = alias self._state {
+                l:.setText(
+                    f"GPU ${stats.gpu.allMicros} us | CPU ${stats.cpu.allMicros} us | ${counts._1} of ${counts._0} instances",
+                );
+            }
+        }
+    }
+
+    pub fn onQuit(mut self) {
+        self.app:.close(alias self);
+    }
+
+    pub fn onTurnStart(mut self, x: i32, y: i32, _: MouseInfo) {
+        self._turning = true;
+        self._turnStart = (x, y);
+    }
+
+    pub fn onTurnEnd(mut self, _: i32, _: i32, _: MouseInfo) {
+        self._turning = false;
+    }
+
+    pub fn onMouseMove(mut self, x: i32, y: i32, _: f32, _: f32) {
+        if !self._turning { return; }
+
+        self._yaw -= cast!f32(x - self._turnStart._0) * 0.3f;
+        self._pitch = clamp(self._pitch - cast!f32(y - self._turnStart._1) * 0.3f, -85.0f, -2.0f);
+        self._turnStart = (x, y);
+    }
+
+    pub fn onWheel(mut self, _: i32, _: i32, _: i32, y: i32) {
+        self._distance = clamp(self._distance - cast!f32(y), 2.0f, 90.0f);
+    }
+
+    fn createGround(mut self, dmut s: &Scene)
+        throws BalderError
+    {
+        let dmut sun = copy Light("sun", s:.getRootNode(), castShadow-> true);
+        sun.direction = makeVec3(-0.6f, -1.0f, -0.4f);
+        sun.intensity = 2.2f;
+        sun.color = makeVec3(1.0f, 0.95f, 0.85f);
+
+        let mut c = MaterialConfig();
+        c.baseColor = makeVec3(0.09f, 0.11f, 0.04f);
+        c.roughness = 1.0f;
+
+        let earth: &MaterialAsset = copy MaterialAsset("earth", "earth", config-> c);
+        let dmut n = copy MeshInstance3D(
+            "ground",
+            alias s:.getRootNode(),
+            alias Assets::mesh(MeshAsset::PLANE),
+            materials-> copy [(earth)?],
+        );
+        n.scale = makeVec3(HALF * 2.0f, 1.0f, HALF * 2.0f);
+    }
+
+    fn createPlants(mut self, dmut s: &Scene)
+        throws BalderError
+    {
+        copy InstancedMesh3D(
+            "grass",
+            alias s:.getRootNode(),
+            alias Assets::mesh("res:/models/plants/grass.gltf"),
+            places-> scattered(__COUNT__[0], 0.25f, 0.55f),
+            look-> InstanceLook(
+                distance-> 90.0f,
+                thinning-> 0.6f,
+                castShadow-> true,
+                shadowDistance-> 15.0f,
+                sway-> 0.5f,
+                cutout-> 0.5f,
+            ),
+        );
+
+        copy InstancedMesh3D(
+            "trees",
+            alias s:.getRootNode(),
+            alias Assets::mesh("res:/models/plants/broadleaf.gltf"),
+            places-> copy [t for t in scattered(TREES, 5.0f, 9.0f) if t.position.length() > CLEARING],
+            look-> InstanceLook(shadowDistance-> 90.0f, sway-> 0.04f, cutout-> 0.5f),
+        );
+    }
+
+    fn createCamera(mut self, dmut s: &Scene) {
+        let dmut cam = copy PerspectiveCamera("cam", s:.getRootNode());
+        cam.fov = 50.0f;
+        cam.far = 300.0f;
+        self._cam = (alias cam)?;
+        self:.followCentre();
+    }
+
+    /**
+     * Place the camera about the centre, along the yaw and the pitch
+     * */
+    fn followCentre(mut self) {
+        if let Ok(dmut cam) = alias self._cam {
+            let pitch = math::utils::radian(self._pitch), yaw = math::utils::radian(self._yaw);
+            let look     = makeVec3(-cos(pitch) * sin(yaw), sin(pitch), -cos(pitch) * cos(yaw));
+            let position = CENTRE - look * self._distance;
+            if position != cam.position {
+                cam.position = position;
+                cam.target = CENTRE;
+            }
+        }
+    }
+}
+
+/**
+ * @returns: instances spread over the meadow, each of its own scale and turned its own way
+ * */
+fn scattered(count: u32, least: f32, most: f32)-> [InstancePlace] {
+    let dmut places = copy [InstancePlace(); count];
+    for i in 0u32 .. count {
+        // the steps of a sequence filling a square without holes nor heaps
+        let u = part(cast!f64(i) * 0.7548776662466927), v = part(cast!f64(i) * 0.5698402909980532);
+        let w = part(cast!f64(i) * 0.6180339887498949);
+        places[i] = InstancePlace(
+            position-> makeVec3((u * 2.0f - 1.0f) * HALF, 0.0f, (v * 2.0f - 1.0f) * HALF),
+            scale-> least + (most - least) * w,
+            rotation-> Quaternion::fromAxisAngle(w * 37.0f, makeVec3(0.0f, 1.0f, 0.0f)),
+        );
+    }
+
+    places
+}
+
+/**
+ * @returns: what is after the point of a number
+ * */
+fn part(x: f64)-> f32 {
+    cast!f32(x - math::floor(x))
+}

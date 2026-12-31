@@ -1,0 +1,157 @@
+in field_shader;
+
+use balder::core::{_, application::_, application::window};
+use balder::core::config::shader::_;
+use balder::core::driver::subpass;
+use balder::core::shader::{_, buffers::_};
+use balder::scene::utils::image_table;
+
+use ::vulkan::core;
+
+/**
+ * A shader drawing the fields of instances of a scene, in the g-buffer and in the cascades of the shadow map, and what it reads the
+ * same for all of them
+ * @info: the g-buffer and the shadow map are recorded apart: each has its own descriptor sets, none being written while the
+ * recording of the other holds it
+ * */
+@final
+pub class FieldShader {
+
+    let dmut _shader: &RefCount!{&Shader};
+
+    // The camera, and the images of the materials with the revision each frame was written at (see ImageTable.fill)
+    let dmut _camera: &DescriptorSet;
+    let dmut _maps: &DescriptorSet;
+    let dmut _written: [u64];
+
+    // The same for the cascades, the camera of each being the view of the light, none while no light casts shadows
+    let dmut _cascades: [&DescriptorSet] = [];
+    let dmut _shadowMaps: &DescriptorSet;
+    let dmut _shadowWritten: [u64];
+
+    /**
+     * @params:
+     *    - shader: the shader, loaded
+     *    - camera: the camera of the scene
+     * */
+    pub self (dmut shader: &RefCount!{&Shader}, camera: (&UniformBufferObject)?)
+        with _shader = alias shader
+        , _camera = shader:.get():.allocateDescriptorSet(DescriptorContext::CAMERA)
+        , _maps = shader:.get():.allocateDescriptorSet(DescriptorContext::MAPS)
+        , _written = copy [0u64; shader:.get():.getDevice():.getSwapchain().nbFrames]
+        , _shadowMaps = shader:.get():.allocateDescriptorSet(DescriptorContext::MAPS)
+        , _shadowWritten = copy [0u64; shader:.get():.getDevice():.getSwapchain().nbFrames]
+        throws BalderError
+    {
+        if let Ok(c) = camera { self:.setCamera(c); }
+    }
+
+    /**
+     * @returns: the shader, to allocate the sets of a field and to push what its draws are told
+     * */
+    @field
+    pub fn shader(mut self)-> dmut &Shader
+        throws BalderError
+    {
+        alias self._shader:.get()
+    }
+
+    pub fn setCamera(mut self, ubo: &UniformBufferObject) {
+        self._camera:.setUniform(UniformNames::CAMERA, ubo);
+    }
+
+    /**
+     * Draw in the cascades of a shadow map from now on
+     * @params:
+     *    - pass: the subpass of the shadow map
+     *    - cameras: the buffer holding the view of the light of each cascade, read as the camera of the shader
+     *    - offsets: the offset of the camera of each cascade in the buffer
+     * */
+    pub fn castShadows(
+        mut self,
+        dmut window: &Window,
+        pass: &DrawSubpass,
+        cameras: &UniformBufferObject,
+        offsets: [usize],
+    )
+        throws BalderError
+    {
+        self:.stopShadows(alias window);
+        if let dmut sh: &RasterShader = alias self._shader:.get() {
+            // the pipeline draws in the maps of every size, and a recording may still hold it
+            if !sh.hasShadow() {
+                sh:.configureShadow(pass.getRenderPass(), pass.getDimension()._0, pass.getDimension()._1);
+            }
+        }
+
+        let dmut sets: [&DescriptorSet] = [];
+        for offset in offsets {
+            let dmut set = self._shader:.get():.allocateDescriptorSet(DescriptorContext::CAMERA);
+            set:.setUniform(UniformNames::CAMERA, cameras, offset-> offset);
+            sets ~= [alias set];
+        }
+
+        self._cascades = alias sets;
+    }
+
+    /**
+     * Draw in no shadow map
+     * */
+    pub fn stopShadows(mut self, dmut window: &Window) {
+        for dmut s in alias self._cascades { window:.retire(alias s); }
+        self._cascades = [];
+    }
+
+    /**
+     * Bind the images of the materials, before the g-buffer or the shadow map is recorded
+     * */
+    pub fn bindImages(mut self, frame: u32, images: &ImageTable, shadow: bool)
+        throws BalderError
+    {
+        if shadow {
+            self._shadowWritten[frame] = images.fill(alias self._shadowMaps, frame, self._shadowWritten[frame]);
+        } else {
+            self._written[frame] = images.fill(alias self._maps, frame, self._written[frame]);
+        }
+    }
+
+    /**
+     * Select the shader and what it reads the same for every field, in the g-buffer
+     * */
+    pub fn select(self, frame: u32, cmd: VkCommandBuffer)
+        throws BalderError
+    {
+        self._shader.get().select(cmd);
+        self._camera.select(frame, cmd);
+        self._maps.select(frame, cmd);
+    }
+
+    /**
+     * Select the shader and what it reads the same for every field, in a cascade of the shadow map
+     * @returns: false when it draws in no shadow map
+     * */
+    pub fn selectShadow(self, frame: u32, cmd: VkCommandBuffer, cascade: usize)-> bool
+        throws BalderError
+    {
+        if cascade >= self._cascades.len { return false; }
+        if let sh: &RasterShader = self._shader.get() {
+            sh.selectShadow(cmd);
+            self._cascades[cascade].select(frame, cmd);
+            self._shadowMaps.select(frame, cmd);
+            return true;
+        }
+
+        false
+    }
+
+    /**
+     * Retire the sets of the shader, the recordings in use still drawing with them
+     * */
+    pub fn retire(mut self, dmut window: &Window) {
+        self:.stopShadows(alias window);
+        window:.retire(alias self._camera);
+        window:.retire(alias self._maps);
+        window:.retire(alias self._shadowMaps);
+        self._shader:.dispose();
+    }
+}
