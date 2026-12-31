@@ -1,11 +1,14 @@
 in mesh_instance;
 
+mod ::shapes_property;
+
 use balder::core::error;
 use balder::math::{bounds, matrix, vector};
-use balder::scene::animation::{clip, joint_pose, player, pose_rate, skeleton, state_machine};
+use balder::scene::animation::{clip, held_shape, joint_pose, player, pose_rate, skeleton, state_machine};
 use balder::scene::animation::machine::machine_state;
 use balder::scene::asset::{assets, machine_asset, material_asset, mesh_asset};
 use balder::scene::node::node3D::marker;
+use balder::scene::node::node3D::mesh_instance::shapes_property;
 use balder::scene::node::node3D::visual::{indexed_mesh, primitive};
 use balder::scene::node::node3D::visual::material::maps;
 use balder::scene::physics;
@@ -44,6 +47,12 @@ use std::time;
  * knight:.setNumber("speed", 2.5f);
  * knight:.setTrigger("jump");
  * ```
+ * A mesh with shapes (morph targets: a smile, a closed eye) takes those its clips weigh, and those the game holds, by their
+ * names, over the clips:
+ * ```
+ * face:.holdShape("smile", 0.8f);
+ * face:.releaseShape("smile");
+ * ```
  * A mesh whose player was never asked for, without a clip to start with, is not ticked: an actor may pose it by itself
  * (see pose). A class over it overriding onTick calls the one of the mesh for its clips to go on.
  * */
@@ -71,6 +80,12 @@ pub class MeshInstance3D over Node3D {
 
     // The transformation of each joint of the skeleton in the mesh at the last pose, written again in place at each pose
     let dmut _globals: [mat4] = [];
+
+    // The weight of each shape of the model at the last pose, then with the shapes held, written again in place, and the shapes
+    // held whatever the clips (see holdShape)
+    let dmut _posedShapes: [f32]     = [];
+    let dmut _shapes: [f32]          = [];
+    let mut _heldShapes: [HeldShape] = [];
 
     // The files of the clips the mesh plays besides those of its model file, the name of the clip it starts with, empty
     // for its rest pose, and how fast it plays its clips
@@ -147,6 +162,7 @@ pub class MeshInstance3D over Node3D {
         throws BalderError
     {
         self.forcedLod = other._forcedLod;
+        self._heldShapes = other._heldShapes;
         self._clipFiles = other._clipFiles;
         self._clipSpeed = other._clipSpeed;
         self._startClip = other._startClip;
@@ -198,6 +214,7 @@ pub class MeshInstance3D over Node3D {
         if !kept {
             self._animation = none;
             self._globals = [];
+            self._posedShapes = [];
         }
 
         self._mesh = alias mesh;
@@ -309,18 +326,115 @@ pub class MeshInstance3D over Node3D {
      *    - poses: the pose of each joint of the skeleton relative to its parent (see AnimationClip.sample)
      * */
     pub fn pose(mut self, poses: [JointPose]) {
+        if let Ok(skeleton) = self._mesh.skeleton { self:.pose(poses, skeleton.restShapes); }
+    }
+
+    /**
+     * Move the parts to a pose of the skeleton and to weights of the shapes, from the next frame, the shapes held keeping
+     * theirs (see holdShape), nothing being done for a rigid mesh
+     * @params:
+     *    - poses: the pose of each joint of the skeleton relative to its parent
+     *    - shapes: the weight of each shape of the skeleton (see AnimationClip.sampleShapes)
+     * */
+    pub fn pose(mut self, poses: [JointPose], shapes: [f32]) {
         if let Ok(skeleton) = self._mesh.skeleton {
             if self._globals.len != skeleton.len {
                 self._globals = copy [mat4(); skeleton.len];
             }
 
             skeleton.globalMatricesInto(poses, alias self._globals);
-            for _, dmut d in alias self._draws {
-                d:.pose(self._globals);
-            }
+            if self._posedShapes.len != shapes.len { self._posedShapes = copy [0.0f; shapes.len]; }
+            for i in 0us .. shapes.len { self._posedShapes[i] = shapes[i]; }
 
+            self:.poseDraws();
             self:.moveSockets();
         }
+    }
+
+    /**
+     * Move the parts to the last pose, with the shapes held
+     * */
+    fn poseDraws(mut self) {
+        if self._shapes.len != self._posedShapes.len { self._shapes = copy [0.0f; self._posedShapes.len]; }
+        for i in 0us .. self._shapes.len { self._shapes[i] = self._posedShapes[i]; }
+        if let Ok(skeleton) = self._mesh.skeleton {
+            for h in self._heldShapes {
+                if let Ok(i) = skeleton.findShape(h.name) && i < self._shapes.len { self._shapes[i] = h.weight; }
+            }
+        }
+
+        for _, dmut d in alias self._draws {
+            d:.pose(self._globals, self._shapes);
+        }
+    }
+
+    /**
+     * @returns: the names of the shapes the mesh can take (morph targets), empty when it has none
+     * */
+    @field
+    pub fn shapeNames(self)-> [[c8]] {
+        if let Ok(s) = self._mesh.skeleton { s.shapes } else { [] }
+    }
+
+    /**
+     * @returns: the weight the mesh takes a shape at, held or given by its clips, 0 for a name it does not have
+     * */
+    pub fn shapeWeight(self, name: [c8])-> f32 {
+        if let Ok(s) = self._mesh.skeleton {
+            if let Ok(i) = s.findShape(name) && i < self._shapes.len { return self._shapes[i]; }
+        }
+
+        0.0f
+    }
+
+    /**
+     * Hold a shape at a weight from the next frame, whatever the clips give it, until it is released (see releaseShape); a name
+     * the mesh does not have is kept for another mesh given to the node
+     * @params:
+     *    - name: the name of the shape (see shapeNames)
+     *    - weight: 0 for none of the shape and 1 for all of it
+     * */
+    pub fn holdShape(mut self, name: [c8], weight: f32) {
+        self:.holdShapes(copy [HeldShape(name-> name, weight-> weight)]);
+    }
+
+    /**
+     * Hold shapes at weights at once (see holdShape), those held already and not named staying held
+     * */
+    pub fn holdShapes(mut self, shapes: [HeldShape]) {
+        let dmut held = copy self._heldShapes;
+        for s in shapes {
+            let mut at = held.len;
+            for i, h in held if h.name == s.name { at = i; }
+            if at < held.len { held[at] = s; } else { held ~= [s]; }
+        }
+
+        self.heldShapes = held;
+    }
+
+    /**
+     * Give a shape back to the clips, or to its weight at rest when none moves it
+     * */
+    pub fn releaseShape(mut self, name: [c8]) {
+        self.heldShapes = copy [h for h in self._heldShapes if h.name != name];
+    }
+
+    /**
+     * @returns: the shapes held whatever the clips (see holdShape)
+     * */
+    @field
+    pub fn heldShapes(self)-> [HeldShape] {
+        self._heldShapes
+    }
+
+    /**
+     * Hold shapes, the others being given back to the clips, the last one counting when a shape is there twice
+     * */
+    @field
+    pub fn heldShapes(mut self, shapes: [HeldShape]) {
+        self._heldShapes = shapes;
+        if self.shapeNames.len == 0us { return; }
+        if self._posedShapes.len == 0us { self:.poseAnimation(); } else { self:.poseDraws(); }
     }
 
     /**
@@ -333,7 +447,7 @@ pub class MeshInstance3D over Node3D {
     pub fn poseAt(mut self, clip: &AnimationClip, time: f32) {
         if let Ok(skeleton) = self._mesh.skeleton {
             self._heldIn = copy [e.name for e in clip.events if e.duration > 0.0f && time >= e.time && time <= e.time + e.duration];
-            self:.pose(clip.sample(skeleton, time));
+            self:.pose(clip.sample(skeleton, time), clip.sampleShapes(skeleton, time));
         }
     }
 
@@ -481,7 +595,7 @@ pub class MeshInstance3D over Node3D {
 
         if let Ok(dmut a) = alias self:.animation() {
             a:.play(clip, looping-> looping, speed-> speed, fade-> fade, layer-> layer);
-            self:.pose(a.poses);
+            self:.pose(a.poses, a.shapes);
         }
 
         let pace = (if speed < 0.0f { -speed } else { speed }) * self._clipSpeed;
@@ -495,8 +609,8 @@ pub class MeshInstance3D over Node3D {
     pub fn poseAnimation(mut self) {
         self._heldIn = [];
         if let Ok(a) = self._animation {
-            self:.pose(a.poses);
-        } else if let Ok(skeleton) = self._mesh.skeleton && self._globals.len != 0us {
+            self:.pose(a.poses, a.shapes);
+        } else if let Ok(skeleton) = self._mesh.skeleton && (self._globals.len != 0us || skeleton.shapes.len != 0us) {
             self:.pose(skeleton.rest);
         }
     }
@@ -512,9 +626,9 @@ pub class MeshInstance3D over Node3D {
             a:.advance(micros(cast!u64(cast!f32(delta.allMicros) * self._clipSpeed)));
 
             self._sincePose += 1u32;
-            if self._globals.len == 0us || self._sincePose >= self:.poseTicks() {
+            if self._shapes.len + self._globals.len == 0us || self._sincePose >= self:.poseTicks() {
                 self._sincePose = 0u32;
-                self:.pose(a.poses);
+                self:.pose(a.poses, a.shapes);
             }
         }
     }
@@ -605,7 +719,7 @@ pub class MeshInstance3D over Node3D {
         if let Ok(m) = self._machine {
             if let Ok(dmut a) = alias self:.animation() {
                 a:.playMachine(m, fade-> fade);
-                self:.pose(a.poses);
+                self:.pose(a.poses, a.shapes);
                 return true;
             }
         }
@@ -941,7 +1055,8 @@ pub mod MeshInstance3D {
     /**
      * @returns: the schema of the meshes: the mesh drawn (required), the materials of its parts, whether the levels of
      * detail of a model file are built, whether the parts cast shadows, then for a skinned mesh the files of its other
-     * clips, the clip it starts with, the state machine it runs instead and the speed it plays them at, all changed on a node created
+     * clips, the clip it starts with, the state machine it runs instead and the speed it plays them at, and the shapes it
+     * holds, all changed on a node created
      * */
     pub fn schema()-> &NodeSchema {
         copy NodeSchema(
@@ -1031,6 +1146,7 @@ pub mod MeshInstance3D {
                     range-> NumberRange(min-> 0.0f, max-> 10.0f, step-> 0.05f, decimals-> 2u32),
                     suits-> (|m| => m.skeleton().hasValue)?,
                 ),
+                copy ShapesProperty("shapes", ANIMATION),
             ],
         )
     }
