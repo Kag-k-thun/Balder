@@ -24,6 +24,7 @@ use balder::core::application::_;
 use balder::core::application::input::action_state;
 use balder::core::driver::{cmd_alloc, graph, subpass};
 use balder::core::shader::texture;
+use balder::core::shader::buffers::ubo;
 use balder::math::{bounds, matrix, quaternion, rigid_transform, vector};
 use balder::scene::{debug, physics, screens};
 use balder::scene::logic::scene_logic;
@@ -1329,7 +1330,9 @@ pub class Scene {
         self._shaderToNode:.getMotion():.advanceFrame();
         atomic self {
             if let Ok(dmut k) = alias self._shadow.kept { k:.advanceFrame(); }
+            if let Ok(dmut s) = alias self._shadow.still { s.kept:.advanceFrame(); }
             if let Ok(dmut k) = alias self._localShadow.kept { k:.advanceFrame(); }
+            if let Ok(dmut s) = alias self._localShadow.still { s.kept:.advanceFrame(); }
         }
     }
 
@@ -2452,13 +2455,27 @@ pub class Scene {
                 );
             }
 
+            let mut uses = copy [ResourceUse(resource-> atlas, usage-> Usage::DEPTH_ATTACHMENT), self.skinnedUse()];
+            if let Ok(dmut s) = alias self._shadow.still {
+                s.subpass:.onPrepare():.connect(&self:.onStillCascadesPrepare);
+                uses ~= [
+                    self:.declareStill(
+                        ShadowMap::CASCADES_STILL,
+                        alias s,
+                        self._shadow.ubo,
+                        self._shadow.cameraOffsets(),
+                        &self:.recordStillCascades,
+                    ),
+                ];
+            }
+
             self._window
                 :.getVulkanPipeline()
                 :.declarePass(
                     GraphPass(
                         name-> sname,
                         submission-> sname,
-                        uses-> copy [ResourceUse(resource-> atlas, usage-> Usage::DEPTH_ATTACHMENT), self.skinnedUse()],
+                        uses-> uses,
                         recording-> (&self:.recordShadow)?,
                     ),
                     before-> self.named(COMPOSE),
@@ -2468,6 +2485,7 @@ pub class Scene {
                 log::error #("Scene", "Failed to cast the shadows of the light", light.name, err);
                 atomic self {
                     self._shaderToNode:.stopShadows(ShadowMap::CASCADES);
+                    self._shaderToNode:.stopShadows(ShadowMap::CASCADES_STILL);
                 }
 
                 self._shadow:.stop();
@@ -2475,6 +2493,108 @@ pub class Scene {
         }
 
         self._window:.redrawPipeline();
+    }
+
+    /**
+     * Draw the casters staying still in the views of a shadow map apart, their pass declared before the composition
+     * @params:
+     *    - map: the shadow map of the casters staying still
+     *    - still: their atlas and its subpass
+     *    - cameras, offsets: the cameras of the views (see ShaderNodeScene::castShadows)
+     *    - recording: what records the pass
+     * @returns: the use of their atlas by the pass of the shadow map, which copies it
+     * */
+    fn declareStill(
+        mut self,
+        map: ShadowMap,
+        dmut still: &StillShadow,
+        cameras: &UniformBufferObject,
+        offsets: [usize],
+        recording: dg ()-> void,
+    )-> ResourceUse
+        throws BalderError
+    {
+        atomic self {
+            self._shaderToNode:.castShadows(map, alias still.subpass, cameras, offsets);
+        }
+
+        self._window
+            :.getVulkanPipeline()
+            :.declarePass(
+                GraphPass(
+                    name-> still.passName,
+                    submission-> still.passName,
+                    uses-> copy [
+                        ResourceUse(resource-> still.atlas, usage-> Usage::DEPTH_ATTACHMENT),
+                        self.skinnedUse(),
+                    ],
+                    recording-> (recording)?,
+                ),
+                before-> self.named(COMPOSE),
+            );
+
+        ResourceUse(resource-> still.atlas, usage-> Usage::SAMPLED_FRAGMENT)
+    }
+
+    /**
+     * Slots called when the atlases of the casters staying still are redrawn, before their render pass begins: the draws of
+     * the casters laid out
+     * */
+    fn onStillCascadesPrepare(mut self) {
+        atomic self {
+            if let Ok(dmut s) = alias self._shadow.still { self:.prepareStill(ShadowMap::CASCADES_STILL, alias s); }
+        }
+    }
+
+    fn onStillLocalPrepare(mut self) {
+        atomic self {
+            if let Ok(dmut s) = alias self._localShadow.still { self:.prepareStill(ShadowMap::LOCAL_STILL, alias s); }
+        }
+    }
+
+    fn prepareStill(mut self, map: ShadowMap, dmut still: &StillShadow) {
+        if !self._tree.camera.hasValue { return; }
+
+        still:.drawIn();
+        self._shaderToNode:.layoutShadows(map, still.subpass.getCurrentFrame());
+    }
+
+    /**
+     * Record the pass of the casters staying still in the cascades, in the tile of each
+     * */
+    fn recordStillCascades(mut self) {
+        if !self._tree.camera.hasValue { return; }
+
+        atomic self {
+            if let Ok(dmut s) = alias self._shadow.still {
+                let dmut cmd = copy IndexedDrawCommandAllocator(alias s.subpass);
+                let frame    = s.subpass.getCurrentFrame();
+                for c in 0u32 .. CASCADES {
+                    self._shadow.beginStill(cmd.getCommandBuffer(), frame, c);
+                    self._shaderToNode:.drawShadows(ShadowMap::CASCADES_STILL, frame, alias cmd, cast!usize(c));
+                    self._shadow.endStill(cmd.getCommandBuffer());
+                }
+            }
+        }
+    }
+
+    /**
+     * Record the pass of the casters staying still in the views of the point and spot lights, in the tile of each
+     * */
+    fn recordStillLocal(mut self) {
+        if !self._tree.camera.hasValue { return; }
+
+        atomic self {
+            if let Ok(dmut s) = alias self._localShadow.still {
+                let dmut cmd = copy IndexedDrawCommandAllocator(alias s.subpass);
+                let frame    = s.subpass.getCurrentFrame();
+                for v in 0us .. self._localShadow.viewCount {
+                    self._localShadow.beginStill(cmd.getCommandBuffer(), frame, v);
+                    self._shaderToNode:.drawShadows(ShadowMap::LOCAL_STILL, frame, alias cmd, v);
+                    self._localShadow.endStill(cmd.getCommandBuffer());
+                }
+            }
+        }
     }
 
     /**
@@ -2486,6 +2606,7 @@ pub class Scene {
 
         atomic self {
             self._shaderToNode:.stopShadows(ShadowMap::CASCADES);
+            self._shaderToNode:.stopShadows(ShadowMap::CASCADES_STILL);
         }
 
         self._shadow:.stop();
@@ -2503,6 +2624,7 @@ pub class Scene {
         let dmut atlas   = alias self._window:.getVulkanPipeline():.getTexture(self._shadow.atlas);
         atomic self {
             if let Ok(t) = atlas { self._shadow:.drawIn(t); }
+            if let Ok(dmut s) = alias self._shadow.still { s:.bind(frame); }
             self._shaderToNode:.layoutShadows(ShadowMap::CASCADES, frame);
         }
     }
@@ -2560,13 +2682,27 @@ pub class Scene {
                 );
             }
 
+            let mut uses = copy [ResourceUse(resource-> atlas, usage-> Usage::DEPTH_ATTACHMENT), self.skinnedUse()];
+            if let Ok(dmut s) = alias self._localShadow.still {
+                s.subpass:.onPrepare():.connect(&self:.onStillLocalPrepare);
+                uses ~= [
+                    self:.declareStill(
+                        ShadowMap::LOCAL_STILL,
+                        alias s,
+                        self._localShadow.cameras,
+                        self._localShadow.cameraOffsets(),
+                        &self:.recordStillLocal,
+                    ),
+                ];
+            }
+
             self._window
                 :.getVulkanPipeline()
                 :.declarePass(
                     GraphPass(
                         name-> sname,
                         submission-> sname,
-                        uses-> copy [ResourceUse(resource-> atlas, usage-> Usage::DEPTH_ATTACHMENT), self.skinnedUse()],
+                        uses-> uses,
                         recording-> (&self:.recordLocalShadow)?,
                     ),
                     before-> self.named(COMPOSE),
@@ -2576,6 +2712,7 @@ pub class Scene {
                 log::error #("Scene", "Failed to cast the shadows of the light", light.name, err);
                 atomic self {
                     self._shaderToNode:.stopShadows(ShadowMap::LOCAL);
+                    self._shaderToNode:.stopShadows(ShadowMap::LOCAL_STILL);
                 }
 
                 self._localShadow:.stop();
@@ -2598,6 +2735,7 @@ pub class Scene {
         if stop {
             atomic self {
                 self._shaderToNode:.stopShadows(ShadowMap::LOCAL);
+                self._shaderToNode:.stopShadows(ShadowMap::LOCAL_STILL);
             }
 
             self._localShadow:.stop();
@@ -2617,6 +2755,7 @@ pub class Scene {
         let dmut atlas   = alias self._window:.getVulkanPipeline():.getTexture(self._localShadow.atlas);
         atomic self {
             if let Ok(t) = atlas { self._localShadow:.drawIn(t); }
+            if let Ok(dmut s) = alias self._localShadow.still { s:.bind(frame); }
             self._shaderToNode:.layoutShadows(ShadowMap::LOCAL, frame);
         }
     }
@@ -2954,6 +3093,10 @@ pub class Scene {
      * the same for the views of the point and spot lights
      * */
     fn updateShadows(mut self) {
+        atomic self {
+            self._shaderToNode:.settleShadows();
+        }
+
         self:.updateCascades();
         self:.updateLocalShadows();
     }
@@ -2975,7 +3118,14 @@ pub class Scene {
                     self:.drawAgain(alias k, changed);
                 }
 
-                self._shaderToNode:.cullShadows(ShadowMap::CASCADES, volumes, self._shadow.casterThreshold(), due)
+                let threshold = self._shadow.casterThreshold();
+                let still = if let Ok(dmut s) = alias self._shadow.still {
+                    let changed = self._shaderToNode:.changedViews(ShadowMap::CASCADES_STILL, volumes, due);
+                    self:.drawAgain(alias s.kept, changed);
+                    self._shaderToNode:.cullShadows(ShadowMap::CASCADES_STILL, volumes, threshold, due)
+                } else { false };
+
+                self._shaderToNode:.cullShadows(ShadowMap::CASCADES, volumes, threshold, due) || still
             } else { false }
         };
 
@@ -3003,9 +3153,9 @@ pub class Scene {
      * a caster entered a view, or when the device draws without multi-draw
      * */
     fn updateLocalShadows(mut self) {
-        let redraw = atomic self {
+        let (redraw, redrawStill) = atomic self {
             if !self._localShadow.isCasting {
-                false
+                (false, false)
             } else if let Ok(cam) = self._tree.camera {
                 let (volumes, relayout) = self._localShadow:.update(cam, cast!f32(self._height));
                 let all                 = copy [true; volumes.len];
@@ -3014,16 +3164,25 @@ pub class Scene {
                     self:.drawAgain(alias k, changed);
                 }
 
-                let entered = if self._localShadow:.cullAgain(self._shaderToNode.visibilityChanges()) {
-                    self._shaderToNode:.cullShadows(ShadowMap::LOCAL, volumes, self._localShadow.casterThreshold(), all)
-                } else { false };
+                let again            = self._localShadow:.cullAgain(self._shaderToNode.visibilityChanges());
+                let threshold        = self._localShadow.casterThreshold();
+                let mut stillEntered = false;
+                if let Ok(dmut s) = alias self._localShadow.still {
+                    let changed = self._shaderToNode:.changedViews(ShadowMap::LOCAL_STILL, volumes, all);
+                    self:.drawAgain(alias s.kept, changed);
+                    if again {
+                        stillEntered = self._shaderToNode:.cullShadows(ShadowMap::LOCAL_STILL, volumes, threshold, all);
+                    }
+                }
 
-                entered || relayout
-            } else { false }
+                let entered = again && self._shaderToNode:.cullShadows(ShadowMap::LOCAL, volumes, threshold, all);
+                (entered || relayout, stillEntered || relayout)
+            } else { (false, false) }
         };
 
-        if redraw {
-            self._window:.redrawPass(self._localShadow.subpass);
+        if redraw { self._window:.redrawPass(self._localShadow.subpass); }
+        if redrawStill {
+            if let Ok(s) = self._localShadow.still { self._window:.redrawPass(s.subpass); }
         }
     }
 

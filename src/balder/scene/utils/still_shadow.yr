@@ -1,0 +1,139 @@
+in still_shadow;
+
+use balder::core::{_, application::_, driver::_, driver::graph, shader::_};
+use balder::core::config::shader;
+use balder::core::config::shader::_;
+use balder::scene::utils::kept_views;
+
+use ::vulkan::core;
+
+/**
+ * What the name of a shadow map is followed by in the names of the subpass and of the atlas of its casters staying still
+ * */
+pub def STILL_SUFFIX = "_still";
+
+/**
+ * The casters staying still in the views of a shadow map, drawn apart in an atlas laid out as the one of the shadow map: the
+ * shadow map copies the tiles of its views from it, and draws the casters moving over them
+ * @info: a view of the atlas is drawn again only when it moved, or when a caster it sees starts or stops staying still, enters,
+ * leaves or changes its level of detail
+ * */
+@final
+pub class StillShadow {
+
+    // The window of the scene
+    let dmut _window: &Window;
+
+    // The names of the subpass and of the atlas in the render graph
+    pub let passName: [c8];
+    pub let atlas: [c8];
+
+    // The subpass drawing the casters in the atlas
+    pub let dmut subpass: &DrawSubpass;
+
+    // The views drawn when they change alone
+    pub let dmut kept: &KeptViews;
+
+    // The atlas the views were drawn in last, one replacing it holding none of them
+    let mut _drawnIn: (&OutputTexture)? = none;
+
+    // The shader copying the tiles in the shadow map, and the set binding the atlas to it
+    let dmut _copy: &RefCount!{&Shader};
+    let dmut _shader: (&RasterShader)? = none;
+    let dmut _set: (&DescriptorSet)?   = none;
+
+    /**
+     * Declare the atlas in the render graph of the window, and register the subpass drawing it
+     * @params:
+     *    - passName: the name of the subpass
+     *    - atlas: the name of the atlas
+     *    - desc: the image of the shadow map, the atlas being the same
+     *    - count: the number of views
+     *    - target: the subpass of the shadow map, the tiles copied in it
+     * */
+    pub self (
+        dmut window: &Window,
+        passName: [c8],
+        atlas: [c8],
+        desc: ImageDesc,
+        count: usize,
+        target: &DrawSubpass,
+    )
+        with _window = alias window
+        , passName = passName
+        , atlas = atlas
+        , subpass = copy DrawSubpass::toImages(
+            alias window:.getVulkanDevice(),
+            passName,
+            desc.width,
+            desc.height,
+            copy [desc],
+            keeps-> true,
+        )
+        , kept = copy KeptViews(alias window:.getVulkanDevice(), count)
+        , _copy = window:.loadResource!{&RasterShader} (DefaultShaders::SHADOW_COPY_3D)
+        throws BalderError
+    {
+        if let dmut sh: &RasterShader = alias self._copy:.get() {
+            if !sh.hasShadow() { sh:.configureShadow(target.getRenderPass(), desc.width, desc.height); }
+            self._shader = (alias sh)?;
+        }
+
+        let dmut set = self._copy:.get():.allocateDescriptorSet(DescriptorContext::GLOBAL);
+        self._set = (alias set)?;
+
+        let dmut pipeline = window:.getVulkanPipeline();
+        pipeline:.createImage(atlas, desc);
+        pipeline:.registerSubPass(passName, alias self.subpass);
+    }
+
+    /**
+     * Draw every view by the frame being recorded when the atlas is not the one they were drawn in
+     * */
+    pub fn drawIn(mut self) {
+        if let Ok(t) = self._window:.getVulkanPipeline():.getTexture(self.atlas) {
+            if let Ok(last) = self._drawnIn {
+                if last is t { return; }
+            }
+
+            self._drawnIn = (t)?;
+            self.kept:.drawAll();
+        }
+    }
+
+    /**
+     * Read the atlas in the recording of a frame of the shadow map
+     * @assume: the frame is not in flight
+     * */
+    pub fn bind(mut self, frame: u32) {
+        if let Ok(t) = self._window:.getVulkanPipeline():.getTexture(self.atlas) {
+            if let Ok(dmut set) = alias self._set { set:.setTexture(UniformNames::DEPTH, t, frame-> cast!i32(frame)); }
+        }
+    }
+
+    /**
+     * Copy the casters staying still in the tile the viewport of the shadow map is, over all it held
+     * */
+    pub fn copyTile(self, cmd: VkCommandBuffer, frame: u32) {
+        if let Ok(sh) = self._shader {
+            if let Ok(set) = self._set {
+                sh.selectShadow(cmd);
+                set.select(frame, cmd);
+                vkCmdDraw(cmd, 3u32, 1u32, 0u32, 0u32);
+            }
+        }
+    }
+
+    /**
+     * Remove the subpass and the atlas from the render graph, retired with the frames using them
+     * */
+    pub fn retire(mut self) {
+        let dmut pipeline = self._window:.getVulkanPipeline();
+        pipeline:.removeSubPass(self.passName);
+        pipeline:.removeResource(self.atlas);
+        self._window:.retire(alias self.subpass);
+        self._window:.retire(alias self.kept);
+        if let Ok(dmut set) = alias self._set { self._window:.retire(alias set); }
+        self._copy:.dispose();
+    }
+}
