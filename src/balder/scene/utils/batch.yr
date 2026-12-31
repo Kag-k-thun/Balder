@@ -1,13 +1,13 @@
 in batch;
 
-use balder::core::{_, application::_};
+use balder::core::{_, application::_, memory::in_flight};
 use balder::core::config::shader::_;
 use balder::core::driver::cmd_alloc;
 use balder::core::shader::{_, buffers::_};
 use balder::math::{bounds, matrix, vector};
 use balder::scene::node::node3D::visual;
 use balder::scene::node::node3D::visual::{material, mesh};
-use balder::scene::utils::{casters, cluster_slot, draw_stats, image_table, motion, shadow_map, skinned_instance, skinning};
+use balder::scene::utils::{blended_draw, casters, cluster_slot, draw_stats, image_table, motion, shadow_map, skinned_instance, skinning};
 use balder::utils::{dense_map, log};
 
 use std::algorithm::comparison;
@@ -519,6 +519,14 @@ class MaterialBatch {
         self._entered = alias left;
         self.count = self.draws:.layAll(frame);
     }
+
+    /**
+     * Leave the draws of the instances out of the batch: those of a blended material are drawn one by one, sorted among the
+     * others of the scene (see BlendedDraw)
+     * */
+    pub fn leaveOut(mut self) {
+        if self._entered.len != 0us { self._entered = []; }
+    }
 }
 
 /**
@@ -578,6 +586,14 @@ pub class ShaderGroup {
     // it draws rigid ones
     let dmut _skinning: (&GroupSkinning)? = none;
 
+    // The descriptor set of the lights of the scene when the shader lights what it draws, in the forward pass, none when the
+    // composition does
+    let dmut _light: (&DescriptorSet)? = none;
+
+    // The words of the draws of a shader of the forward pass, each at the index it holds: a draw recorded alone reads the word
+    // it is given as its first instance
+    let dmut _words: (&InFlightBuffer)? = none;
+
     // The instances of a batch seen and their distances to the eye, given to the batch by sort, kept from a sort to the
     // next
     let dmut _sortOwners: [usize]  = [];
@@ -612,6 +628,11 @@ pub class ShaderGroup {
             let dmut maps = shader:.get():.allocateDescriptorSet(DescriptorContext::MAPS);
             self._maps = (alias maps)?;
             self._written = copy [0u64; shader:.get():.getDevice():.getSwapchain().nbFrames];
+        }
+
+        if DescriptorContext::LIGHT in cfg.descSet {
+            let dmut light = shader:.get():.allocateDescriptorSet(DescriptorContext::LIGHT);
+            self._light = (alias light)?;
         }
     }
 
@@ -683,6 +704,25 @@ pub class ShaderGroup {
     }
 
     /**
+     * @returns: true iif the shader draws the blended materials, in the forward pass of the scene
+     * */
+    @field
+    pub fn isForward(self)-> bool {
+        self._config.blendsImage
+    }
+
+    /**
+     * Give the shader the uniforms of the lights of the scene, nothing for a shader the composition lights
+     * @params:
+     *    - uniforms: the uniforms by their names in the shader (see lighting.glsl)
+     * */
+    pub fn setLighting(mut self, uniforms: [([c8], &UniformBufferObject)]) {
+        if let Ok(dmut light) = alias self._light {
+            for u in uniforms { light:.setUniform(u._0, u._1); }
+        }
+    }
+
+    /**
      * Set the camera the shader draws with
      * */
     pub fn setCamera(mut self, ubo: &UniformBufferObject) {
@@ -729,6 +769,18 @@ pub class ShaderGroup {
                 throw err;
             }
         };
+
+        if self.isForward {
+            {
+                self:.growWords();
+            } catch {
+                err => {
+                    self._objects:.free(slot);
+                    geometry:.release();
+                    throw err;
+                }
+            }
+        }
 
         let inPlace = self._shader:.get():.getDevice().isMultiDraw();
         if let Ok(dmut sk) = alias self._skinning {
@@ -911,6 +963,60 @@ pub class ShaderGroup {
     }
 
     /**
+     * Hold as many words as the slots of the objects have, two bits of a word being the role of the draw
+     * */
+    fn growWords(mut self)
+        throws BalderError
+    {
+        // one more, the shaders reading the word after the one of a draw
+        let count = 4us * (self._objects.getBuffer().getSize() / OBJECT_STRIDE) + 1us;
+        let dmut words = if let Ok(dmut w) = alias self._words {
+            if w.getSize() >= count * u32::size { return; }
+            w:.grow(count * u32::size);
+            alias w
+        } else {
+            let dmut w = self._shader
+                :.get()
+                :.getDevice()
+                :.getMemoryAllocator()
+                :.allocInFlightBuffer(
+                    count * u32::size,
+                    cast!u32(VkBufferUsageFlagBits::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                );
+            self._words = (alias w)?;
+            alias w
+        };
+
+        words:.setData(0us, copy [cast!u32(i) for i in 0us .. count]);
+    }
+
+    /**
+     * List what the instances of a shader of the forward pass draw
+     * @params:
+     *    - frustum: the volume the camera sees, the instances out of it left out
+     *    - eye: the position of the camera
+     * @returns: the draws of each instance seen, in no particular order
+     * */
+    pub fn listBlended(mut self, frustum: Frustum, eye: vec3)-> [BlendedDraw] {
+        let mut res: [BlendedDraw] = [];
+        for i, dmut b in alias self._batches.values {
+            for dmut n in alias b.nodes.values {
+                let sphere = n:.boundingSphere();
+                if n.culled || !frustum.intersects(sphere) || !frustum.intersects(n:.ownBounds()) { continue; }
+
+                let draws = copy [d for d in n.getDraws() if d.indexCount != 0u32];
+                if draws.len == 0us { continue; }
+
+                res ~= [
+                    BlendedDraw(n.uid, self._config.name, self._batches.keys[i], draws, (sphere.center - eye).length()),
+                ];
+            }
+        }
+
+        res
+    }
+
+    /**
      * @returns: the counters of the draws of the instances, at the last build of their commands
      * */
     pub fn drawStats(self)-> DrawStats {
@@ -1038,15 +1144,7 @@ pub class ShaderGroup {
      *    - images: the images of the scene, bound for the shaders reading the maps of the materials there
      * */
     pub fn layout(mut self, frame: u32, materials: (&StorageBufferObject)?, images: &ImageTable) {
-        if let Ok(dmut maps) = alias self._maps {
-            {
-                self._written[frame] = images.fill(alias maps, frame, self._written[frame]);
-            } catch {
-                err => {
-                    log::error #("Scene", "Failed to bind the images of the materials", err);
-                }
-            }
-        }
+        self:.bindImages(frame, images);
 
         for i, dmut b in alias self._batches.values {
             {
@@ -1070,6 +1168,71 @@ pub class ShaderGroup {
                 }
             }
         }
+    }
+
+    /**
+     * Bind the images of the scene for the shaders reading the maps of the materials there
+     * */
+    fn bindImages(mut self, frame: u32, images: &ImageTable) {
+        if let Ok(dmut maps) = alias self._maps {
+            {
+                self._written[frame] = images.fill(alias maps, frame, self._written[frame]);
+            } catch {
+                err => {
+                    log::error #("Scene", "Failed to bind the images of the materials", err);
+                }
+            }
+        }
+    }
+
+    /**
+     * Bind what a shader of the forward pass reads for the recording of a frame (see selectBlended)
+     * @params:
+     *    - frame: the frame being recorded
+     *    - materials: the materials of the scene
+     *    - images: the images of the scene
+     *    - lights: binds the lights of the scene and their shadows in the descriptor set given for the frame
+     * */
+    pub fn layoutBlended(
+        mut self,
+        frame: u32,
+        materials: (&StorageBufferObject)?,
+        images: &ImageTable,
+        lights: dg (dmut &DescriptorSet)-> void,
+    ) {
+        self:.bindImages(frame, images);
+        if let Ok(dmut light) = alias self._light { lights(alias light); }
+
+        for dmut b in alias self._batches.values {
+            b:.leaveOut();
+            b.set:.setBuffer(UniformNames::OBJECTS, self._objects.getBuffer(), frame);
+            if let Ok(w) = self._words { b.set:.setBuffer(UniformNames::INSTANCES, w, frame); }
+            if let Ok(m) = materials && b.set.hasBuffer(UniformNames::MATERIAL) {
+                b.set:.setBuffer(UniformNames::MATERIAL, m, frame-> cast!i32(frame));
+            }
+        }
+    }
+
+    /**
+     * Select a shader of the forward pass, the camera, the lights and the geometry its instances are drawn with
+     * @assume: they are bound for the frame (see layoutBlended)
+     * */
+    pub fn selectBlended(mut self, frame: u32, cmd: VkCommandBuffer)
+        throws BalderError
+    {
+        self._shader:.get().select(cmd);
+        self._camera.select(frame, cmd);
+        if let Ok(maps) = self._maps { maps.select(frame, cmd); }
+        if let Ok(light) = self._light { light.select(frame, cmd); }
+        self.selectGeometry(frame, cmd);
+    }
+
+    /**
+     * Select the resources of the materials of a key for the draws of the forward pass
+     * @assume: the shader is selected (see selectBlended)
+     * */
+    pub fn selectMaterial(self, key: [c8], frame: u32, cmd: VkCommandBuffer) {
+        if let Ok(b) = self._batches[key] { b.set.select(frame, cmd); }
     }
 
     /**
@@ -1413,6 +1576,10 @@ pub class ShaderGroup {
         window:.retire(alias self._camera);
         if let Ok(dmut maps) = alias self._maps { window:.retire(alias maps); }
         self._maps = none;
+        if let Ok(dmut light) = alias self._light { window:.retire(alias light); }
+        self._light = none;
+        if let Ok(dmut words) = alias self._words { window:.retire(alias words); }
+        self._words = none;
         window:.retire(alias self._geometry);
         window:.retire(alias self._objects);
         window:.retire(alias self._clusters);

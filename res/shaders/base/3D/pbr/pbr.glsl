@@ -1,6 +1,7 @@
 // The g-buffer of the metallic/roughness materials, compiled by pbr.frag, reading their maps in one array of textures, and
 // by pbr_bound.frag (BALDER_BOUND_MAPS), the maps bound one by one: on a device which cannot index such an array, and for the
-// materials made as graphs (BALDER_GRAPH, see SurfaceShader)
+// materials made as graphs (BALDER_GRAPH, see SurfaceShader); and of the forward pass drawing the blended ones (BALDER_FORWARD,
+// compiled by pbr_forward.frag and pbr_bound_forward.frag), the same surface being lit there rather than written in the g-buffer
 
 layout (location = 0) in vec3 inNormals;
 layout (location = 1) in vec2 inUV;
@@ -26,6 +27,16 @@ layout (location = 7) flat in uvec4 inDebug;
 // The position in world space, from the eye
 layout (location = 8) in vec3 inFromEye;
 
+#ifdef BALDER_FORWARD
+// The light of the surface, times what it hides of what is behind it, which alpha holds: the surfaces drawn from the farthest to
+// the closest are laid over each other, then over the scene by the composition
+layout (location = 0) out vec4 radiance;
+
+#include "../lighting/lighting.glsl"
+
+// The depth of the g-buffer, hiding the surfaces behind it: the pass has no depth of its own
+layout (set = LIGHTING_SET, binding = 3) uniform sampler2D sceneDepth;
+#else
 // The normal, folded by octEncode
 layout (location = 0) out vec2 normals;
 
@@ -41,6 +52,7 @@ layout (location = 4) out vec4 emissive;
 
 // The motion of the fragment since the frame before, in texture coordinates, the jitter of the projection left out
 layout (location = 5) out vec2 velocity;
+#endif
 
 #ifdef BALDER_BOUND_MAPS
 // The maps of the materials drawn together, those a material has not being white (the normal map flat)
@@ -87,6 +99,12 @@ struct Material {
 
     // How far under the surface the black of the height map is, in world units
     float heightDepth;
+
+    // How much the surface hides what is behind it, from 0 to 1, how it is blended (see BlendMode), and the depth over which it
+    // fades in front of what is behind it, in world units, read by the forward pass
+    float opacity;
+    uint blend;
+    float softness;
 };
 
 // The materials of the scene, by the index the material word of an object holds
@@ -104,6 +122,24 @@ const uint FIRST_CHANNEL_VIEW = 5u;
 // The debug view of the edges of the triangles, the g-buffer holding the colour of each triangle as for TRIANGLES, the
 // composition drawing the edges where it changes
 const uint WIREFRAME_VIEW = 4u;
+#endif
+
+#if defined (BALDER_GRAPH) || defined (BALDER_FORWARD)
+// The camera, laid out as the vertex shader reads it
+layout (set = 1, binding = 0) uniform Camera {
+    mat4 proj;
+    mat4 view;
+    mat4 viewProj;
+    vec3 eyePos;
+    float exposure;
+    mat4 prevViewProj;
+    uint debugView;
+
+#ifdef BALDER_GRAPH
+    // The seconds the scene was ticked for
+    float time;
+#endif
+} camera;
 #endif
 
 /**
@@ -179,6 +215,9 @@ vec2 motion () {
 // What a material writes in the g-buffer, the factors of the material multiplying it in the composition but its normal
 struct Surface {
     vec3 baseColor;
+
+    // How much the surface hides what is behind it, read by the forward pass only
+    float opacity;
     float occlusion;
     float metallic;
     float roughness;
@@ -230,7 +269,9 @@ Surface mappedSurface (Material mat, vec2 uv) {
     vec4 metallicRoughness = texel (metallicRoughnessMap, uv);
 
     Surface s;
-    s.baseColor = texel (baseColorMap, uv).rgb;
+    vec4 base = texel (baseColorMap, uv);
+    s.baseColor = base.rgb;
+    s.opacity = base.a;
     s.occlusion = texel (occlusionMap, uv).r;
     s.metallic = metallicRoughness.b;
     s.roughness = metallicRoughness.g;
@@ -281,7 +322,9 @@ Surface mappedSurface (Material mat, vec2 uv) {
     vec4 metallicRoughness = texel (mat.metallicRoughnessImage, uv, vec4 (1.0));
 
     Surface s;
-    s.baseColor = texel (mat.baseColorImage, uv, vec4 (1.0)).rgb;
+    vec4 base = texel (mat.baseColorImage, uv, vec4 (1.0));
+    s.baseColor = base.rgb;
+    s.opacity = base.a;
     s.occlusion = texel (mat.occlusionImage, uv, vec4 (1.0)).r;
     s.metallic = metallicRoughness.b;
     s.roughness = metallicRoughness.g;
@@ -344,20 +387,6 @@ vec2 seenThrough (Material mat, vec2 uv) {
 }
 
 #ifdef BALDER_GRAPH
-// The camera, laid out as the vertex shader reads it
-layout (set = 1, binding = 0) uniform Camera {
-    mat4 proj;
-    mat4 view;
-    mat4 viewProj;
-    vec3 eyePos;
-    float exposure;
-    mat4 prevViewProj;
-    uint debugView;
-
-    // The seconds the scene was ticked for
-    float time;
-} camera;
-
 // The position in world space, for the graph of the material (see SurfaceShader)
 vec3 inPosition = inFromEye + camera.eyePos;
 
@@ -448,6 +477,85 @@ vec3 debugColor () {
 }
 #endif
 
+#ifdef BALDER_FORWARD
+// The way a surface is blended as glass (see BlendMode): its reflections stay as strong however little it hides
+const uint BLEND_GLASS = 2u;
+
+// The bit of the material word set when the object is dimmed
+const uint DIMMED = 0x40000000u;
+
+/**
+ * @returns: the depth in the view of the camera of a point, from its depth
+ */
+float viewDepth (float d) {
+    mat4 p = camera.proj;
+    return (p [3][2] - d * p [3][3]) / (d * p [2][3] - p [2][2]);
+}
+
+/**
+ * @returns: the light of a blended surface times what it hides, and in alpha what it hides: nothing behind the g-buffer, and less
+ * and less as it comes close to it
+ */
+vec4 blended (Material mat, Surface s) {
+    float behind = texelFetch (sceneDepth, ivec2 (gl_FragCoord.xy), 0).x;
+    if (gl_FragCoord.z >= behind) {
+        discard;
+    }
+
+    float fade = 1.0;
+    if (mat.softness > 0.0) {
+        fade = clamp (abs (viewDepth (behind) - viewDepth (gl_FragCoord.z)) / mat.softness, 0.0, 1.0);
+    }
+
+    vec3 V = normalize (-inFromEye);
+    vec3 baseColor = s.baseColor * mat.baseColor;
+    vec3 emitted = s.emissive * mat.emissive * mat.emissiveStrength;
+    float metallic = s.metallic * mat.metallic, roughness = s.roughness * mat.roughness;
+    float occlusion = mix (1.0, s.occlusion, mat.occlusion);
+    float opacity = clamp (s.opacity * mat.opacity, 0.0, 1.0);
+
+#ifdef BALDER_DEBUG
+    // the debug views show the surface alone, hiding all that is behind it
+    if (camera.debugView >= FIRST_CHANNEL_VIEW) {
+        return vec4 (channel (camera.debugView, baseColor, roughness, metallic, s.normal, occlusion, emitted), 1.0);
+    }
+
+    if (camera.debugView != 0u) {
+        return vec4 (debugColor () * (0.3 + 0.7 * max (dot (s.normal, V), 0.0)), 1.0);
+    }
+#endif
+
+    LitSurface lit;
+    lit.N = s.normal;
+    lit.V = V;
+    lit.roughness = roughness;
+    lit.diffuse = baseColor * (1.0 - metallic);
+    lit.F0 = mix (vec3 (0.08 * mat.specular), baseColor, metallic);
+
+    // the light glass does not reflect goes through it but for what its colour stops: only what it scatters follows its opacity,
+    // and what it reflects is hidden from behind it
+    bool isGlass = mat.blend == BLEND_GLASS;
+    float hidden = opacity;
+    if (isGlass) {
+        lit.diffuse *= opacity;
+        vec3 F = lit.F0 + (1.0 - lit.F0) * pow (1.0 - max (dot (lit.N, V), 0.0), 5.0) * (1.0 - roughness);
+        hidden = mix (opacity, 1.0, max (max (F.r, F.g), F.b));
+    }
+
+    // the depth of the screen is not the one of the surface: no screen-space occlusion shades it
+    vec3 position = inFromEye + camera.eyePos;
+    vec3 color = shadeIndirect (lit, occlusion) + emitted + shadeDirections (lit, position);
+    for (uint i = 0u ; i < pointLights.nbLights ; i++) color += shadePoint (lit, position, i);
+    for (uint i = 0u ; i < spotLights.nbLights ; i++) color += shadeSpot (lit, position, i);
+
+#ifdef BALDER_DEBUG
+    if ((inMaterial & DIMMED) != 0u) color = dimmed (color);
+#endif
+
+    return vec4 (isGlass ? color : color * opacity, hidden) * fade;
+}
+#endif
+
 void main() {
     crossFade ();
 
@@ -467,6 +575,9 @@ void main() {
     applyGraph (mat, uv, s);
 #endif
 
+#ifdef BALDER_FORWARD
+    radiance = blended (mat, s);
+#else
     normals = octEncode (s.normal);
     albedo = vec4 (s.baseColor, s.occlusion);
     surface = vec2 (s.metallic, s.roughness);
@@ -483,4 +594,5 @@ void main() {
 
     materialID = inMaterial;
     velocity = motion ();
+#endif
 }

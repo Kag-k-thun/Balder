@@ -14,6 +14,11 @@ use ::vulkan::core;
 pub def SKIN_SUFFIX = "#skin";
 
 /**
+ * The suffix of the name of the variant of a raster shader drawing blended materials, after the one of its skinned variant
+ * */
+pub def FORWARD_SUFFIX = "#forward";
+
+/**
  * Load a shader config from a toml file
  * */
 pub fn loadShaderConfig(name: [c8])-> dmut &ShaderConfig
@@ -132,35 +137,73 @@ fn loadRaster(name: [c8], cfg: &Config)-> dmut &RasterShaderConfig
     result.shadow = if (cfg["shadow"]?).hasValue { loadRasterPasses(cfg, "shadow") } else { result.prepass };
 
     // Common
-    result.descSet = loadDescriptorSets(cfg);
+    result.descSet = loadDescriptorSets(copy [cfg]);
     result.pushConstant = loadPushConstant(cfg);
 
-    if let Ok(skin: &Dict) = cfg["skin"]? {
-        let dmut skinned = loadSkin(name, cfg, skin);
+    let skin = variantOf(name, cfg, "skin"), forward = variantOf(name, cfg, "forward");
+    if let Ok(f) = forward {
+        let dmut blended = loadForward(name ~ FORWARD_SUFFIX, cfg, copy [f]);
+        result.forward = (alias blended)?;
+    }
+
+    if let Ok(s) = skin {
+        let dmut skinned = loadVariant(name ~ SKIN_SUFFIX, cfg, copy [s]);
+        if let Ok(f) = forward {
+            let dmut blended = loadForward(name ~ SKIN_SUFFIX ~ FORWARD_SUFFIX, cfg, copy [s, f]);
+            skinned.forward = (alias blended)?;
+        }
+
         result.skin = (alias skinned)?;
-    } else if "skin" in cfg {
-        throw copy BalderError("The skin of a raster shader must be a dictionnary");
     }
 
     alias result
 }
 
 /**
- * Load the variant of a raster shader drawing skinned vertices, described by the [skin] table of its file:
- *    - [skin.vertex]: the vertex entries the skinned vertices hold besides those of the shader (previous...)
- *    - [skin.pass.<stage>]: the passes replacing those of the same stage (the vertex pass reading the entries added)
- * the rest of the variant (its depth prepass, its shadow passes, its descriptor sets, its push constants...) read from
- * the file as the shader is
- * @params:
- *    - name: the name of the shader
- *    - cfg: the file of the shader
- *    - skin: the [skin] table of the file
- * @returns: the configuration of the variant, named after the shader with SKIN_SUFFIX
+ * @returns: the table of a shader describing one of its variants, none when it has not this one
  * */
-fn loadSkin(name: [c8], cfg: &Config, skin: &Config)-> dmut &RasterShaderConfig
+fn variantOf(name: [c8], cfg: &Config, key: [c8])-> (&Config)?
     throws BalderError
 {
-    let dmut result = copy RasterShaderConfig(name ~ SKIN_SUFFIX);
+    if key !in cfg { return none; }
+    if let Ok(d: &Dict) = cfg[key]? { return (d)?; }
+    throw copy BalderError(f"The ${key} of the raster shader ${name} must be a dictionnary");
+}
+
+/**
+ * Load the variant of a raster shader drawing the blended materials, described by the [forward] table of its file (see
+ * loadVariant): it draws in one image, blended with what is there, without a depth of its own, a prepass nor a shadow
+ * */
+fn loadForward(name: [c8], cfg: &Config, tables: [&Config])-> dmut &RasterShaderConfig
+    throws BalderError
+{
+    let dmut result = loadVariant(name, cfg, tables);
+    result.blendsImage = true;
+    result.depth = false;
+    result.prepass = [];
+    result.shadow = [];
+
+    alias result
+}
+
+/**
+ * Load a variant of a raster shader, described by tables of its file, the [skin] one for the skinned vertices, the [forward] one
+ * for the blended materials, or both:
+ *    - [<table>.vertex]: the vertex entries the vertices hold besides those of the shader (previous...)
+ *    - [<table>.pass.<stage>]: the passes replacing those of the same stage (the vertex pass reading the entries added)
+ *    - [<table>.set.<context>]: the descriptor sets it has besides those of the shader
+ *    - [<table>.blend]: how it blends, in place of the shader
+ * the rest of the variant (its depth prepass, its shadow passes, its push constants...) read from the file as the shader is
+ * @params:
+ *    - name: the name of the variant, the one of the shader with SKIN_SUFFIX or FORWARD_SUFFIX
+ *    - cfg: the file of the shader
+ *    - tables: the tables describing the variant
+ * @returns: the configuration of the variant
+ * */
+fn loadVariant(name: [c8], cfg: &Config, tables: [&Config])-> dmut &RasterShaderConfig
+    throws BalderError
+{
+    let dmut result = copy RasterShaderConfig(name);
     result.depth = (cfg["depth"]?).toOr!{bool} (true);
     result.depthWrite = (cfg["depth-write"]?).toOr!{bool} (true);
     result.depthTest = (cfg["depth-test"]?).toOr!{bool} (true);
@@ -171,21 +214,21 @@ fn loadSkin(name: [c8], cfg: &Config, skin: &Config)-> dmut &RasterShaderConfig
     }
     result.shadow = if (cfg["shadow"]?).hasValue { loadRasterPasses(cfg, "shadow") } else { result.prepass };
 
-    result.descSet = loadDescriptorSets(cfg);
+    let mut sets = copy [cfg];
+    for t in tables { sets ~= [t]; }
+    result.descSet = loadDescriptorSets(sets);
     result.pushConstant = loadPushConstant(cfg);
 
     let dmut entries = loadVertexEntries(cfg);
-    if (skin["vertex"]?).hasValue {
-        for e, t in loadVertexEntries(skin) {
-            entries[e] = t;
+    let dmut passes  = loadRasterPasses(cfg, "pass");
+    for table in tables {
+        if (table["blend"]?).hasValue { result.blend = loadBlend(table); }
+        if (table["vertex"]?).hasValue {
+            for e, t in loadVertexEntries(table) { entries[e] = t; }
         }
-    }
 
-    result.entries = entries;
-
-    let dmut passes = loadRasterPasses(cfg, "pass");
-    if (skin["pass"]?).hasValue {
-        for p in loadRasterPasses(skin, "pass") {
+        if !(table["pass"]?).hasValue { continue; }
+        for p in loadReplacedPasses(table) {
             let mut replaced = false;
             for i in 0us .. passes.len if passes[i].stage == p.stage {
                 passes[i] = p;
@@ -193,11 +236,12 @@ fn loadSkin(name: [c8], cfg: &Config, skin: &Config)-> dmut &RasterShaderConfig
             }
 
             if !replaced {
-                throw copy BalderError("The skin of the shader " ~ name ~ " replaces a stage the shader does not have");
+                throw copy BalderError(f"The shader ${name} replaces a stage it does not have");
             }
         }
     }
 
+    result.entries = entries;
     result.passes = passes;
     alias result
 }
@@ -223,7 +267,7 @@ fn loadCompute(name: [c8], cfg: &Config)-> dmut &ComputeShaderConfig
     result.pass = loadComputePass(cfg);
 
     // Common
-    result.descSet = loadDescriptorSets(cfg);
+    result.descSet = loadDescriptorSets(copy [cfg]);
     result.pushConstant = loadPushConstant(cfg);
 
     alias result
@@ -378,10 +422,7 @@ fn loadRasterPasses(cfg: &Config, key: [c8])-> dmut [ShaderPass]
 
         set[index] = true;
 
-        let mut sh = ShaderPass();
-        sh.stage = loadStage(p);
-        sh.mainFunc = if let Ok(v) = c["function"].to![c8]()? { v } else { "main" };
-        sh.shaderFile = c["shader"].to![c8]();
+        let sh = loadPass(p, c);
 
         if index == 0 && sh.stage != VkShaderStageFlagBits::VK_SHADER_STAGE_VERTEX_BIT {
             throw copy BalderError("Raster shader always start with a vertex pass");
@@ -391,6 +432,46 @@ fn loadRasterPasses(cfg: &Config, key: [c8])-> dmut [ShaderPass]
     }
 
     alias passes
+} catch {
+    err => {
+        throw copy BalderError(std::format::format("Failed to read shader configuration file => \n\t{}", err));
+    }
+}
+
+/**
+ * Load the passes a variant of a raster shader replaces, in no particular order
+ * */
+fn loadReplacedPasses(table: &Config)-> [ShaderPass]
+    throws BalderError
+{
+    let mut passes: [ShaderPass] = [];
+    if let Ok(d: &Dict) = table["pass"]? {
+        for p, c in d[] { passes ~= [loadPass(p, c)]; }
+    } else {
+        throw copy BalderError("Raster shader passes, must be a dictionnary");
+    }
+
+    passes
+} catch {
+    err => {
+        throw copy BalderError(std::format::format("Failed to read shader configuration file => \n\t{}", err));
+    }
+}
+
+/**
+ * Load a pass of a raster shader
+ * @params:
+ *    - stage: the name of its stage
+ *    - cfg: its table
+ * */
+fn loadPass(stage: [c8], cfg: &Config)-> ShaderPass
+    throws BalderError
+{
+    let mut sh = ShaderPass();
+    sh.stage = loadStage(stage);
+    sh.mainFunc = if let Ok(v) = cfg["function"].to![c8]()? { v } else { "main" };
+    sh.shaderFile = cfg["shader"].to![c8]();
+    sh
 } catch {
     err => {
         throw copy BalderError(std::format::format("Failed to read shader configuration file => \n\t{}", err));
@@ -467,21 +548,21 @@ fn loadGroupSizes(cfg: &Config)-> [u32; 3]
  * ====================================================================================================
  */
 
-fn loadDescriptorSets(cfg: &Config)-> dmut [DescriptorContext => DescriptorSetConfig]
+/**
+ * Load the descriptor sets of a shader, numbered in the order of DescriptorContextNames
+ * @params:
+ *    - tables: the tables holding them, the file of the shader and those of a variant
+ * */
+fn loadDescriptorSets(tables: [&Config])-> dmut [DescriptorContext => DescriptorSetConfig]
     throws BalderError
 {
-    let d = if let Ok(d: &Dict) = cfg["set"]? { d } else {
-        if "set" in cfg {
-            throw copy BalderError("Descriptor set configuration must be a dictionnary");
-        } else return copy [];
-    };
-
     let dmut result: [DescriptorContext => DescriptorSetConfig] = copy [];
-    for a, k in d[] {
-        let context = loadSetContext(a);
-        let sub     = loadSubSet(k);
-
-        result[context] = sub;
+    for cfg in tables if "set" in cfg {
+        if let Ok(d: &Dict) = cfg["set"]? {
+            for a, k in d[] { result[loadSetContext(a)] = loadSubSet(k); }
+        } else {
+            throw copy BalderError("Descriptor set configuration must be a dictionnary");
+        }
     }
 
     let mut i = 0u32;

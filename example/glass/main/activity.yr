@@ -1,0 +1,323 @@
+in activity;
+
+use balder::math::_;
+use balder::core::{_, application::_};
+use balder::interface;
+use balder::interface::widget::layout::_;
+use balder::scene::{asset::_, asset::assets, asset::material_asset, asset::mesh_asset};
+use balder::scene::node::node3D::{_, camera, light, mesh_instance};
+use balder::scene::node::node3D::visual::material::{_, blend_mode, maps};
+use balder::utils::log;
+
+use sdl3::mouse;
+
+use std::{math, time};
+use std::algorithm::comparison;
+
+/**
+ * The speed the camera turns at, in degrees a second, the angle it starts at, and whether the blended materials are left out,
+ * set by '--turn', '--yaw' and '--opaque'
+ * */
+pub lazy dmut __TURN__   = copy [12.0f];
+pub lazy dmut __YAW__    = copy [20.0f];
+pub lazy dmut __OPAQUE__ = copy [false];
+
+/**
+ * The point the camera turns about
+ * */
+def CENTRE = makeVec3(0.0f, 1.2f, 0.0f);
+
+/**
+ * The colours of the panes of glass, one behind the other
+ * */
+def PANES = [(0.9f, 0.15f, 0.1f), (0.1f, 0.7f, 0.2f), (0.1f, 0.3f, 0.95f)];
+
+/**
+ * The blended materials to look at: panes of glass one behind the other, their order following the camera, a pool whose water
+ * fades on the slope of its shore, a glass ball, and two ghosts, a head and a fox running, among opaque objects the sun, a lamp
+ * and an environment light; the camera turns by itself, the right button turns it, the wheel zooms
+ * */
+pub class GlassActivity over Activity {
+
+    let dmut _scene: (&Scene)?           = none;
+    let dmut _cam: (&PerspectiveCamera)? = none;
+
+    // The camera turning about the centre: its yaw and its pitch, in degrees, and its distance
+    let mut _yaw: f32              = __YAW__[0];
+    let mut _pitch: f32            = -18.0f;
+    let mut _distance: f32         = 9.0f;
+    let mut _turning: bool         = false;
+    let mut _turnStart: (i32, i32) = (0, 0);
+
+    pub self (uid: usize, dmut app: &Application, dmut window: &Window)
+        with super(uid, alias app, alias window)
+    {}
+
+    over onStart(mut self) {
+        self.input:.quit():.connect(self.box, &self:.onQuit);
+        self.input:.mouse(MouseInfo(SDL_BUTTON_RIGHT, KeyEvent::DOWN)):.connect(self.box, &self:.onTurnStart);
+        self.input:.mouse(MouseInfo(SDL_BUTTON_RIGHT, KeyEvent::RELEASE)):.connect(self.box, &self:.onTurnEnd);
+        self.input:.mouseMotion():.connect(self.box, &self:.onMouseMove);
+        self.input:.mouseWheel():.connect(self.box, &self:.onWheel);
+
+        {
+            self.gui:.loadStyleFile("res:/config/glass.style");
+            self.gui:.loadGUIFile("res:/config/glass.gui");
+            if let Ok(dmut w: &Scene3DLayout) = self.gui:.find("scene") {
+                self._scene = w:.getScene();
+            }
+
+            if let Ok(dmut s: &Scene) = alias self._scene {
+                s.ambientOcclusion = true;
+                s:.setEnvironment("res:/environments/kloofendal_48d_partly_cloudy_1k.hdr");
+                self:.createLights(alias s);
+                self:.createGround(alias s);
+                self:.createOpaque(alias s);
+                if !__OPAQUE__[0] { self:.createBlended(alias s); }
+                self:.createCamera(alias s);
+            }
+        } catch {
+            err => {
+                log::error #("Glass", "Failed to create the scene", err);
+            }
+        }
+    }
+
+    over onUpdate(mut self, delta: Duration) {
+        if !self._turning { self._yaw += __TURN__[0] * cast!f32(delta.allMicros) / 1_000_000.0f; }
+
+        // the camera moved between two frames, never in the middle of one
+        self.window:.lockFrame();
+        self:.followCentre();
+        self.window:.unlockFrame();
+    }
+
+    pub fn onQuit(mut self) {
+        self.app:.close(alias self);
+    }
+
+    pub fn onTurnStart(mut self, x: i32, y: i32, _: MouseInfo) {
+        self._turning = true;
+        self._turnStart = (x, y);
+    }
+
+    pub fn onTurnEnd(mut self, _: i32, _: i32, _: MouseInfo) {
+        self._turning = false;
+    }
+
+    pub fn onMouseMove(mut self, x: i32, y: i32, _: f32, _: f32) {
+        if !self._turning { return; }
+
+        self._yaw -= cast!f32(x - self._turnStart._0) * 0.3f;
+        self._pitch = clamp(self._pitch - cast!f32(y - self._turnStart._1) * 0.3f, -85.0f, -2.0f);
+        self._turnStart = (x, y);
+    }
+
+    pub fn onWheel(mut self, _: i32, _: i32, _: i32, y: i32) {
+        self._distance = clamp(self._distance - cast!f32(y) * 0.5f, 2.0f, 30.0f);
+    }
+
+    /**
+     * @returns: a material of the example
+     * @params:
+     *    - blend: how it is blended
+     *    - opacity: how much it hides what is behind it
+     * */
+    fn material(
+        self,
+        name: [c8],
+        color: vec3,
+        roughness: f32,
+        blend: BlendMode = BlendMode::OPAQUE,
+        opacity: f32 = 1.0f,
+        softness: f32 = 0.05f,
+    )-> &MaterialAsset {
+        let mut c = MaterialConfig();
+        c.baseColor = color;
+        c.roughness = roughness;
+        c.blend = blend;
+        c.opacity = opacity;
+        c.softness = softness;
+        copy MaterialAsset(name, name, config-> c)
+    }
+
+    /**
+     * Place a built-in mesh drawn with a material
+     * */
+    fn place(
+        mut self,
+        dmut s: &Scene,
+        name: [c8],
+        mesh: [c8],
+        m: &MaterialAsset,
+        at: vec3,
+        size: vec3,
+    )-> dmut &MeshInstance3D
+        throws BalderError
+    {
+        let dmut n = copy MeshInstance3D(
+            name,
+            alias s:.getRootNode(),
+            alias Assets::mesh(mesh),
+            materials-> copy [(m)?],
+        );
+        n.position = at;
+        n.scale = size;
+        alias n
+    }
+
+    fn createLights(mut self, dmut s: &Scene) {
+        let dmut sun = copy Light("sun", s:.getRootNode(), castShadow-> true);
+        sun.direction = makeVec3(-0.5f, -1.0f, -0.4f);
+        sun.intensity = 2.5f;
+        sun.color = makeVec3(1.0f, 0.95f, 0.85f);
+
+        let dmut lamp = copy Light("lamp", s:.getRootNode(), castShadow-> true);
+        lamp.type = LightType::POINT;
+        lamp.position = makeVec3(-1.5f, 2.6f, 1.8f);
+        lamp.range = 8.0f;
+        lamp.intensity = 12.0f;
+        lamp.color = makeVec3(1.0f, 0.6f, 0.3f);
+    }
+
+    /**
+     * The ground, and the slope the water of the pool ends on
+     * */
+    fn createGround(mut self, dmut s: &Scene)
+        throws BalderError
+    {
+        let ground = self.material("ground", makeVec3(0.22f, 0.2f, 0.17f), 0.9f);
+        self:.place(alias s, "floor", MeshAsset::PLANE, ground, vec3(), makeVec3(40.0f, 1.0f, 40.0f));
+        let dmut slope = self:.place(
+            alias s,
+            "slope",
+            MeshAsset::CUBE,
+            ground,
+            makeVec3(-3.6f, -0.9f, -1.0f),
+            makeVec3(3.0f, 1.0f, 4.0f),
+        );
+        slope.rotation = makeVec3(0.0f, 0.0f, math::utils::radian(20.0f));
+    }
+
+    fn createOpaque(mut self, dmut s: &Scene)
+        throws BalderError
+    {
+        let mut x = -3.0f;
+        for i in 0 .. 7 {
+            let c = if i % 2 == 0 { makeVec3(0.8f, 0.75f, 0.7f) } else { makeVec3(0.15f, 0.15f, 0.18f) };
+            self:.place(
+                alias s,
+                f"pillar ${i}",
+                MeshAsset::CUBE,
+                self.material(f"pillar ${i}", c, 0.7f),
+                makeVec3(x, 0.0f, -3.5f),
+                makeVec3(0.45f, 3.0f, 0.45f),
+            );
+            x += 1.0f;
+        }
+
+        self:.place(
+            alias s,
+            "ball",
+            MeshAsset::SPHERE,
+            self.material("ball", makeVec3(0.9f, 0.7f, 0.1f), 0.3f),
+            makeVec3(0.6f, 0.0f, -0.35f),
+            makeVec3(0.9f, 0.9f, 0.9f),
+        );
+    }
+
+    fn createBlended(mut self, dmut s: &Scene)
+        throws BalderError
+    {
+        for i, p in PANES {
+            self:.place(
+                alias s,
+                f"pane ${i}",
+                MeshAsset::CUBE,
+                self.material(
+                    f"pane ${i}",
+                    makeVec3(p._0, p._1, p._2),
+                    0.05f,
+                    blend-> BlendMode::GLASS,
+                    opacity-> 0.35f,
+                ),
+                makeVec3(0.4f + cast!f32(cast!u32(i)) * 0.5f, 0.0f, 0.4f + cast!f32(cast!u32(i)) * 0.7f),
+                makeVec3(1.6f, 1.8f, 0.04f),
+            );
+        }
+
+        self:.place(
+            alias s,
+            "bubble",
+            MeshAsset::SPHERE,
+            self.material("bubble", makeVec3(0.9f, 0.95f, 1.0f), 0.02f, blend-> BlendMode::GLASS, opacity-> 0.05f),
+            makeVec3(2.6f, 0.0f, -1.4f),
+            makeVec3(1.4f, 1.4f, 1.4f),
+        );
+        self:.place(
+            alias s,
+            "water",
+            MeshAsset::PLANE,
+            self.material(
+                "water",
+                makeVec3(0.02f, 0.2f, 0.25f),
+                0.08f,
+                blend-> BlendMode::GLASS,
+                opacity-> 0.6f,
+                softness-> 0.6f,
+            ),
+            makeVec3(-3.6f, 0.12f, -1.0f),
+            makeVec3(3.4f, 1.0f, 4.0f),
+        );
+
+        let ghost = self.material(
+            "ghost",
+            makeVec3(0.6f, 0.8f, 1.0f),
+            0.6f,
+            blend-> BlendMode::BLENDED,
+            opacity-> 0.4f,
+            softness-> 0.3f,
+        );
+        let dmut head = copy MeshInstance3D(
+            "head",
+            alias s:.getRootNode(),
+            alias Assets::mesh("res:/models/suzanne/Suzanne.gltf"),
+            materials-> copy [(ghost)?],
+        );
+        head.position = makeVec3(-1.2f, 0.4f, -0.9f);
+        head.scale = makeVec3(1.4f, 1.4f, 1.4f);
+
+        let dmut fox = copy MeshInstance3D(
+            "fox",
+            alias s:.getRootNode(),
+            alias Assets::mesh("res:/models/fox/Fox.gltf"),
+            materials-> copy [(ghost)?],
+        );
+        fox.position = makeVec3(-1.0f, 0.0f, 1.6f);
+        fox.scale = makeVec3(1.6f, 1.6f, 1.6f);
+        fox:.play("Run");
+    }
+
+    fn createCamera(mut self, dmut s: &Scene) {
+        let dmut cam = copy PerspectiveCamera("cam", s:.getRootNode());
+        cam.fov = 50.0f;
+        cam.far = 200.0f;
+        self._cam = (alias cam)?;
+        self:.followCentre();
+    }
+
+    /**
+     * Place the camera about the centre, along the yaw and the pitch
+     * */
+    fn followCentre(mut self) {
+        if let Ok(dmut cam) = alias self._cam {
+            let pitch = math::utils::radian(self._pitch), yaw = math::utils::radian(self._yaw);
+            let look     = makeVec3(-cos(pitch) * sin(yaw), sin(pitch), -cos(pitch) * cos(yaw));
+            let position = CENTRE - look * self._distance;
+            if position != cam.position {
+                cam.position = position;
+                cam.target = CENTRE;
+            }
+        }
+    }
+}

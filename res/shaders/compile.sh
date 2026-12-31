@@ -1,6 +1,6 @@
 #! /bin/bash
 # Compile the shaders of the engine next to their sources (x.frag gives x.frag.spv), the ones changed since their last
-# compilation, or whose directory holds a .glsl they may include changed since: the dev build, with the debug views and the outline of the editor (BALDER_DEBUG); the export of a game
+# compilation, or all of them when a .glsl they may include changed since: the dev build, with the debug views and the outline of the editor (BALDER_DEBUG); the export of a game
 # compiles the shaders it ships again without them (see ShaderBuild)
 
 flags="-DBALDER_DEBUG"
@@ -21,7 +21,7 @@ all="$verts $frags $comps"
 for v in $all
 do
     res="$v.spv"
-    included=$(find "$(dirname "$v")" -maxdepth 1 -name '*.glsl' -newer "$res" 2> /dev/null)
+    included=$(find ./ -name '*.glsl' -newer "$res" 2> /dev/null)
     if [[ $force == 1 || ! -f $res || $v -nt $res || -n $included ]]; then
         echo "[INFO] compile shader $v"
         glslc $flags $v -o $res || exit 1

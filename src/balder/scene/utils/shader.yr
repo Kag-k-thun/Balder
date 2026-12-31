@@ -5,18 +5,19 @@ use balder::core::application::{refcount, window};
 use balder::core::config::shader;
 use balder::core::config::shader::_;
 use balder::core::shader;
+use balder::core::shader::desc_set;
 use balder::core::shader::buffers::_;
 use balder::math::{bounds, matrix, vector};
 use balder::scene::node::node3D::camera;
 use balder::scene::node::node3D::visual;
 use balder::scene::node::node3D::visual::{material, mesh};
-use balder::scene::utils::{batch, cull, draw_stats, frame_motion, image_table, material, pyramid, shadow_map, visibility};
+use balder::scene::utils::{batch, blended_draw, cull, draw_stats, frame_motion, image_table, material, pyramid, shadow_map, visibility};
 use balder::scene::utils::light;
 use balder::scene::utils::light::{direction, point, spot};
 use balder::utils;
 use balder::utils::dense_map;
 
-use std::time;
+use std::{algorithm::sorting, time};
 
 use ::vulkan::core;
 
@@ -214,6 +215,18 @@ pub record ShaderNodeScene {
         let dmut _subpass: (&DrawSubpass)? = none;
     }
 
+    prv { // Forward
+
+        // The subpass of the forward pass, drawing the blended materials
+        let dmut _forward: (&DrawSubpass)? = none;
+
+        // The uniforms of the lights of the scene, by their names in the shaders of the forward pass
+        let mut _lighting: [([c8], &UniformBufferObject)] = [];
+
+        // What the forward pass draws, from the farthest instance to the closest (see sortBlended)
+        let mut _blended: [BlendedDraw] = [];
+    }
+
     /*!
      * ====================================================================================================
      * ====================================================================================================
@@ -236,8 +249,17 @@ pub record ShaderNodeScene {
      * @params:
      *    - depth: the name of the depth of the deferred in the render graph of the window
      *    - subPass: the subpass of the deferred, the shaders drawing in it
+     *    - forward: the subpass of the forward pass, the shaders of the blended materials drawing in it
+     *    - lighting: the uniforms of the lights of the scene, by their names in the shaders of the forward pass
      * */
-    pub fn configure(mut self, dmut win: &Window, depth: [c8], dmut subPass: &DrawSubpass)
+    pub fn configure(
+        mut self,
+        dmut win: &Window,
+        depth: [c8],
+        dmut subPass: &DrawSubpass,
+        dmut forward: &DrawSubpass,
+        lighting: [([c8], &UniformBufferObject)],
+    )
         throws BalderError
     {
         self:.dispose();
@@ -251,6 +273,8 @@ pub record ShaderNodeScene {
         self._window = (alias win)?;
         self._depth = depth;
         self._subpass = (alias subPass)?;
+        self._forward = (alias forward)?;
+        self._lighting = lighting;
     }
 
     /*!
@@ -339,6 +363,13 @@ pub record ShaderNodeScene {
             stats.commands += s.commands;
             stats.instances += s.instances;
             stats.triangles += s.triangles;
+        }
+
+        // the blended ones, each drawn by commands of its own
+        for b in self._blended {
+            stats.commands += b.draws.len;
+            stats.instances += b.draws.len;
+            for d in b.draws { stats.triangles += cast!usize(d.indexCount / 3u32); }
         }
 
         stats
@@ -467,13 +498,16 @@ pub record ShaderNodeScene {
         throws BalderError
     {
         let own = self:.drawnWith(material.shaderConfig);
-        let shCfg = if !mesh.skin.hasValue { own } else if let Ok(skinned) = own.skin { skinned } else {
+        let opaque = if !mesh.skin.hasValue { own } else if let Ok(skinned) = own.skin { skinned } else {
             throw copy BalderError("The shader " ~ own.name ~ " draws no skinned vertices (no [skin] table)");
         };
 
+        let shCfg = if !material.isForward { opaque } else { opaque .forward ?? opaque };
+
         if shCfg.name !in self._groups {
             if let Ok(dmut win) = alias self._window {
-                if let Ok(dmut sub) = alias self._subpass {
+                let dmut target = if shCfg.blendsImage { alias self._forward } else { alias self._subpass };
+                if let Ok(dmut sub) = alias target {
                     let dmut shader = win:.loadResource!{&RasterShader} (
                         shCfg.name,
                         shCfg,
@@ -488,6 +522,7 @@ pub record ShaderNodeScene {
                         g:.setCamera(cam);
                     }
 
+                    g:.setLighting(self._lighting);
                     if mesh.skin.hasValue {
                         {
                             g:.skinWith(alias self:.loadSkin(alias win));
@@ -499,7 +534,7 @@ pub record ShaderNodeScene {
                         }
                     }
 
-                    if self._gpuCulling {
+                    if self._gpuCulling && !g.isForward {
                         if let Ok(dmut c) = alias self._cull {
                             let dmut cullShader = alias c:.getShader();
                             g:.setCulling(alias win, (alias cullShader)?);
@@ -570,6 +605,13 @@ pub record ShaderNodeScene {
         self._nodes:.remove(node.uid);
         self._waiting:.remove(node.uid);
         self._shaderOf:.remove(node.uid);
+
+        // a frame recorded before the next sort does not draw it
+        for b in self._blended if b.owner == node.uid {
+            self._blended = copy [d for d in self._blended if d.owner != node.uid];
+            break;
+        }
+
         self._visibility:.remove(node);
 
         if let Ok(dmut win) = alias self._window {
@@ -686,7 +728,7 @@ pub record ShaderNodeScene {
         }
 
         self._gpuCulling = enabled;
-        for dmut g in alias self._groups.values {
+        for dmut g in alias self._groups.values if !g.isForward {
             g:.setCulling(alias win, alias cullShader);
         }
 
@@ -743,9 +785,33 @@ pub record ShaderNodeScene {
 
         self._sortedEye = eye;
         self._sortedUpdate = update;
-        for dmut g in alias self._groups.values {
+        for dmut g in alias self._groups.values if !g.isForward {
             g:.sort(eye);
         }
+    }
+
+    /**
+     * Find what the forward pass draws: the instances of the blended materials the camera sees, from the farthest to the
+     * closest, whatever their shaders, each laid over those behind it
+     * @info: an instance is sorted by its centre, two of them going through each other, or one around the other, being drawn one
+     * after the other all the same; the triangles of one are drawn in the order of its mesh
+     * @params:
+     *    - camera: the camera of the scene
+     * @returns: true iif it changed, the forward pass having to be recorded again
+     * */
+    pub fn sortBlended(mut self, camera: &Camera)-> bool {
+        if !self.hasBlended() && self._blended.len == 0us { return false; }
+
+        let frustum                   = Frustum(camera.viewProj);
+        let dmut found: [BlendedDraw] = [];
+        for dmut g in alias self._groups.values if g.isForward { found ~= g:.listBlended(frustum, camera.eye); }
+        sort(alias found, |a, b| => a.isBehind(b));
+
+        let mut same = found.len == self._blended.len;
+        for i in 0us .. found.len if same { same = found[i].isSame(self._blended[i]); }
+
+        self._blended = found;
+        !same
     }
 
     /*!
@@ -950,6 +1016,9 @@ pub record ShaderNodeScene {
      * Draw the nodes of a shader casting shadows in a shadow map, when it is drawn
      * */
     fn castGroupShadows(mut self, dmut g: &ShaderGroup, map: ShadowMap) {
+        // the light goes through the blended surfaces
+        if g.isForward { return; }
+
         let key: u32 = map;
         if let Ok(dmut win) = alias self._window {
             if let Ok(dmut t) = alias self._shadowMaps[key] {
@@ -1104,7 +1173,54 @@ pub record ShaderNodeScene {
     pub fn prepare(mut self, frame: u32) {
         let materials = self._materials.getSBO();
         for dmut g in alias self._groups.values {
-            g:.layout(frame, materials, self._images);
+            if !g.isForward { g:.layout(frame, materials, self._images); }
+        }
+    }
+
+    /**
+     * @returns: true iif a material of the scene is blended, the forward pass drawing it
+     * */
+    pub fn hasBlended(self)-> bool {
+        for g in self._groups.values if g.isForward { return true; }
+        false
+    }
+
+    /**
+     * Bind what the shaders of the blended materials read, before the forward pass is recorded
+     * @params:
+     *    - frame: the frame being recorded
+     *    - lights: binds the lights of the scene and their shadows in the descriptor set given for the frame
+     * */
+    pub fn prepareBlended(mut self, frame: u32, lights: dg (dmut &DescriptorSet)-> void) {
+        let materials = self._materials.getSBO();
+        for dmut g in alias self._groups.values if g.isForward {
+            g:.layoutBlended(frame, materials, self._images, lights);
+        }
+    }
+
+    /**
+     * Record the draws of the blended materials, in the order of the last sort (see sortBlended)
+     * @assume: what their shaders read is bound (see prepareBlended)
+     * @params:
+     *    - frame: the frame being recorded
+     *    - cmd: the command buffer of the forward pass
+     * */
+    pub fn drawBlended(mut self, frame: u32, cmd: VkCommandBuffer) {
+        let mut last: (BlendedDraw)? = none, mut isReady = false;
+        for b in self._blended {
+            let isSameShader   = if let Ok(l) = last { l.shader == b.shader } else { false };
+            let isSameMaterial = if let Ok(l) = last { isSameShader && l.material == b.material } else { false };
+            last = b?;
+
+            if !isSameShader { isReady = self:.selectBlended(b.shader, frame, cmd); }
+            if !isReady { continue; }
+            if !isSameMaterial {
+                if let Ok(g) = self._groups[b.shader] { g.selectMaterial(b.material, frame, cmd); }
+            }
+
+            for d in b.draws {
+                vkCmdDrawIndexed(cmd, d.indexCount, 1u32, d.firstIndex, d.vertexOffset, d.word);
+            }
         }
     }
 
@@ -1137,7 +1253,7 @@ pub record ShaderNodeScene {
             let dmut cmd = copy CullCommandAllocator(alias pass);
             {
                 if !late {
-                    for dmut g in alias self._groups.values {
+                    for dmut g in alias self._groups.values if !g.isForward {
                         g:.clearCounters(alias cmd);
                     }
 
@@ -1148,14 +1264,14 @@ pub record ShaderNodeScene {
 
                 // the late phase culls the clusters of the objects the first one listed
                 if !late {
-                    for dmut g in alias self._groups.values {
+                    for dmut g in alias self._groups.values if !g.isForward {
                         g:.cullObjects(frame, alias cmd, width, height, threshold);
                     }
 
                     cmd:.afterObjects();
                 }
 
-                for dmut g in alias self._groups.values {
+                for dmut g in alias self._groups.values if !g.isForward {
                     g:.cullClusters(frame, alias cmd, late, width, height, levels);
                 }
 
@@ -1205,7 +1321,7 @@ pub record ShaderNodeScene {
      *            CPU), true for those of the second one
      * */
     pub fn drawGroups(mut self, frame: u32, dmut cmd: &IndexedDrawCommandAllocator, late: bool) {
-        for i, dmut g in alias self._groups.values {
+        for i, dmut g in alias self._groups.values if !g.isForward {
             {
                 g:.drawDepth(frame, alias cmd, late);
             } catch {
@@ -1215,7 +1331,7 @@ pub record ShaderNodeScene {
             }
         }
 
-        for i, dmut g in alias self._groups.values {
+        for i, dmut g in alias self._groups.values if !g.isForward {
             {
                 g:.draw(frame, alias cmd, late);
             } catch {
@@ -1227,11 +1343,30 @@ pub record ShaderNodeScene {
     }
 
     /**
+     * Select a shader of the forward pass with what it reads (see ShaderGroup::selectBlended)
+     * @returns: false when it cannot be, its instances not drawn
+     * */
+    fn selectBlended(mut self, shader: [c8], frame: u32, cmd: VkCommandBuffer)-> bool {
+        if let Ok(dmut g) = alias self._groups :[shader] {
+            {
+                g:.selectBlended(frame, cmd);
+                return true;
+            } catch {
+                err => {
+                    log::error #("Scene", "Failed to draw the blended nodes of the shader", shader, err);
+                }
+            }
+        }
+
+        false
+    }
+
+    /**
      * Record the copy of the counters of the cull passes for the CPU, once their commands are written
      * */
     fn readBack(mut self, dmut cmd: &CullCommandAllocator) {
         cmd:.beforeReadBack();
-        for dmut g in alias self._groups.values {
+        for dmut g in alias self._groups.values if !g.isForward {
             g:.readBack(alias cmd);
         }
 
@@ -1318,6 +1453,9 @@ pub record ShaderNodeScene {
             }
 
             self._groups:.clear();
+            self._blended = [];
+            self._lighting = [];
+            self._forward = none;
             self._fading = [];
             self._lodRequests = copy [];
             self._lodSelected = false;

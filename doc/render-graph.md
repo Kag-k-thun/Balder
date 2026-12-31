@@ -130,7 +130,7 @@ cd tools && gyllir build
 ## The graph of a scene
 
 With shadows, the culling on the GPU (the default when the device allows it), the occlusion culling and the ambient
-occlusion (`./demo --shadows --occlusion --ambient-occlusion`):
+occlusion (`./demo --shadows --occlusion --ambient-occlusion`), and a material blended for the forward pass (`./glass`):
 
 ```mermaid
 flowchart LR
@@ -150,6 +150,9 @@ flowchart LR
     subgraph occlusion
         depths[occlusion_depths] --> horizons[occlusion_horizons] --> blur_x[occlusion_blur_x] --> blur_y[occlusion_blur_y]
     end
+    subgraph forward
+        blended[forward]
+    end
     subgraph compose
         composition[compose] --> taa[post_taa: resolve, history, sharpen] --> bloom[post_bloom: 6 down, 5 up, 1 added] --> vignette[post_vignette] --> tonemap[post_tonemap] --> lut[post_lut]
     end
@@ -160,6 +163,11 @@ flowchart LR
     skin -. vertex input .-> deferred
     skin -. vertex input .-> shadow
     skin -. vertex input .-> local_shadow
+    skin -. vertex input .-> forward
+    deferred -. fragment shader .-> forward
+    shadow -. fragment shader .-> forward
+    local_shadow -. fragment shader .-> forward
+    forward -. compute shader .-> compose
     deferred -. compute shader .-> occlusion
     deferred -. compute shader .-> compose
     occlusion -. compute shader .-> compose
@@ -180,6 +188,7 @@ flowchart LR
 | `shadow_atlas_still`, `local_shadow_atlas_still` | persistent, as the atlas they are named after, when its views are kept | the casters staying still, in the same tiles (see The casters staying still) | the shadow map they are named after (its tiles copied) |
 | `occlusion_coarse` | transient (`R32_SFLOAT`, storage, 4 times smaller than the g-buffer) | the coarse depth of the ambient occlusion | the horizons |
 | `occlusion_noisy`, `occlusion_rows`, `occlusion_out` | transient (`R16G16_SFLOAT`, storage, `occlusionScale` times the size of the g-buffer) | the horizons of the ambient occlusion, its blur along the rows, its blur along the columns | the blur along the rows, the blur along the columns, the composition (optional) |
+| `blended` | transient (`R16G16B16A16_SFLOAT`, a colour attachment) | the forward pass, while a material of the scene is blended | the composition (optional) |
 | `radiance` | transient (`R16G16B16A16_SFLOAT`, storage) | the composition (the light the camera sees, linear and unbounded) | the first pass of the post-process chain |
 | `post_<effect>_out` | transient (`R16G16B16A16_SFLOAT` before the tone mapping, `R8G8B8A8_UNORM` after it, storage) | the last pass of an effect of the post-process chain, but the last effect | the first pass of the next effect |
 | `post_taa_resolved` | transient (`R16G16B16A16_SFLOAT`, storage) | the resolve of the anti-aliasing (the frame blended with the history) | the copy into the history, the sharpening |
@@ -209,6 +218,36 @@ keep their views; the export of a game compiles the shaders it ships without it 
 The two high bits of the material word of an object are flags, not part of the index of its material: `OBJECT_OUTLINED`, and
 `OBJECT_DIMMED` for an instance the composition greys (`VisualInstance3D::setDimmed`, the scenes the editor shows around the one
 edited), under `BALDER_DEBUG` too.
+
+## The blended materials
+
+The g-buffer holds one surface per pixel, so a material something is seen through (`MaterialConfig.blend`, see `doc/assets.md`)
+is drawn by a pass of its own, `forward`, a subpass between the g-buffer and the composition (`ForwardRenderScene`):
+
+- **What it draws in.** `blended`, cleared to nothing: the light of the surfaces multiplied by what they hide, and what they hide in
+  its alpha, each surface laid over those behind it. The composition lays it over the light of the opaque surfaces, before the
+  post-process chain: the bloom, the tone mapping and the rest see one image. The pass is disabled while no material of the
+  scene is blended, and costs nothing then.
+- **The shaders.** The `[forward]` table of the config of a shader gives the passes, the sets and the blending of its forward
+  variant (`…#forward`, `…#skin#forward` for the skinned meshes). The material decides which is used, once: a material given
+  another blend mode is drawn again by a new mesh (see `doc/assets.md`). The groups of these variants stay out of the
+  g-buffer, the cull passes and the shadow maps.
+- **The light.** `lighting/lighting.glsl` holds the lights, the shadows and the environment, for the composition and the forward
+  pass both: a blended surface is lit as an opaque one, and receives the shadows. It has the bindings of the lights in a set of its own
+  (`DescriptorContext::LIGHT`, `LIGHTING_SET`), after those of the shader.
+- **The order.** At each tick the instances in the view are sorted on the CPU by the distance of the centre of their sphere
+  (`ShaderNodeScene::sortBlended`), each drawn by a command of its own; the forward subpass alone is recorded again, and only
+  when the order or what is drawn changed.
+- **The depth.** The pass has no depth attachment: the fragment shader reads the depth of the g-buffer, drops what is behind it and
+  fades what is close in front of it, over `softness` metres. Water ends on its shore without a line.
+- **The motion.** A blended surface writes neither its depth nor its motion: the anti-aliasing follows what is behind it, and its clip to
+  the neighbourhood of the pixel removes the trail the surface would leave. Checked on `./glass --turn 90`, the camera
+  turning at 90 degrees a second around panes, water and ghosts: no trail is seen, so nothing more is done (a mask lowering the
+  weight of the history where `blended` hides something is the remedy if one shows up).
+
+What it does not do: a blended surface casts no shadow; the ambient occlusion does not darken it; the triangles of one mesh are
+not sorted, nor two meshes going through each other; its back faces are not drawn; what is behind it is not bent
+(no refraction); the outline of the editor does not surround it.
 
 ## The maps of the materials
 

@@ -57,7 +57,9 @@ occlusion and its post-process chain; read it before touching a pass. In short:
   out (`ShaderGroup::layout`); the deferred subpass records the cull pass (`cull.comp`: objects,
   then clusters, writing indirect commands), the g-buffer (a depth prepass then the shader), the depth pyramid, the late cull and
   late g-buffer; the shadow maps are subpasses of their own drawing the casters with the shadow
-  pipeline of each shader (positions only); the composition and the post chain read the g-buffer.
+  pipeline of each shader (positions only); the forward subpass draws the blended materials (`BlendMode`) with the
+  `[forward]` variant of their shader, sorted on the CPU at each tick (`sortBlended`), its lights shared with the composition
+  (`lighting/lighting.glsl`); the composition lays them over the g-buffer lit, and the post chain follows.
   CPU culling (`VisibilityScene`, a BVH of the world boxes) is the fallback and the reference of
   the GPU one, and culls the shadow casters.
 - **Shaders** are toml configs (`res/shaders/base/...`, `DefaultShaders`) naming SPIR-V files,
