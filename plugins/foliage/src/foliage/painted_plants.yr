@@ -1,0 +1,452 @@
+in painted_plants;
+
+use balder::math::_;
+use balder::core::error;
+use balder::scene::physics;
+use balder::scene::actors::tags;
+use balder::scene::asset::{assets, data_asset};
+use balder::scene::edit::brush;
+use balder::scene::instances::{instance_look, instance_place, place_text};
+use balder::scene::node;
+use balder::scene::node::node3D;
+use balder::scene::node::node3D::{body, instanced_mesh, painted};
+use balder::utils::log;
+
+use foliage::{lattice, plant, trunks};
+
+use std::math;
+
+/**
+ * The most squares of the lattice a place of a stroke looks for the ground of, what is left being painted by the next ones
+ * */
+def MOST_RAYS = 4000u32;
+
+/**
+ * The name of the body of the trunks, reserved (see isReservedName)
+ * */
+def BODY = "__trunks__";
+
+/**
+ * Plants of one kind painted over the surfaces of a scene by the brush of the editor: a forest is several of these nodes, one for its trees,
+ * one for its bushes, one for its grass
+ * @info: the plants are not nodes but the instances of one node for each mesh of their kind (see InstancedMesh3D), of a reserved name as the
+ * body of their trunks, left out of the scene files and made again as its properties change. They stay where they
+ * were painted when what is under them moves
+ * */
+#[actor("foliage", category-> "Foliage")]
+pub class Foliage over PaintedNode3D {
+
+    // The kind of the plants, a data asset `foliage-plant` (see Plant)
+    #[export(data-> "foliage-plant")]
+    pub let mut plant: [c8] = "";
+
+    // The plants painted, in the space of the node, as a text (see PlaceText)
+    #[export(hidden-> true)]
+    pub let mut places: [c8] = "";
+
+    // The kind and the places as they were read last
+    let mut _kind: Plant             = Plant();
+    let mut _plants: [InstancePlace] = [];
+
+    // The nodes drawing the plants, one for each mesh, those drawing the far meshes, and those drawing what the stroke under way adds
+    let dmut _near: [&InstancedMesh3D]  = [];
+    let dmut _far: [&InstancedMesh3D]   = [];
+    let dmut _fresh: [&InstancedMesh3D] = [];
+
+    // What the stroke under way added, true once it changed something, and true between its start and its end
+    let mut _added: [InstancePlace] = [];
+    let mut _changed: bool          = false;
+    let mut _painting: bool         = false;
+
+    // What the plants were built from last, none before
+    let mut _built: ([c8])?    = none;
+    let mut _builtPlaces: [c8] = "";
+
+    pub self (name: [c8], dmut parent: &Node)
+        with super(name, alias parent)
+    {}
+
+    pub over onEnter(mut self, dmut _: &Scene) {}
+    pub over onExit(mut self, dmut _: &Scene) {}
+
+    /**
+     * @returns: the number of plants painted
+     * */
+    @field
+    pub fn len(self)-> usize {
+        self._plants.len + self._added.len
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          BUILDING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Lay the plants out again when their kind or their places changed
+     * */
+    pub over onPropertiesSet(mut self) {
+        let kind = self.recipe();
+        if let Ok(b) = self._built {
+            if b == kind && self._builtPlaces == self.places { return; }
+        }
+
+        self:.build();
+    }
+
+    /**
+     * Lay the plants out from the properties, in place of those there; a kind that cannot be read draws none, its places kept, logged
+     * */
+    pub fn build(mut self) {
+        self._built = self.recipe()?;
+        self._builtPlaces = self.places;
+        self:.clear();
+        {
+            self._plants = PlaceText::read(self.places);
+            if self.plant.len == 0us { return; }
+
+            self._kind = Assets::data(self.plant).to!{Plant} ();
+            self:.layOut();
+        } catch {
+            err: &BalderError => {
+                log::error #("Foliage", f"${self.name.toStr()} is not drawn: ${err.msg}");
+            }
+        }
+    }
+
+    /**
+     * Make the nodes drawing the plants, and the body of their trunks
+     * */
+    fn layOut(mut self)
+        throws BalderError
+    {
+        let kind  = self._kind;
+        let parts = split(kind, self._plants);
+        for i, m in kind.meshes if m.mesh.len != 0us {
+            let far = m.far.len != 0us;
+            self._near ~= [alias copy InstancedMesh3D(
+                f"__plants_${i}__",
+                alias self,
+                alias Assets::mesh(m.mesh),
+                places-> parts[i],
+                look-> lookOf(kind, 0.0f, if far { kind.farFrom } else { kind.distance }, far),
+            )];
+            self._fresh ~= [alias copy InstancedMesh3D(
+                f"__fresh_${i}__",
+                alias self,
+                alias Assets::mesh(m.mesh),
+                look-> lookOf(kind, 0.0f, kind.distance, false),
+            )];
+
+            if far && (kind.distance == 0.0f || kind.distance > kind.farFrom) {
+                self._far ~= [alias copy InstancedMesh3D(
+                    f"__far_${i}__",
+                    alias self,
+                    alias Assets::mesh(m.far),
+                    places-> parts[i],
+                    look-> lookOf(kind, kind.farFrom, kind.distance, false),
+                )];
+            }
+        }
+
+        if kind.trunkRadius > 0.0f && kind.trunkHeight > 0.0f && self._plants.len != 0us {
+            let (points, triangles) = trunkTriangles(kind, self._plants);
+            copy PhysicsBody3D(BODY, alias self, shape-> ColliderShape::mesh(copy TriangleBvh(points, triangles)));
+        }
+    }
+
+    /**
+     * Drop the nodes made by the last build
+     * */
+    fn clear(mut self) {
+        for dmut c in alias self:.getChildrenInOrder() if isReservedName(c.name.file()) {
+            c:.dispose();
+        }
+
+        self._near = [];
+        self._far = [];
+        self._fresh = [];
+        self._plants = [];
+        self._added = [];
+        self._kind = Plant();
+    }
+
+    /**
+     * @returns: the kind of the plants with its values, as a text two different ones do not share
+     * */
+    fn recipe(self)-> [c8] {
+        if self.plant.len == 0us { return ""; }
+        {
+            let content = Assets::data(self.plant).content();
+            f"${self.plant}|${content}"
+        } catch {
+            _: &BalderError => { self.plant }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          PAINTING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    pub over paintedProperty(self)-> [c8] {
+        "places"
+    }
+
+    pub over paintRefusal(self)-> [c8] {
+        if self.plant.len == 0us { return "Choose the plant to paint first"; }
+        if self._near.len == 0us { return "The plant has no mesh to paint"; }
+        ""
+    }
+
+    pub over beginStroke(mut self) {
+        self._painting = true;
+        self._changed = false;
+        self._added = [];
+    }
+
+    pub over paint(mut self, hit: SurfaceHit, brush: Brush) {
+        if !self._painting { return; }
+        if brush.erases { self:.erase(hit, brush); } else { self:.grow(hit, brush); }
+    }
+
+    /**
+     * Write the plants in the property, their places rounded as it keeps them
+     * */
+    pub over endStroke(mut self) {
+        if !self._painting { return; }
+
+        self._painting = false;
+        if !self._changed { return; }
+
+        self.places = PlaceText::write(self._plants ~ self._added);
+        self:.build();
+    }
+
+    /**
+     * Grow plants under the brush, in the squares of the lattice without one, on the ground found there
+     * */
+    fn grow(mut self, hit: SurfaceHit, brush: Brush) {
+        let dmut scene    = if let Ok(dmut s) = alias self:.getScene() { alias s } else { return; };
+        let lattice       = Lattice(self._kind, self.plant);
+        let (left, near)  = lattice.squareOf(hit.point.x - brush.radius, hit.point.z - brush.radius);
+        let (right, away) = lattice.squareOf(hit.point.x + brush.radius, hit.point.z + brush.radius);
+        let taken         = self.squaresTaken(lattice, hit, brush, (left, near), (right, away));
+
+        let wide                       = cast!usize(right - left + 1i32);
+        let mut rays                   = 0u32;
+        let mut grown: [InstancePlace] = [];
+        for z in near .. away + 1i32 {
+            for x in left .. right + 1i32 {
+                if taken[cast!usize(z - near) * wide + cast!usize(x - left)] { continue; }
+                if lattice.chance((x, z), 2u32) >= brush.strength { continue; }
+
+                let place = lattice.placeIn((x, z));
+                let dx = place._0 - hit.point.x, dz = place._1 - hit.point.z;
+                if dx * dx + dz * dz > brush.radius * brush.radius { continue; }
+
+                if rays == MOST_RAYS { break; }
+                rays += 1u32;
+                let reach = reachOf(brush);
+                let above = Ray(
+                    makeVec3(place._0, hit.point.y + reach, place._1),
+                    makeVec3(0.0f, -1.0f, 0.0f),
+                    length-> 2.0f * reach,
+                );
+                if let Ok(ground) = scene:.surfaceUnder(above) {
+                    if ground.normal.y < math::cos(self._kind.steepest) { continue; }
+                    grown ~= [self.plantOn(ground, lattice, (x, z))];
+                }
+            }
+        }
+
+        if grown.len == 0us { return; }
+
+        self._changed = true;
+        self._added ~= grown;
+        self:.showAdded();
+    }
+
+    /**
+     * Remove the plants under the brush, a part of them for a strength under 1
+     * */
+    fn erase(mut self, hit: SurfaceHit, brush: Brush) {
+        let lattice = Lattice(self._kind, self.plant);
+        let kept    = self.leftBy(self._plants, lattice, hit, brush);
+        let added   = self.leftBy(self._added, lattice, hit, brush);
+        if added.len != self._added.len {
+            self._added = added;
+            self._changed = true;
+            self:.showAdded();
+        }
+
+        if kept.len == self._plants.len { return; }
+
+        self._plants = kept;
+        self._changed = true;
+        let parts = split(self._kind, kept);
+        for i in 0us .. self._near.len { self._near[i].places = partOf(self._near[i], parts); }
+        for i in 0us .. self._far.len { self._far[i].places = partOf(self._far[i], parts); }
+    }
+
+    fn showAdded(mut self) {
+        let parts = split(self._kind, self._added);
+        for i in 0us .. self._fresh.len { self._fresh[i].places = partOf(self._fresh[i], parts); }
+    }
+
+    /**
+     * @returns: the plants of a list the brush does not remove
+     * */
+    fn leftBy(self, plants: [InstancePlace], lattice: Lattice, hit: SurfaceHit, brush: Brush)-> [InstancePlace] {
+        let world                     = self.transformation;
+        let mut kept: [InstancePlace] = [];
+        for p in plants {
+            let at = (world * makeVec4(p.position, 1.0f)).xyz;
+            if isUnder(at, hit, brush) && lattice.chance(lattice.squareOf(at.x, at.z), 2u32) < brush.strength {
+                continue;
+            }
+            kept ~= [p];
+        }
+
+        kept
+    }
+
+    /**
+     * @returns: for each square of the lattice between two corners, row by row, true iif a plant grows in it at the height of the brush
+     * */
+    fn squaresTaken(self, lattice: Lattice, hit: SurfaceHit, brush: Brush, from: (i32, i32), to: (i32, i32))-> [bool] {
+        let world = self.transformation;
+        let wide = cast!usize(to._0 - from._0 + 1i32), deep = cast!usize(to._1 - from._1 + 1i32);
+        let dmut taken = copy [false; wide * deep];
+        for list in [self._plants, self._added] {
+            for p in list {
+                let at = (world * makeVec4(p.position, 1.0f)).xyz;
+                if math::abs(at.y - hit.point.y) > reachOf(brush) { continue; }
+
+                let (x, z) = lattice.squareOf(at.x, at.z);
+                if x < from._0 || x > to._0 || z < from._1 || z > to._1 { continue; }
+                taken[cast!usize(z - from._1) * wide + cast!usize(x - from._0)] = true;
+            }
+        }
+
+        taken
+    }
+
+    /**
+     * @returns: a plant on the ground, in the space of the node, its size and its turn those of its square
+     * */
+    fn plantOn(self, ground: SurfaceHit, lattice: Lattice, square: (i32, i32))-> InstancePlace {
+        let kind    = self._kind;
+        let world   = self.transformation;
+        let inverse = world.inversed();
+        let size    = kind.smallest + (kind.largest - kind.smallest) * lattice.chance(square, 3u32);
+        let scale   = (world * makeVec4(0.0f, 1.0f, 0.0f, 0.0f)).xyz.length();
+
+        let up    = makeVec3(0.0f, 1.0f, 0.0f);
+        let trunk = (up + (ground.normal - up) * kind.lean).normalized();
+        let turn  = Quaternion::fromAxisAngle(lattice.chance(square, 4u32) * 6.2831853f, up);
+        let hinge = up.cross(trunk);
+        let leaning = if hinge.length() < 1.0e-4f {
+            turn
+        } else {
+            Quaternion::fromAxisAngle(math::acos(trunk.y), hinge.normalized()) * turn
+        };
+
+        InstancePlace(
+            position-> (inverse * makeVec4(ground.point - trunk * kind.depth, 1.0f)).xyz,
+            scale-> size / scale,
+            rotation-> (Quaternion::fromRotation(world * scaling(makeVec3(1.0f, 1.0f, 1.0f) / scale)).conjugate()
+                        * leaning).normalized(),
+        )
+    }
+}
+
+/**
+ * @returns: how far over and under its middle the brush reaches, in metres
+ * */
+fn reachOf(brush: Brush)-> f32 {
+    brush.radius + 1.0f
+}
+
+/**
+ * @returns: true iif a point is under the brush
+ * */
+fn isUnder(at: vec3, hit: SurfaceHit, brush: Brush)-> bool {
+    let d = at - hit.point;
+    d.x * d.x + d.z * d.z <= brush.radius * brush.radius && math::abs(d.y) <= reachOf(brush)
+}
+
+/**
+ * @returns: how the plants of a kind are seen between two distances, those giving way to far ones not thinned out
+ * */
+fn lookOf(kind: Plant, from: f32, distance: f32, whole: bool)-> InstanceLook {
+    InstanceLook(
+        distance-> distance,
+        from-> from,
+        thinning-> if whole { 0.0f } else { kind.thinning },
+        castShadow-> kind.shadows,
+        shadowDistance-> kind.shadowsWithin,
+        sway-> kind.sway,
+        cutout-> kind.cutout,
+    )
+}
+
+/**
+ * @returns: the plants of each mesh of a kind, each choosing its own by its size and its turn as the scene file keeps them, so the same
+ * once read again
+ * */
+fn split(kind: Plant, places: [InstancePlace])-> [[InstancePlace]] {
+    let mut parts: [mut [InstancePlace]] = copy [[]; kind.meshes.len];
+    let mut total                        = 0.0f;
+    for m in kind.meshes { total += m.weight; }
+    if kind.meshes.len == 0us { return parts; }
+    if kind.meshes.len == 1us || total <= 0.0f {
+        parts[0us] = places;
+        return parts;
+    }
+
+    for p in places {
+        let mut left   = drawnFor(p) * total;
+        let mut chosen = kind.meshes.len - 1us;
+        for i, m in kind.meshes {
+            if left < m.weight {
+                chosen = i;
+                break;
+            }
+
+            left -= m.weight;
+        }
+
+        parts[chosen] ~= [p];
+    }
+
+    parts
+}
+
+/**
+ * @returns: a number from 0 to 1 tied to what the text of the places keeps of the size and the turn of a plant
+ * */
+fn drawnFor(p: InstancePlace)-> f32 {
+    let size = cast!u32(p.scale * 1023.0f + 0.5f);
+    let turn = cast!u32((p.rotation.y + 1.0f) * 127.0f + 0.5f);
+    cast!f32(mixed((size << 8u32) ^ turn) & 0xFFFFFFu32) / 16777216.0f
+}
+
+/**
+ * @returns: the plants drawn by a node, by the number at the end of its name
+ * */
+fn partOf(node: &InstancedMesh3D, parts: [[InstancePlace]])-> [InstancePlace] {
+    for i, p in parts {
+        for prefix in ["plants", "fresh", "far"] {
+            if node.name.file() == f"__${prefix}_${i}__" { return p; }
+        }
+    }
+
+    []
+}
