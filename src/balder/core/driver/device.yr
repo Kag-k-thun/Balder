@@ -4,7 +4,8 @@ use balder::core::{_, driver::_, memory};
 use balder::core::application::window;
 use balder::utils::log;
 
-use std::{algorithm::comparison, conv, io, time};
+use std::{conv, io, time};
+use std::algorithm::comparison;
 
 use ::sdl3;
 
@@ -14,6 +15,20 @@ use ::vulkan::core;
  * The resources of a stage kept for what is not in an array of textures: the buffers, the images it writes...
  * */
 def OTHER_RESOURCES = 64u32;
+
+/**
+ * The commands of a conditional rendering, as the device returns them
+ * */
+@overlaid
+record ConditionalCaster {
+    let a: PFN_vkVoidFunction;
+    pub let begin: PFN_vkCmdBeginConditionalRenderingEXT = &emptyBeginConditional;
+    pub let end: PFN_vkCmdEndConditionalRenderingEXT     = &emptyEndConditional;
+
+    pub self (a: PFN_vkVoidFunction)
+        with a = a
+    {}
+}
 
 /**
  * A vulkan device used to manage vulkan rendering tools
@@ -121,6 +136,10 @@ pub class VulkanDevice {
 
         // The list of extension required by the vulkan device
         let mut _requiredExtensions: [[c8] => mut ()] = copy [];
+
+        // The commands beginning and ending a conditional rendering, none when the device has none
+        let mut _beginConditional: (PFN_vkCmdBeginConditionalRenderingEXT)? = none;
+        let mut _endConditional: (PFN_vkCmdEndConditionalRenderingEXT)?     = none;
 
         // The number of nanoseconds per ticks
         let mut _nsPerTicks: f32 = 0.0f;
@@ -247,6 +266,46 @@ pub class VulkanDevice {
      * */
     pub fn isDrawIndirectCount(self)-> bool {
         self._drawIndirectCount
+    }
+
+    /**
+     * @returns: true iif a word of a buffer, read by the GPU when it runs a recording, can tell whether it draws or not (see
+     * beginConditional), the device having the VK_EXT_conditional_rendering extension
+     * */
+    pub fn isConditional(self)-> bool {
+        self._beginConditional.hasValue && self._endConditional.hasValue
+    }
+
+    /**
+     * @returns: true iif the draws and the compute dispatches are submitted to one queue, a barrier ordering them from a
+     * frame to the next
+     * */
+    pub fn isOneQueue(self)-> bool {
+        self._graphicsQueue == self._computeQueue
+    }
+
+    /**
+     * Record commands (draws, clears of attachments, dispatches) run only when a word is not 0, until endConditional
+     * @assume: the device is conditional (see isConditional)
+     * @params:
+     *    - cmd: the command buffer
+     *    - buffer: the buffer holding the word
+     *    - offset: the offset in bytes of the word, a multiple of 4
+     * */
+    pub fn beginConditional(self, cmd: VkCommandBuffer, buffer: VkBuffer, offset: usize) {
+        let mut info = VkConditionalRenderingBeginInfoEXT();
+        info.sType = VkStructureType::VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT;
+        info.buffer = buffer;
+        info.offset = cast!u64(offset);
+
+        if let Ok(f) = self._beginConditional { f(cmd, &info); }
+    }
+
+    /**
+     * End the commands run under a condition (see beginConditional)
+     * */
+    pub fn endConditional(self, cmd: VkCommandBuffer) {
+        if let Ok(f) = self._endConditional { f(cmd); }
     }
 
     /**
@@ -963,12 +1022,26 @@ pub class VulkanDevice {
             features12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
         }
 
-        let extensions = copy [std::conv::toStringZ(i) for i in self._requiredExtensions];
+        let mut names = copy [n for n in self._requiredExtensions];
+
+        // the conditional rendering, asked for when the device has it
+        let mut conditional = VkPhysicalDeviceConditionalRenderingFeaturesEXT();
+        conditional.sType = VkStructureType::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
+        conditional.conditionalRendering = VK_TRUE;
+        let isConditional = self.supportsConditional();
+        if isConditional { names = names ~ [VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME]; }
+
+        let extensions = copy [std::conv::toStringZ(i) for i in names];
 
         let mut createInfo = VkDeviceCreateInfo();
         createInfo.sType = VkStructureType::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         if self._drawIndirectCount || self._maxTextureArray != 0u32 {
             createInfo.pNext = cast!{*void} (&features12);
+        }
+
+        if isConditional {
+            conditional.pNext = createInfo.pNext;
+            createInfo.pNext = cast!{*void} (&conditional);
         }
 
         createInfo.pQueueCreateInfos = queueCreateInfos.ptr;
@@ -981,6 +1054,17 @@ pub class VulkanDevice {
             throw copy BalderError("Failed to create logical device");
         }
 
+        self._beginConditional = none;
+        self._endConditional = none;
+        if isConditional {
+            let begin = std::conv::toStringZ("vkCmdBeginConditionalRenderingEXT");
+            let end   = std::conv::toStringZ("vkCmdEndConditionalRenderingEXT");
+            self._beginConditional = (ConditionalCaster(vkGetDeviceProcAddr(self._device, begin)).begin)?;
+            self._endConditional = (ConditionalCaster(vkGetDeviceProcAddr(self._device, end)).end)?;
+        }
+
+        log::debug #("Device", "Conditional rendering :", isConditional);
+
         vkGetDeviceQueue(self._device, self._physicalDeviceFamilyIndices[0], 0u32, alias &self._graphicsQueue);
         vkGetDeviceQueue(self._device, self._physicalDeviceFamilyIndices[1], 0u32, alias &self._presentQueue);
         vkGetDeviceQueue(self._device, self._physicalDeviceFamilyIndices[2], 0u32, alias &self._transferQueue);
@@ -992,6 +1076,37 @@ pub class VulkanDevice {
         if (self._transferQueue == null) throw copy BalderError("Failed to retreive transfer queue");
 
         log::debug #("Device", "Created logical device");
+    }
+
+    /**
+     * @returns: true iif the physical device has the extension of the conditional rendering, and its feature
+     * */
+    fn supportsConditional(self)-> bool {
+        let mut count = 0u32;
+        vkEnumerateDeviceExtensionProperties(self._physicalDevice, null, alias &count, null);
+        if count == 0u32 { return false; }
+
+        let dmut available = copy [VkExtensionProperties(); count];
+        vkEnumerateDeviceExtensionProperties(self._physicalDevice, null, alias &count, alias available.ptr);
+
+        let mut found = false;
+        for a in available {
+            unsafe {
+                if fromStringZ(a.extensionName.ptr) == VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME { found = true; }
+            }
+        }
+
+        if !found { return false; }
+
+        let dmut feature = VkPhysicalDeviceConditionalRenderingFeaturesEXT();
+        feature.sType = VkStructureType::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
+
+        let dmut supported = VkPhysicalDeviceFeatures2();
+        supported.sType = VkStructureType::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        supported.pNext = cast!{*void} (&feature);
+        vkGetPhysicalDeviceFeatures2(self._physicalDevice, alias &supported);
+
+        feature.conditionalRendering != 0u32
     }
 
     /**
@@ -1351,3 +1466,7 @@ pub class VulkanDevice {
         }
     }
 }
+
+fn emptyBeginConditional(_: VkCommandBuffer, _: *VkConditionalRenderingBeginInfoEXT) {}
+
+fn emptyEndConditional(_: VkCommandBuffer) {}

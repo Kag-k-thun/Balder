@@ -17,9 +17,11 @@ use ::vulkan::core;
  * of the scene
  * */
 def OCCLUSION = "occlusion"; // the subpass
+def DEPTHS_PASS = "occlusion_depths"; // the depth of the view, coarser, for the horizons
 def HORIZONS_PASS = "occlusion_horizons"; // the occlusion, noisy
 def ROWS_PASS = "occlusion_blur_x"; // the occlusion blurred along the rows
 def COLUMNS_PASS = "occlusion_blur_y"; // the occlusion blurred along the columns, read by the composition
+def COARSE  = "occlusion_coarse";
 def NOISY   = "occlusion_noisy";
 def ROWS    = "occlusion_rows";
 def BLURRED = "occlusion_out";
@@ -29,6 +31,7 @@ def BLURRED = "occlusion_out";
  * */
 def HORIZONS = 0us; // the search of the horizons around each pixel
 def BLUR = 1us; // the bilateral blur along an axis, the level of its pass (0 along the rows, 1 along the columns)
+def DEPTHS = 2us; // the depth of the view of a texel of the g-buffer out of COARSE_TEXELS on each side
 
 /**
  * The size of the parameters of the occlusion, its radius, its intensity and its number of directions (the params block
@@ -42,9 +45,16 @@ def PARAMS_SIZE = 16us;
 def MIN_SCALE = 0.25f;
 
 /**
- * The format of the images of the occlusion, the share of the ambient light reaching each pixel
+ * The format of the images of the occlusion: the share of the ambient light reaching each pixel, then the depth of the pixel
+ * in the view, which the blur reads with it
  * */
-def FORMAT = VkFormat::VK_FORMAT_R8_UNORM;
+def FORMAT = VkFormat::VK_FORMAT_R16G16_SFLOAT;
+
+/**
+ * The format of the coarse depth, and the texels of the g-buffer on a side of one of its texels (COARSE in the shaders)
+ * */
+def COARSE_FORMAT = VkFormat::VK_FORMAT_R32_SFLOAT;
+def COARSE_TEXELS = 4u32;
 
 /**
  * The textures of the shaders the images of the passes are bound to
@@ -64,7 +74,7 @@ def STORAGE = "output";
  *     steps are rotated by a noise of the pixel
  *   - a bilateral blur along the rows then the columns removes the noise, the texels away from the tangent plane of each
  *     pixel left out, so the occlusion of a surface does not bleed over its edges (no halo)
- * The images are transient images of the render graph, r8 (the device storing the extended formats), at the size of the
+ * The images are transient images of the render graph, rg16f (the device storing the extended formats), at the size of the
  * g-buffer times `scale`: smaller, each texel of the occlusion is computed at the texel of the g-buffer it covers, and
  * the composition upsamples it, the texels of another depth left out. Disabled, the passes are not declared and the composition reads no occlusion; the subpass, alone in the
  * graph, has its time measured on the GPU (see VulkanPipeline::measureGpuTime).
@@ -72,7 +82,7 @@ def STORAGE = "output";
 @final
 pub class AmbientOcclusion {
 
-    // True iif the occlusion shades the ambient light, while the device stores r8 images
+    // True iif the occlusion shades the ambient light, while the device stores rg16f images
     let mut _enabled: bool = false;
 
     // The distance around a point within which the surfaces occlude it, in world units
@@ -87,7 +97,7 @@ pub class AmbientOcclusion {
     // The size of the images of the occlusion, in shares of the size of the g-buffer
     let mut _scale: f32 = 1.0f;
 
-    // True iif the device can store the r8 images of the occlusion
+    // True iif the device can store the rg16f images of the occlusion
     let mut _supported: bool = false;
 
     prot { // pipeline
@@ -162,11 +172,15 @@ pub class AmbientOcclusion {
         let dmut device = alias win:.getVulkanDevice();
         self._supported = device.isExtendedStorage();
         if !self._supported {
-            log::warn #("AmbientOcclusion", "The device does not store r8 images, the scene", scene, "is not occluded");
+            log::warn #("AmbientOcclusion", "The device does not store rg16f images, the scene", scene, "is not occluded");
             return;
         }
 
-        for path in copy [DefaultShaders::OCCLUSION_HORIZONS_3D, DefaultShaders::OCCLUSION_BLUR_3D] {
+        for path in copy [
+            DefaultShaders::OCCLUSION_HORIZONS_3D,
+            DefaultShaders::OCCLUSION_BLUR_3D,
+            DefaultShaders::OCCLUSION_DEPTHS_3D,
+        ] {
             let dmut shader = win:.loadResource!{&ComputeShader} (path);
             self._shaders ~= [alias shader];
 
@@ -225,7 +239,12 @@ pub class AmbientOcclusion {
         self._before = before;
 
         let dmut pipeline = win:.getVulkanPipeline();
-        let recordings    = copy [(&self:.recordHorizons)?, (&self:.recordRows)?, (&self:.recordColumns)?];
+        let recordings = copy [
+            (&self:.recordDepths)?,
+            (&self:.recordHorizons)?,
+            (&self:.recordRows)?,
+            (&self:.recordColumns)?,
+        ];
         for i, p in self._passes {
             pipeline:.declarePass(p.toPass(named(OCCLUSION, self._scene), recordings[i]), before-> before);
         }
@@ -432,8 +451,9 @@ pub class AmbientOcclusion {
     }
 
     /**
-     * @returns: the passes of the occlusion, in the order they run, all r8 images of the size of the g-buffer times the
-     * scale (rounded up):
+     * @returns: the passes of the occlusion, in the order they run: `occlusion_depths_<scene>` writing the depth in the view
+     * of a texel of the g-buffer out of COARSE_TEXELS on each side into `occlusion_coarse_<scene>`, then, all rg16f images
+     * of the size of the g-buffer times the scale (rounded up), the occlusion of a pixel and its depth:
      * `occlusion_horizons_<scene>` writing the noisy occlusion `occlusion_noisy_<scene>` from the depth and the normals,
      * `occlusion_blur_x_<scene>` blurring it along the rows into `occlusion_rows_<scene>`, and `occlusion_blur_y_<scene>`
      * along the columns into `occlusion_out_<scene>`, read by the composition
@@ -449,39 +469,55 @@ pub class AmbientOcclusion {
             height-> scaled(height, self._scale),
             storage-> true,
         );
-        let noisy = named(NOISY, scene), rows = named(ROWS, scene);
+        let coarse = ImageDesc(
+            format-> COARSE_FORMAT,
+            width-> (width + COARSE_TEXELS - 1u32) / COARSE_TEXELS,
+            height-> (height + COARSE_TEXELS - 1u32) / COARSE_TEXELS,
+            storage-> true,
+        );
+        let depths = named(COARSE, scene), noisy = named(NOISY, scene), rows = named(ROWS, scene);
         let d: [c8] = UniformNames::DEPTH;
 
         copy [
             PostPass(
                 effect-> OCCLUSION,
-                name-> named(HORIZONS_PASS, scene),
+                name-> named(DEPTHS_PASS, scene),
                 index-> 0us,
+                shader-> DEPTHS,
+                textures-> copy [d],
+                images-> copy [depth],
+                output-> depths,
+                image-> coarse,
+            ),
+            PostPass(
+                effect-> OCCLUSION,
+                name-> named(HORIZONS_PASS, scene),
+                index-> 1us,
                 shader-> HORIZONS,
-                textures-> copy [d, "normals"],
-                images-> copy [depth, normals],
+                textures-> copy [d, "normals", "coarse"],
+                images-> copy [depth, normals, depths],
                 output-> noisy,
                 image-> image,
             ),
             PostPass(
                 effect-> OCCLUSION,
                 name-> named(ROWS_PASS, scene),
-                index-> 1us,
+                index-> 2us,
                 shader-> BLUR,
                 level-> 0u32,
-                textures-> copy [INPUT, d, "normals"],
-                images-> copy [noisy, depth, normals],
+                textures-> copy [INPUT, "normals"],
+                images-> copy [noisy, normals],
                 output-> rows,
                 image-> image,
             ),
             PostPass(
                 effect-> OCCLUSION,
                 name-> named(COLUMNS_PASS, scene),
-                index-> 2us,
+                index-> 3us,
                 shader-> BLUR,
                 level-> 1u32,
-                textures-> copy [INPUT, d, "normals"],
-                images-> copy [rows, depth, normals],
+                textures-> copy [INPUT, "normals"],
+                images-> copy [rows, normals],
                 output-> named(BLURRED, scene),
                 image-> image,
             ),
@@ -510,24 +546,31 @@ pub class AmbientOcclusion {
      */
 
     /**
+     * Record the coarse depth
+     * */
+    fn recordDepths(mut self) {
+        self:.dispatch(0us);
+    }
+
+    /**
      * Record the search of the horizons
      * */
     fn recordHorizons(mut self) {
-        self:.dispatch(0us);
+        self:.dispatch(1us);
     }
 
     /**
      * Record the blur along the rows
      * */
     fn recordRows(mut self) {
-        self:.dispatch(1us);
+        self:.dispatch(2us);
     }
 
     /**
      * Record the blur along the columns
      * */
     fn recordColumns(mut self) {
-        self:.dispatch(2us);
+        self:.dispatch(3us);
     }
 
     /**

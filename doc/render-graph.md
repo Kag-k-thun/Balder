@@ -66,8 +66,8 @@ allocated, in the order of the attachments of its first raster pass.
 A persistent image keeps its content from a frame to the next: one image (`OutputTexture::shared`) every frame slot
 reads and writes, never sharing its memory, allocated again when its description changes, its content undefined until
 a pass writes it. Its first use in a frame waits for its last use in the frame before, which the frames submit in the
-same queue: the passes using it are in one subpass, `compile` refusing a graph where two subpasses use it. `--graph`
-draws it bold.
+same queue: the passes using it are in one subpass, `compile` refusing a graph where two subpasses use it unless it is
+declared `acrossSubpasses`, for a device submitting them all to one queue. `--graph` draws it bold.
 
 ### Usages
 
@@ -148,7 +148,7 @@ flowchart LR
         local_shadow_map[local_shadow]
     end
     subgraph occlusion
-        horizons[occlusion_horizons] --> blur_x[occlusion_blur_x] --> blur_y[occlusion_blur_y]
+        depths[occlusion_depths] --> horizons[occlusion_horizons] --> blur_x[occlusion_blur_x] --> blur_y[occlusion_blur_y]
     end
     subgraph compose
         composition[compose] --> taa[post_taa: resolve, history, sharpen] --> bloom[post_bloom: 6 down, 5 up, 1 added] --> vignette[post_vignette] --> tonemap[post_tonemap] --> lut[post_lut]
@@ -175,9 +175,10 @@ flowchart LR
 | `cull_state` | imported buffers | both cull passes | both cull passes |
 | `hzb` | imported buffer (the depth pyramid) | the pyramid | the late cull pass |
 | `gbuffer_*` (7 images: normals, base colour and occlusion, materials, metalness and roughness, emissive colour, velocity, depth) | transient | both g-buffers | the pyramid (depth), the ambient occlusion (depth and normals), the composition (positions rebuilt from the depth, the texels of the maps multiplying the factors of the materials, all but the velocity), the post effects reading them (the anti-aliasing: depth and velocity) |
-| `shadow_atlas` | transient | the shadow map | the composition (optional) |
-| `local_shadow_atlas` | transient (`atlas` texels on a side, depth) | the views of the point and spot lights, each in its tile | the composition (optional) |
-| `occlusion_noisy`, `occlusion_rows`, `occlusion_out` | transient (`R8_UNORM`, storage, `occlusionScale` times the size of the g-buffer) | the horizons of the ambient occlusion, its blur along the rows, its blur along the columns | the blur along the rows, the blur along the columns, the composition (optional) |
+| `shadow_atlas` | persistent (depth), transient on a device that cannot keep its views (see The views kept) | the shadow map | the composition (optional) |
+| `local_shadow_atlas` | as `shadow_atlas` (`atlas` texels on a side, depth) | the views of the point and spot lights, each in its tile | the composition (optional) |
+| `occlusion_coarse` | transient (`R32_SFLOAT`, storage, 4 times smaller than the g-buffer) | the coarse depth of the ambient occlusion | the horizons |
+| `occlusion_noisy`, `occlusion_rows`, `occlusion_out` | transient (`R16G16_SFLOAT`, storage, `occlusionScale` times the size of the g-buffer) | the horizons of the ambient occlusion, its blur along the rows, its blur along the columns | the blur along the rows, the blur along the columns, the composition (optional) |
 | `radiance` | transient (`R16G16B16A16_SFLOAT`, storage) | the composition (the light the camera sees, linear and unbounded) | the first pass of the post-process chain |
 | `post_<effect>_out` | transient (`R16G16B16A16_SFLOAT` before the tone mapping, `R8G8B8A8_UNORM` after it, storage) | the last pass of an effect of the post-process chain, but the last effect | the first pass of the next effect |
 | `post_taa_resolved` | transient (`R16G16B16A16_SFLOAT`, storage) | the resolve of the anti-aliasing (the frame blended with the history) | the copy into the history, the sharpening |
@@ -328,8 +329,9 @@ too many, so the subpass is recorded again when the tiles change and when a cast
 The composition looks a point up in the view seeing it, the face along the largest coordinate of the direction from a
 point light, moved along its normal (`Light::shadowNormalOffset`, 1.5 texels) and toward the light (`Light::shadowBias`,
 1 texel) by texels of the view at the depth of the point, the casters being drawn with a depth bias growing with their
-slope; the 3x3 lookups around it, each filtering four texels, soften the edges of the shadows as for the cascades,
-clamped to the tile.
+slope; the 4x4 texels around it soften the edges of the shadows as for the cascades, clamped to the tile. They are
+weighed as 3x3 lookups a texel apart, each filtering four texels, would weigh them, by 4 lookups placed between the texels
+(`softTaps` in `compose.comp`).
 
 `Scene::localShadowStats` counts the lights casting shadows, those shadowed, their views and the texels of their tiles,
 with the time the GPU took to draw the atlas at the last submission measured (the time of each subpass, measured by its
@@ -337,6 +339,31 @@ clock, kept by `VulkanSubpass::getGpuTime`); the demo shows them under the frame
 room holding a lamp under its ceiling). At 1280 × 720 on an Intel Lunar Lake iGPU, with the lamp, the spot and the lamp
 of the room shadowed (13 views, 13.6 million texels), the subpass took from 0.4 to 1 ms depending on the casters the
 views saw, a point light drawing its casters in six views, a spot light in one.
+
+## The views kept
+
+The cascades and the views of the lamps are kept from a frame to the next, and drawn again only when they change. The
+recordings still hold the draws of every view, each view under a condition (`VK_EXT_conditional_rendering`): a word of a
+buffer (`KeptViews`), written for each frame at its submission, telling the GPU whether it clears the tile and draws it.
+
+- **What changes a view.** Its projection or its tile (a lamp moving, a tile resized), a node moving, entering or leaving in
+  it (`VisibilityScene::touchedSince`), or the vertices of a node moving in it (`VisibilityScene::posedSince`). A node set
+  where it already is does not move. When too many nodes moved to be known, every view is drawn.
+- **The cascades.** The first one follows the camera at each tick. The others see a tenth more than their slice of the view
+  and are fitted again in turn, one at each tick (1, 2, 1, 3), or at once when their slice leaves what they see: what moves
+  far from the camera has a shadow up to four ticks late.
+- **The atlases** are persistent images used by two subpasses (`ImageDesc.acrossSubpasses`): the frames are ordered by
+  barriers, no semaphore being between two frames, so the draws and the dispatches must go to one queue
+  (`VulkanDevice::isOneQueue`). A new atlas is drawn whole (`drawIn`).
+- **Without them.** On a device without the extension (`VulkanDevice::isConditional`), or with two queues, the atlases are
+  transient and every view is drawn at each frame.
+
+## The poses of the skinned meshes
+
+The player of a mesh advances at each tick, its events and its root motion with it. Its parts take the pose at each tick
+while the mesh is 64 pixels or more on screen, then every 2 and 4 ticks as its size is halved, 8 when the camera does not see
+it (`poseEvery`). The size is the one the mesh would have if the camera looked at it (`Camera::sizeOf`), so a mesh close
+behind the camera, and the weapon it holds, keep moving at each tick.
 
 ## The ambient occlusion
 
@@ -346,13 +373,15 @@ corners and the feet of the objects receive less of. The screen-space ambient oc
 a compute subpass of its own between the g-buffer and the composition, the GPU time of its subpass measured with the
 others (`VulkanPipeline` debug logs):
 
+- `occlusion_depths` keeps the depth in the view of a texel of the g-buffer out of 4 on each side;
 - `occlusion_horizons` (the ground truth ambient occlusion of Jimenez, 2016): around each pixel, along
   `occlusionSamples` directions of the screen (4), the highest horizon on each side is searched among the points the
   depth holds within `occlusionRadius` (0.5 world units, at most a fifth of the height of the image), 4 steps on each
-  side, and the visible arc between the two horizons integrated against the cosine of the normal, raised to the power
+  side (those more than 16 texels away read in the coarse depth, where they are next to each other), and the visible arc between the two horizons integrated against the cosine of the normal, raised to the power
   `occlusionIntensity` (1.5); the directions and the steps are rotated by an interleaved gradient noise of the pixel;
 - `occlusion_blur_x` and `occlusion_blur_y`: a separable bilateral blur of 9 texels removes the noise, the texels
-  away from the tangent plane of each pixel left out, so the occlusion of a surface does not bleed over its edges.
+  away from the tangent plane of each pixel left out, so the occlusion of a surface does not bleed over its edges. The images
+  hold the depth of each pixel next to its occlusion, one read giving both.
 
 The images are `occlusionScale` times the size of the g-buffer (from 0.25 to 1, 1 by default, `--occlusion-scale` in
 the demo): smaller, each texel of the occlusion is computed and blurred at the texel of the g-buffer at its center, and
@@ -361,10 +390,11 @@ their depth is to the depth of the pixel, so the occlusion does not bleed over t
 square of the scale.
 
 The composition multiplies the ambient light alone by it, and by the occlusion baked in the maps of the materials: the
-lights are direct, not occluded. The images are `R8_UNORM` storage images, which needs the
+lights are direct, not occluded. The images are `R16G16_SFLOAT` storage images, which needs the
 `shaderStorageImageExtendedFormats` feature of the device (`VulkanDevice::isExtendedStorage`), the occlusion staying
 disabled without it. Disabled, its passes are left out of the graph, its subpass is not submitted and the composition
-does not read it (an optional use). At 1280 × 720 on an Intel Lunar Lake iGPU, the subpass takes about 1.2 ms.
+does not read it (an optional use). At 1920 × 1080 on an Intel Lunar Lake iGPU, the subpass takes about 3.3 ms, the clock of the
+GPU depending on the power given to it.
 
 ## The lighting of the environment
 

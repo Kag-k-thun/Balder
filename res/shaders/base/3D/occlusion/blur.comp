@@ -10,11 +10,9 @@ layout (local_size_x = 8, local_size_y = 8) in;
  * ====================================================================================================
  */
 
-// The occlusion to blur, written by the pass before it
+// The occlusion to blur, written by the pass before it, then the depth in the view of each of its texels, 0 where nothing
+// is drawn
 layout (binding = 1) uniform sampler2D inputTex;
-
-// The depth of the g-buffer, 1 where nothing is drawn
-layout (binding = 2) uniform sampler2D depthTex;
 
 // The normals of the g-buffer, in world space, folded on an octahedron
 layout (binding = 3) uniform sampler2D normalsTex;
@@ -33,8 +31,8 @@ layout (push_constant) uniform Level {
     uint level;
 } pc;
 
-// The occlusion blurred along the axis
-layout (set = 0, binding = 0, r8) uniform writeonly image2D outTex;
+// The occlusion blurred along the axis, then the depth in the view of each texel, as they are read
+layout (set = 0, binding = 0, rg16f) uniform writeonly image2D outTex;
 
 /*!
  * ====================================================================================================
@@ -46,6 +44,9 @@ layout (set = 0, binding = 0, r8) uniform writeonly image2D outTex;
 
 // The texels blurred on each side of a pixel, the width of the noise of the occlusion
 const int RADIUS = 4;
+
+// The weight of a texel by its distance to the pixel, a gaussian whose deviation is half of the radius
+const float WEIGHTS [RADIUS + 1] = float [RADIUS + 1] (1.0, 0.8824969, 0.6065307, 0.3246525, 0.1353353);
 
 // The distance of a texel to the plane of the pixel, in shares of the depth of the pixel, from which it weighs nothing:
 // the texels of another surface are left out, so the occlusion of a surface does not bleed over its edges
@@ -69,18 +70,32 @@ vec3 octDecode (vec2 e) {
     return normalize (n);
 }
 
-/**
- * @returns: the position of the point seen at a texel, in the space of the view, rebuilt from its depth (see the
- * horizons shader)
- */
-vec3 viewPosition (ivec2 texel, vec2 size, float d) {
-    mat4 p = camera.proj;
-    vec2 ndc = (vec2 (texel) + 0.5) / size * 2.0 - 1.0;
+// What rebuilds the position of a texel in the space of the view from its depth in it: xy = (a + texel * da) * z + b + texel * db
+// (see viewRebuild), so that a position costs two products once the depth is known
+struct Rebuild {
+    vec2 a, da;
+    vec2 b, db;
+};
 
-    float z = (p [3][2] - d * p [3][3]) / (d * p [2][3] - p [2][2]);
-    float w = p [2][3] * z + p [3][3];
-    vec2 xy = (ndc * w - vec2 (p [2][0], p [2][1]) * z - vec2 (p [3][0], p [3][1])) / vec2 (p [0][0], p [1][1]);
-    return vec3 (xy, z);
+/**
+ * @returns: what rebuilds the positions of the texels of the g-buffer
+ * @info: the projections of the cameras (perspective or orthographic) leave the x and y of the view out of the depth and
+ * of w, which are both affine in the depth of the view
+ * @params:
+ *    - size: the size of the g-buffer
+ */
+Rebuild viewRebuild (vec2 size) {
+    mat4 p = camera.proj;
+    vec2 inv = 1.0 / vec2 (p [0][0], p [1][1]);
+    vec2 scale = 2.0 / size;
+    vec2 first = 0.5 * scale - 1.0;
+
+    Rebuild r;
+    r.a = (first * p [2][3] - vec2 (p [2][0], p [2][1])) * inv;
+    r.da = scale * p [2][3] * inv;
+    r.b = (first * p [3][3] - vec2 (p [3][0], p [3][1])) * inv;
+    r.db = scale * p [3][3] * inv;
+    return r;
 }
 
 /**
@@ -102,6 +117,8 @@ ivec2 fullTexel (ivec2 texel, ivec2 size, ivec2 full) {
  * A bilateral blur along an axis: the texels around each pixel weighed by a gaussian of their distance, and by their
  * distance to the tangent plane of the pixel, each texel of an occlusion smaller than the g-buffer placed at the texel
  * of the g-buffer at its center
+ * @info: the height of a point over the plane is affine in its texel for a given depth, and in its depth for a given
+ * texel, so it is found from the depth of a texel by two products, its position not being rebuilt
  */
 void main () {
     ivec2 texel = ivec2 (gl_GlobalInvocationID.xy);
@@ -110,43 +127,43 @@ void main () {
         return;
     }
 
-    ivec2 full = textureSize (depthTex, 0);
-    ivec2 pixel = fullTexel (texel, size, full);
-    float d = texelFetch (depthTex, pixel, 0).r;
-    if (d >= 1.0) {
-        imageStore (outTex, texel, vec4 (1.0));
+    vec2 own = texelFetch (inputTex, texel, 0).rg;
+    float z = own.y;
+    if (z == 0.0) {
+        imageStore (outTex, texel, vec4 (1.0, 0.0, 0.0, 0.0));
         return;
     }
 
-    vec2 fsize = vec2 (full);
-    vec3 P = viewPosition (pixel, fsize, d);
+    ivec2 full = textureSize (normalsTex, 0);
+    ivec2 pixel = fullTexel (texel, size, full);
     vec3 N = normalize (mat3 (camera.view) * octDecode (texelFetch (normalsTex, pixel, 0).xy));
-    float tolerance = PLANE_TOLERANCE * max (abs (P.z), 1e-4);
 
+    // the height along the normal of the texel i of the axis at the depth z: (slope.x + i * slope.y) * z + rise.x + i * rise.y
+    Rebuild r = viewRebuild (vec2 (full));
     ivec2 axis = pc.level == 0u ? ivec2 (1, 0) : ivec2 (0, 1);
-    float sigma = float (RADIUS) * 0.5;
+    vec2 along = vec2 (axis) * vec2 (full) / vec2 (size);
+    vec2 slope = vec2 (dot (N.xy, r.a + vec2 (pixel) * r.da) + N.z, dot (N.xy, along * r.da));
+    vec2 rise = vec2 (dot (N.xy, r.b + vec2 (pixel) * r.db), dot (N.xy, along * r.db));
+    float plane = slope.x * z + rise.x;
+    float sharpness = 1.0 / (PLANE_TOLERANCE * max (abs (z), 1e-4));
 
-    float sum = 0.0;
-    float total = 0.0;
+    // the pixel weighs 1 itself, in its own plane
+    float sum = own.x;
+    float total = 1.0;
     for (int i = -RADIUS; i <= RADIUS; i++) {
         ivec2 t = texel + axis * i;
-        if (any (lessThan (t, ivec2 (0))) || any (greaterThanEqual (t, size))) {
+        if (i == 0 || any (lessThan (t, ivec2 (0))) || any (greaterThanEqual (t, size))) {
             continue;
         }
 
-        ivec2 ft = fullTexel (t, size, full);
-        float dt = texelFetch (depthTex, ft, 0).r;
-        if (dt >= 1.0) {
-            continue;
-        }
+        vec2 there = texelFetch (inputTex, t, 0).rg;
+        float k = float (i);
+        float height = abs ((slope.x + k * slope.y) * there.y + rise.x + k * rise.y - plane);
+        float weight = there.y == 0.0 ? 0.0 : WEIGHTS [abs (i)] * max (1.0 - height * sharpness, 0.0);
 
-        float plane = abs (dot (viewPosition (ft, fsize, dt) - P, N));
-        float weight = exp (-float (i * i) / (2.0 * sigma * sigma)) * max (1.0 - plane / tolerance, 0.0);
-
-        sum += texelFetch (inputTex, t, 0).r * weight;
+        sum += there.x * weight;
         total += weight;
     }
 
-    // the pixel weighs 1 itself, in its own plane
-    imageStore (outTex, texel, vec4 (sum / total));
+    imageStore (outTex, texel, vec4 (sum / total, z, 0.0, 0.0));
 }

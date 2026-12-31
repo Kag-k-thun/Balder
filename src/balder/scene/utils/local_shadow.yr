@@ -12,9 +12,11 @@ use balder::core::_;
 use balder::core::application::window;
 use balder::core::config::shadow;
 use balder::core::driver::{graph, subpass};
+use balder::core::shader::texture;
 use balder::core::shader::buffers::ubo;
 use balder::math::{bounds, matrix, vector};
 use balder::scene::node::node3D::{camera, light};
+use balder::scene::utils::kept_views;
 use balder::scene::utils::local_shadow::{atlas, stats, tile, utils, view, views};
 
 use std::algorithm::{comparison, sorting};
@@ -183,6 +185,12 @@ pub record LocalShadowScene {
         let dmut _nextCameras: [u8] = [];
         let dmut _next: [u8]        = [];
 
+        // The views drawn when they change alone, none when the device draws them all at each frame
+        let dmut _kept: (&KeptViews)? = none;
+
+        // The atlas the views were drawn in last, one replacing it holding none of them
+        let mut _drawnIn: (&OutputTexture)? = none;
+
         // The projections of the views when their casters were last culled
         let mut _culledViews: [mat4] = [];
 
@@ -282,17 +290,33 @@ pub record LocalShadowScene {
             throw copy BalderError("Shadows not configured");
         };
 
-        let dmut device   = win:.getVulkanDevice();
-        let desc = ImageDesc(format-> device.getDepthFormat(), width-> self._side, height-> self._side, depth-> true);
+        let dmut device = win:.getVulkanDevice();
+        let keeps       = device.isConditional() && device.isOneQueue();
+        let desc = ImageDesc(
+            format-> device.getDepthFormat(),
+            width-> self._side,
+            height-> self._side,
+            depth-> true,
+            persistent-> keeps,
+            acrossSubpasses-> keeps,
+        );
         let dmut pipeline = win:.getVulkanPipeline();
         pipeline:.createImage(atlasName, desc);
 
-        let dmut pass = copy DrawSubpass::toImages(alias device, passName, self._side, self._side, copy [desc]);
+        let dmut pass = copy DrawSubpass::toImages(
+            alias device,
+            passName,
+            self._side,
+            self._side,
+            copy [desc],
+            keeps-> keeps,
+        );
         pipeline:.registerSubPass(passName, alias pass);
 
         self._atlas = atlasName;
         self._pass = (alias pass)?;
         self._passName = passName;
+        if keeps { self._kept = (copy KeptViews(alias device, cast!usize(self._maxLights * FACES)))?; }
 
         alias pass
     }
@@ -309,7 +333,12 @@ pub record LocalShadowScene {
                 pipeline:.removeResource(self._atlas);
                 win:.retire(alias pass);
             }
+
+            if let Ok(dmut k) = alias self._kept { win:.retire(alias k); }
         }
+
+        self._kept = none;
+        self._drawnIn = none;
 
         self._pass = none;
         self._atlas = "";
@@ -527,6 +556,7 @@ pub record LocalShadowScene {
             self._relayout = true;
         }
 
+        self:.markChanged(placed);
         self._layout = placed;
         self:.fillNext();
         self:.write();
@@ -543,6 +573,71 @@ pub record LocalShadowScene {
         let relayout = self._relayout;
         self._relayout = false;
         (copy [ViewVolume(v.view.viewProj, cast!f32(v.tile.side)) for v in placed], relayout)
+    }
+
+    /**
+     * Draw again by the next frame the views that are not where the last tick laid them out, or do not see what they saw, a
+     * light moving; the others keep their tile, whatever their place among the views
+     * @params:
+     *    - placed: the views laid out for the next frame
+     * */
+    fn markChanged(mut self, placed: [LayoutView]) {
+        if let Ok(dmut k) = alias self._kept {
+            let dmut before: [usize] = copy [usize::max; placed.len];
+            for i, v in placed {
+                for j, o in self._layout if o.shadow == v.shadow && o.face == v.face {
+                    if o.tile.x == v.tile.x && o.tile.y == v.tile.y && o.tile.side == v.tile.side
+                       && o.view.viewProj == v.view.viewProj {
+                        before[i] = j;
+                    }
+                }
+            }
+
+            k:.reorder(before);
+        }
+    }
+
+    /**
+     * @returns: the views drawn when they change alone, none when they are all drawn at each frame
+     * */
+    @field
+    pub fn kept(mut self)-> dmut (&KeptViews)? {
+        alias self._kept
+    }
+
+    /**
+     * Draw every view by the frame being recorded when the atlas is not the one they were drawn in
+     * */
+    pub fn drawIn(mut self, atlas: &OutputTexture) {
+        if let Ok(t) = self._drawnIn {
+            if t is atlas { return; }
+        }
+
+        self._drawnIn = atlas?;
+        if let Ok(dmut k) = alias self._kept { k:.drawAll(); }
+    }
+
+    /**
+     * Record what draws a view alone, in its tile cleared first, until endView
+     * @params:
+     *    - cmd: the command buffer of the subpass, its render pass begun
+     *    - frame: the frame recorded
+     *    - view: the index of the view, less than viewCount
+     * */
+    pub fn beginView(self, cmd: VkCommandBuffer, frame: u32, view: usize) {
+        self.selectView(cmd, view);
+        if let Ok(k) = self._kept {
+            let tile = self._layout[view].tile;
+            k.begin(cmd, frame, view);
+            clearTile(cmd, tile.x, tile.y, tile.side);
+        }
+    }
+
+    /**
+     * End what draws a view (see beginView)
+     * */
+    pub fn endView(self, cmd: VkCommandBuffer) {
+        if let Ok(k) = self._kept { k.end(cmd); }
     }
 
     /**

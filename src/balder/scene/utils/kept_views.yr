@@ -1,0 +1,146 @@
+in kept_views;
+
+use balder::core::_;
+use balder::core::driver::device;
+use balder::core::memory::in_flight;
+
+use ::vulkan::core;
+
+/**
+ * The size of the word telling whether a view is drawn, the one a conditional rendering reads
+ * */
+def WORD = 4us;
+
+/**
+ * The views of a shadow map kept from a frame to the next, drawn again only when what they see changed: the recordings
+ * hold the draws of every view, each under a condition the GPU reads in a buffer when it runs them
+ * @info: the views are marked by the ticks (see mark), and the marks given to the next frame submitted (see
+ * advanceFrame), the frames after it keeping what it drew
+ * */
+@final
+pub class KeptViews {
+
+    // The device running the recordings
+    let dmut _device: &VulkanDevice;
+
+    // The words of the views, not 0 for those the frame draws
+    let dmut _words: &InFlightBuffer;
+
+    // The views to draw by the next frame
+    let dmut _marked: [bool];
+
+    // True iif the views written last for a frame hold one to draw
+    let mut _drawing: bool = true;
+
+    /**
+     * Every view drawn by the first frame
+     * @params:
+     *    - device: the device, having the conditional rendering (see VulkanDevice::isConditional)
+     *    - count: the number of views
+     * */
+    pub self (dmut device: &VulkanDevice, count: usize)
+        with _device = alias device
+        , _words = device
+            :.getMemoryAllocator()
+            :.allocInFlightBuffer(
+                count * WORD,
+                cast!u32(VkBufferUsageFlagBits::VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT),
+            )
+        , _marked = copy [true; count]
+        throws BalderError
+    {}
+
+    /**
+     * Draw a view again by the next frame
+     * */
+    pub fn mark(mut self, view: usize) {
+        if view < self._marked.len { self._marked[view] = true; }
+    }
+
+    /**
+     * Give the marks of the views to those they became, the views being listed in another order
+     * @params:
+     *    - before: the index each view had, the number of views or more for a new one, which is drawn
+     * */
+    pub fn reorder(mut self, before: [usize]) {
+        let dmut marked = copy [true; self._marked.len];
+        for i, b in before if i < marked.len && b < self._marked.len {
+            marked[i] = self._marked[b];
+        }
+
+        self._marked = alias marked;
+    }
+
+    /**
+     * Give the marks to the frame being submitted, the next one drawing none of the views unless they are marked again
+     * @assume: called while the frame is submitted (see Window::connectFrameSubmit)
+     * */
+    pub fn advanceFrame(mut self) {
+        let mut any = false;
+        for m in self._marked if m { any = true; }
+        if !any && !self._drawing { return; }
+
+        self:.write(self._marked);
+        self._drawing = any;
+        if any { self._marked = copy [false; self._marked.len]; }
+    }
+
+    /**
+     * Draw every view by the frame being recorded, the image they are kept in being a new one
+     * */
+    pub fn drawAll(mut self) {
+        self:.write(copy [true; self._marked.len]);
+        self._drawing = true;
+    }
+
+    /**
+     * Record what draws a view from now on, until end, run by the frames drawing the view alone
+     * */
+    pub fn begin(self, cmd: VkCommandBuffer, frame: u32, view: usize) {
+        self._device.beginConditional(cmd, self._words.getVulkanBuffer(frame), view * WORD);
+    }
+
+    /**
+     * End the recording of a view
+     * */
+    pub fn end(self, cmd: VkCommandBuffer) {
+        self._device.endConditional(cmd);
+    }
+
+    /**
+     * Write the words of the views for the frame being submitted
+     * */
+    fn write(mut self, drawn: [bool]) {
+        for i, d in drawn {
+            self._words:.setFrameData(i * WORD, if d { 1u32 } else { 0u32 });
+        }
+    }
+
+    impl Disposable {
+        pub over dispose(mut self) {
+            self._words:.dispose();
+        }
+    }
+}
+
+/**
+ * Clear the tile of a view of a shadow map in a depth atlas, the farthest depth everywhere
+ * @params:
+ *    - cmd: the command buffer, the render pass of the atlas begun
+ *    - x, y: the top left corner of the tile, in texels
+ *    - side: the number of texels on a side of the tile
+ * */
+pub fn clearTile(cmd: VkCommandBuffer, x: u32, y: u32, side: u32) {
+    let mut depth = VkClearAttachment(VkClearValue());
+    depth.aspectMask = cast!u32(VkImageAspectFlagBits::VK_IMAGE_ASPECT_DEPTH_BIT);
+    depth.clearValue.depthStencil.depth = 1.0f;
+
+    let mut rect = VkClearRect(VkRect2D());
+    rect.rect.offset.x = cast!i32(x);
+    rect.rect.offset.y = cast!i32(y);
+    rect.rect.extent.width = side;
+    rect.rect.extent.height = side;
+    rect.layerCount = 1u32;
+
+    vkCmdClearAttachments(cmd, 1u32, &depth, 1u32, &rect);
+}
