@@ -206,6 +206,17 @@ node #44444444-4444-4444-8444-444444444444 particles "fire" {
   at another one.
 - **`finished`** is the signal of an effect with an end, once its last particle is gone.
 
+The particles are bounded three times:
+
+- **By system**: `most`, and 262144 (`MOST_PARTICLES`) whatever an effect asks for. Only the places which may hold a particle are
+  moved and drawn, not the whole ring of the system.
+- **By distance**: every particle is born within `whole-within` metres of the eye (30), then fewer and fewer, down to a tenth, the
+  images being larger to cover as much. Beyond `gone-beyond` (0 for never) nothing is moved nor drawn, the effect thinning out over
+  the last quarter of the way. A system the camera does not see costs nothing on the GPU.
+- **By scene**: the systems the camera sees share `Scene.particleBudget`, 100000 by default, `particles` of the table `[render]` of
+  a project. Past it, the farthest systems lose theirs first (`shareBudget`). The particles there live on, so the number follows
+  over a life, and those a game asks for by `burst` are all born.
+
 `example/particles/main/activity/effects.yr` holds a fire, smoke, sparks, debris, motes and rain (`./particles`).
 
 ## The cache

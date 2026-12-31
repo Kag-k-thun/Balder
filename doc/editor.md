@@ -70,6 +70,7 @@ version = 13                      # the version of Vulkan asked for, 1.3 when le
 
 [render]
 resolution = [1280, 720]          # the resolution the scene of the runtime renders at, scaled to the window
+particles = 100000                # the most particles seen at once, the farthest effects losing theirs past it
 
 [actions]                         # the input actions of the game (see doc/actors.md)
 forward = ["key:W", "pad:lefty-"]
