@@ -268,8 +268,8 @@ until it ends. Its steps, each told by its report (`ExportReport`):
 4. **Compile the shaders** the game ships (`ShaderBuild`): every config of `DefaultShaders` but the gizmo of the editor,
    each SPIR-V file compiled again from its source with `glslc -O`, without `BALDER_DEBUG` (the debug views and the
    outline of the editor), stripped by `spirv-opt` when it is installed.
-5. **Write** the folder, in `<folder>.partial` renamed at the end, so that a failed export leaves the last folder as it
-   was; then **pack** it in `<package>-<version>-linux-x86_64.tar.gz` when `[export] archive` is set.
+5. **Write** the folder, its scenes and its prefabs cooked (see *Cooked scenes*), in `<folder>.partial` renamed at the end,
+   so that a failed export leaves the last folder as it was; then **pack** it in `<package>-<version>-linux-x86_64.tar.gz` when `[export] archive` is set.
 
 ```
 export/my_game/
@@ -277,7 +277,7 @@ export/my_game/
     project.toml             # the one of the project, naming the library: library = "lib/libmy_game.so"
     lib/libmy_game.so        # the release build of the library of the game
     plugins/terrain/…        # a plugin of the project: its library and its files (see doc/plugins.md)
-    res/…                    # the files of the project the scenes name, and the [export] includes
+    res/…                    # the files of the project the scenes name, the scenes cooked, and the [export] includes
     engine/res/…             # the files of the engine the runtime reads, and the shaders compiled for release
 ```
 
@@ -979,3 +979,17 @@ The built-in cube, sphere and plane stand in the unit box of the models, as a mo
 entry its kind does not read, an entry given twice, a value of the wrong type, two nodes of one id, a parent, an asset
 or a local material the file does not declare, an asset of another kind than its entry reads, or a node under itself is
 an error telling the file, the line and the column, and why.
+
+### Cooked scenes
+
+The text is the source, what the editor edits and what version control keeps. An exported game ships a cooked scene in its
+place, under the same name (`SceneDescription::cooked`): a binary file read without lexing a text, the same description
+about 7 times faster (the scenes of a level of 2800 nodes: 124 ms as texts, 18 ms cooked, in release).
+`SceneDescription::fromFile` reads either, told apart by their first bytes, so a scene in a folder of the `[export] include`,
+shipped as it is, is still read.
+
+It is a packet of `std::pack` (`CookedFormat` tells its layout): the texts, each once, and words of 32 bits. Each type of
+node lists its properties once, by their names and the kinds of their values; a node then holds a bit per property and the
+values that differ from the defaults, untagged, an instance of a prefab those that differ from its prefab. What the text is
+checked for is checked by the export. A class that gained a property, or orders them otherwise, reads the file; one that lost
+a property a node gives, or changed its kind, refuses it, and so does another version of the layout: the game is exported again.
