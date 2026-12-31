@@ -218,6 +218,8 @@ layout (set = LIGHTING_SET, binding = 12) uniform Ambient {
     // The light seen where nothing is drawn, while the environment is not the background
     vec3 background;
 
+    // 1 when the forward pass drew blended surfaces, the composition laying them over the others
+    uint blended;
 } ambient;
 
 #ifdef BALDER_DEBUG
