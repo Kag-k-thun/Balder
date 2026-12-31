@@ -1,0 +1,308 @@
+in spawners;
+
+use balder::core::error;
+use balder::core::application::signal;
+use balder::game::run;
+use balder::game::saves::scene_state;
+use balder::math::{rigid_transform, vector};
+use balder::scene::_;
+use balder::scene::actors::node_classes;
+use balder::scene::description;
+use balder::scene::description::kind;
+use balder::scene::node;
+use balder::scene::node::node3D;
+use balder::scene::node::node3D::{empty, marker};
+use balder::scene::node::node3D::spawner;
+use balder::scene::node::node3D::spawner::{spawn_choice, spawn_order};
+use balder::scene::utils::scene_changes;
+use balder::utils::toml_file;
+
+use integration::utils::{compare, root};
+
+use std::fs;
+
+def DEN  = "11111111-2222-4333-8444-aaaaaaaaaaaa";
+def DOOR = "11111111-2222-4333-8444-bbbbbbbbbbbb";
+
+/**
+ * A prefab of one empty
+ * */
+def WOLF = "scene 2;\n\nnode #11111111-2222-4333-8444-cccccccccccc empty \"wolf\" {\n}\n";
+
+/**
+ * Counts what the signals of a spawner tell
+ * */
+class Heard {
+    pub let mut spawned: usize = 0us;
+    pub let mut emptied: usize = 0us;
+
+    pub self () {}
+
+    pub fn onSpawned(mut self, _: &Node3D) { self.spawned += 1us; }
+    pub fn onEmptied(mut self) { self.emptied += 1us; }
+}
+
+/**
+ * @returns: a directory of its own holding the prefab
+ * */
+fn wolves()-> Path
+    throws FsError, BalderError
+{
+    let dir = tempDirectory(prefix-> "balder_spawners_");
+    toml_file::writeFile(dir.push("wolf.scene").toStr(), WOLF);
+    dir
+}
+
+/**
+ * @returns: a spawner of wolves under a root
+ * */
+fn denOf(dir: Path, dmut root: &Node, total: u32)-> dmut &Spawner3D {
+    let dmut den = copy Spawner3D("den", alias root);
+    den.choices = copy [SpawnChoice(prefab-> dir.push("wolf.scene").toStr())];
+    den.total = total;
+    alias den
+}
+
+/**
+ * Let time go by for a spawner, what it asks for created as a scene does
+ * @returns: how many instances were created
+ * */
+fn run(dmut s: &Spawner3D, dmut root: &Node, seconds: f32 = 0.0f)-> usize {
+    let dmut changes = copy SceneChanges();
+    let mut left     = seconds;
+    let mut n        = 0us;
+    while let Ok(asked) = s:.next(left) {
+        changes:.instantiateUnder(
+            alias s,
+            asked.prefab,
+            asked.place,
+            (copy |dmut node| => { s:.take(asked, alias node); })?,
+        );
+        left = 0.0f;
+        n += 1us;
+    }
+
+    changes:.apply(alias root);
+    n
+}
+
+/**
+ * @returns: the names of the instances under a spawner, its markers left out
+ * */
+fn names(s: &Spawner3D)-> [[c8]] {
+    copy [c.name.file() for c in s.childrenInOrder() if s.owns(c)]
+}
+
+/**
+ * Remove an instance as a game does
+ * */
+fn kill(dmut s: &Spawner3D, name: [c8])
+    throws AssertError
+{
+    if let Ok(dmut n: &Node3D) = alias s:.find(Path(name)) { n:.dispose(); } else { assert(false); }
+}
+
+__test a_spawner_creates_its_instances_under_it_at_its_points_in_turn {
+    let dir       = wolves();
+    let dmut root = copy Root();
+    let dmut den  = alias denOf(dir, alias root, 3u32);
+    let dmut a    = copy Marker3D("a", alias den, purpose-> MarkerPurpose::SPAWN);
+    let dmut b    = copy Marker3D("b", alias den, purpose-> MarkerPurpose::SPAWN);
+    copy Marker3D("other", alias den);
+    a.position = makeVec3(1.0f, 0.0f, 0.0f);
+    b.position = makeVec3(2.0f, 0.0f, 0.0f);
+    b.rotation = makeVec3(0.0f, 0.5f, 0.0f);
+
+    let dmut heard = copy Heard();
+    let dmut box   = copy SlotEmitter();
+    den:.spawned():.connect(alias box, &heard:.onSpawned);
+    assert(run(alias den, alias root) == 3us && den.count == 3u32);
+    assert(run(alias den, alias root, seconds-> 10.0f) == 0us);
+    removeDir(dir, recursive-> true);
+    box:.emit();
+
+    assert(names(den) == ["wolf", "wolf_2", "wolf_3"] && heard.spawned == 3us);
+    let mut xs: [f32] = [];
+    for c in den.childrenInOrder() if den.owns(c) {
+        if let n: &Node3D = c { xs ~= [n.position.x]; }
+    }
+
+    assert(xs == [1.0f, 2.0f, 1.0f]);
+    if let Ok(dmut n: &Node3D) = alias den:.find(Path("wolf_2")) { assert(near(n.rotation, b.rotation)); } else {
+        assert(false);
+    }
+}
+
+__test a_spawner_keeps_so_many_at_once_a_time_apart {
+    let dir       = wolves();
+    let dmut root = copy Root();
+    let dmut den  = alias denOf(dir, alias root, 0u32);
+    den.together = 2u32;
+    den.delay = 1.0f;
+    assert(run(alias den, alias root) == 1us && run(alias den, alias root, seconds-> 0.5f) == 0us);
+    assert(run(alias den, alias root, seconds-> 0.6f) == 1us && run(alias den, alias root, seconds-> 5.0f) == 0us);
+
+    // one gone is replaced, for ever, and nothing is kept of it
+    kill(alias den, "wolf");
+    assert(run(alias den, alias root) == 1us && den.count == 2u32 && den.gone.len == 0us);
+
+    // stopped, it creates nothing, those there staying
+    den:.stop();
+    kill(alias den, "wolf");
+    assert(run(alias den, alias root, seconds-> 5.0f) == 0us && den.count == 1u32);
+    den:.start();
+    assert(run(alias den, alias root) == 1us);
+
+    // without a total nor a number at once, one at a time
+    let dmut single = copy Spawner3D("single", alias root);
+    single.choices = den.choices;
+    single.total = 0u32;
+    assert(run(alias single, alias root) == 1us);
+
+    // without a prefab, none
+    let dmut empty = copy Spawner3D("empty", alias root);
+    empty.choices = copy [SpawnChoice()];
+    assert(run(alias empty, alias root) == 0us);
+    removeDir(dir, recursive-> true);
+}
+
+__test the_end_of_the_instances_is_told_once {
+    let dir        = wolves();
+    let dmut root  = copy Root();
+    let dmut den   = alias denOf(dir, alias root, 2u32);
+    let dmut heard = copy Heard();
+    let dmut box   = copy SlotEmitter();
+    den:.emptied():.connect(alias box, &heard:.onEmptied);
+    run(alias den, alias root);
+    removeDir(dir, recursive-> true);
+
+    // one removed, the other left lying
+    kill(alias den, "wolf");
+    run(alias den, alias root);
+    box:.emit();
+    assert(den.gone == [0u32] && heard.emptied == 0us);
+    if let Ok(dmut n) = alias den:.find(Path("wolf_2")) {
+        assert(den:.leave(n) && !den:.leave(n));
+    } else {
+        assert(false);
+    }
+
+    box:.emit();
+    assert(den.count == 0u32 && names(den) == ["wolf_2"] && heard.emptied == 1us);
+
+    // its body taken away tells nothing more
+    kill(alias den, "wolf_2");
+    assert(run(alias den, alias root, seconds-> 1.0f) == 0us && den.gone == [0u32, 1u32]);
+    box:.emit();
+    assert(heard.emptied == 1us);
+}
+
+__test a_spawner_begins_again_without_the_instances_it_had {
+    let dir       = wolves();
+    let dmut root = copy Root();
+    let dmut den  = alias denOf(dir, alias root, 2u32);
+    run(alias den, alias root);
+    if let Ok(dmut n) = alias den:.find(Path("wolf")) { den:.leave(n); }
+    den:.restart();
+    assert(names(den).len == 0us && den.childrenInOrder().len == 0us && den.gone.len == 0us);
+    assert(run(alias den, alias root) == 2us && den.count == 2u32);
+
+    // begun again between an instance asked for and its creation, it does not have it twice
+    den:.restart();
+    let dmut changes = copy SceneChanges();
+    if let Ok(s) = den:.next(0.0f) {
+        changes:.instantiateUnder(alias den, s.prefab, s.place, (copy |dmut node| => { den:.take(s, alias node); })?);
+    }
+
+    den:.restart();
+    changes:.apply(alias root);
+    assert(den.childrenInOrder().len == 0us);
+    assert(run(alias den, alias root) == 2us && den.childrenInOrder().len == 2us);
+    removeDir(dir, recursive-> true);
+}
+
+__test the_same_instance_is_of_the_same_prefab_in_a_run {
+    let dmut root = copy Root();
+    let dmut den  = copy Spawner3D("den", alias root);
+    den.choices = copy [SpawnChoice(prefab-> "a"), SpawnChoice(prefab-> "b"), SpawnChoice(prefab-> "c", weight-> 0.0f)];
+    den.total = 40u32;
+    startRun(12u64);
+    let mut first: [[c8]] = [];
+    while let Ok(s) = den:.next(0.0f) { first ~= [s.prefab]; }
+    assert(first.len == 40us && "a" in first && "b" in first && "c" !in first);
+
+    // the first ones gone, the others are what they were
+    den:.restart();
+    den.gone = copy [0u32, 1u32, 5u32];
+    let mut again: [[c8]]  = [];
+    let mut wanted: [[c8]] = [];
+    while let Ok(s) = den:.next(0.0f) {
+        again ~= [s.prefab];
+        wanted ~= [first[s.number]];
+    }
+
+    assert(again.len == 37us && again == wanted);
+}
+
+__test the_saves_keep_the_instances_gone_and_not_the_others {
+    let dir = wolves();
+    let text = "scene 2;\n\nnode #" ~ DEN ~ " spawner \"den\" {\n    choices: { prefab: \""
+               ~ dir.push("wolf.scene").toStr() ~ "\"; };\n    total: 3;\n}\n";
+    let read = copy SceneDescription(text);
+    assert(read.content() == text && read.nodes[0].kind == NodeKind::SPAWNER);
+
+    let dmut root  = copy Root();
+    let dmut built = alias read.build(alias root);
+    if let dmut den: &Spawner3D = alias built[0] {
+        run(alias den, alias root);
+        assert(SceneState(alias root, read.nodes).isEmpty);
+        kill(alias den, "wolf_2");
+        run(alias den, alias root);
+        den:.stop();
+    } else {
+        assert(false);
+    }
+
+    // its zone loaded again: the two others alone, once it is started
+    let left       = SceneState(alias root, read.nodes).applied(read.nodes);
+    let dmut later = copy Root();
+    let dmut again = alias left[0].build(alias later);
+    assert(left[0].children.len == 0us);
+    if let dmut den: &Spawner3D = alias again {
+        assert(!den.active && den.gone == [1u32] && run(alias den, alias later) == 0us);
+        den:.start();
+        assert(run(alias den, alias later) == 2us && den.count == 2u32);
+    } else {
+        assert(false);
+    }
+
+    removeDir(dir, recursive-> true);
+
+    // forgotten, it has them all again
+    let rested = SceneState(alias root, read.nodes).without("spawner").applied(read.nodes);
+    assert(rested[0].value("gone").items.len == 0us && rested[0].value("active").flag);
+}
+
+__test the_signals_and_the_slots_of_a_spawner_are_connected_by_the_scene_files {
+    let text = "scene 2;\n\nnode #" ~ DEN ~ " spawner \"den\" {\n    on-emptied: #" ~ DOOR ~ " start;\n}\n\nnode #"
+               ~ DOOR ~ " spawner \"next\" {\n    active: false;\n}\n";
+    assert((copy SceneDescription(text)).content() == text);
+    if let Ok(c) = nodeClass("spawner") {
+        assert(copy [s.name for s in c.signals()] == ["spawned", "emptied"]);
+        assert(copy [s.name for s in c.slots()] == ["start", "stop", "restart"]);
+    } else {
+        assert(false);
+    }
+}
+
+__test an_instance_whose_parent_left_is_not_created {
+    let dir          = wolves();
+    let dmut root    = copy Root();
+    let dmut gone    = copy Empty3D("gone", alias root);
+    let dmut changes = copy SceneChanges();
+    changes:.instantiateUnder(alias gone, dir.push("wolf.scene").toStr(), RigidTransform(), none);
+    gone:.dispose();
+    changes:.apply(alias root);
+    removeDir(dir, recursive-> true);
+    assert(gone.childrenInOrder().len == 0us && root.childrenInOrder().len == 0us);
+}

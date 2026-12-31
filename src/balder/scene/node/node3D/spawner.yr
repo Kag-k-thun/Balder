@@ -1,0 +1,470 @@
+in spawner;
+
+use balder::core::application::signal;
+use balder::game::run;
+use balder::math::{quaternion, rigid_transform};
+use balder::scene::_;
+use balder::scene::actors::{compound_property, part_options, structures};
+use balder::scene::node::node3D::{icon, marker};
+use balder::scene::node::node3D::spawner::{spawn_choice, spawn_order, spawned};
+use balder::scene::property::{group, node_schema, range, typed_property};
+
+use std::{conv, time, uuid};
+
+pub mod ::spawn_choice;
+pub mod ::spawn_order;
+pub mod ::spawned;
+
+/**
+ * What creates instances of prefabs while the game is played: the enemies of a room, the items of a chest, the cars of a
+ * road
+ * @info:
+ * The instances are under the spawner: they leave the scene with it, released with its zone (see World3D). Each has a
+ * number, giving it a place, one of the spawn points under the spawner (see MarkerPurpose::SPAWN), in turn, or the one of
+ * the spawner without any, and a prefab, drawn from the choices by the seed of the run (see startRun): the same instance
+ * comes back as it was created first.
+ *
+ * An instance is gone once it is removed from the scene, or once the game tells so (see leave): the body of an enemy stays
+ * where it fell. The saves keep whether the spawner is active and the instances gone, not the others: when its zone is
+ * loaded again, or a save read, those still to beat are created again, at their places.
+ * @example:
+ * ```
+ * let dmut den = copy Spawner3D("den", alias root);
+ * den.choices = copy [SpawnChoice(prefab-> "res:/prefabs/wolf.scene")];
+ * den.total = 3u32;
+ * den:.emptied():.connect(alias door, &door:.open);
+ * ```
+ * */
+pub class Spawner3D over Node3D {
+
+    // The prefabs it creates instances of
+    let mut _choices: [SpawnChoice] = [];
+
+    // False while it creates nothing
+    let mut _active: bool = true;
+
+    // How many instances it creates in all, and how many are there at once at most, 0 for as many as wanted
+    let mut _total: u32    = 1u32;
+    let mut _together: u32 = 0u32;
+
+    // The time from an instance to the next, in seconds, and what is left of it
+    let mut _delay: f32 = 0.0f;
+    let mut _wait: f32  = 0.0f;
+
+    // The numbers of the instances gone, nothing being kept of them for a spawner without a total
+    let mut _gone: [u32] = [];
+
+    // The number of the next instance, those gone skipped, and how many were asked for and are not there yet
+    let mut _next: u32    = 0u32;
+    let mut _pending: u32 = 0u32;
+
+    // How many times it began again
+    let mut _round: u32 = 0u32;
+
+    let dmut _instances: [&Spawned] = [];
+
+    // Emitted with each instance created, and once every one of them is gone
+    let dmut _spawned: &Signal!{&Node3D} = copy Signal!{&Node3D} ();
+    let dmut _emptied: &Signal!{()}      = copy Signal!{()} ();
+
+    /**
+     * @params:
+     *    - name: the name of the node
+     *    - parent: the node the spawner is attached to
+     * */
+    pub self (name: [c8], dmut parent: &Node)
+        with super(name, alias parent)
+    {
+        self.ticked = true;
+    }
+
+    pub over onEnter(mut self, dmut _: &Scene) {}
+    pub over onExit(mut self, dmut _: &Scene) {}
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          GET/SET          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the prefabs the spawner creates instances of, with their weights
+     * */
+    @field
+    pub fn choices(self)-> [SpawnChoice] {
+        self._choices
+    }
+
+    /**
+     * Change the prefabs the spawner creates instances of, those there staying as they are
+     * */
+    @field
+    pub fn choices(mut self, choices: [SpawnChoice]) {
+        self._choices = choices;
+    }
+
+    /**
+     * @returns: false while the spawner creates nothing
+     * */
+    @field
+    pub fn active(self)-> bool {
+        self._active
+    }
+
+    /**
+     * Let the spawner create its instances, or stop it, those there staying
+     * */
+    @field
+    pub fn active(mut self, active: bool) {
+        self._active = active;
+    }
+
+    /**
+     * @returns: how many instances the spawner creates in all, 0 for no end
+     * */
+    @field
+    pub fn total(self)-> u32 {
+        self._total
+    }
+
+    /**
+     * Change how many instances the spawner creates in all, 0 for no end
+     * */
+    @field
+    pub fn total(mut self, total: u32) {
+        self._total = total;
+    }
+
+    /**
+     * @returns: how many instances are there at once at most, 0 for no limit but the total
+     * */
+    @field
+    pub fn together(self)-> u32 {
+        self._together
+    }
+
+    /**
+     * Change how many instances are there at once at most, 0 for no limit but the total; a spawner with neither has one at
+     * once
+     * */
+    @field
+    pub fn together(mut self, together: u32) {
+        self._together = together;
+    }
+
+    /**
+     * @returns: the time from an instance to the next, in seconds
+     * */
+    @field
+    pub fn delay(self)-> f32 {
+        self._delay
+    }
+
+    /**
+     * Change the time from an instance to the next, in seconds: the first one is created at once
+     * */
+    @field
+    pub fn delay(mut self, delay: f32) {
+        self._delay = delay;
+    }
+
+    /**
+     * @returns: the numbers of the instances gone, those a zone loaded again has no more
+     * */
+    @field
+    pub fn gone(self)-> [u32] {
+        self._gone
+    }
+
+    /**
+     * Change the instances gone, for the next ones to be created
+     * */
+    @field
+    pub fn gone(mut self, numbers: [u32]) {
+        self._gone = numbers;
+    }
+
+    /**
+     * @returns: how many instances are there, those gone left out
+     * */
+    @field
+    pub fn count(self)-> u32 {
+        let mut n = 0u32;
+        for i in self._instances if !i.left { n += 1u32; }
+        n
+    }
+
+    /**
+     * @returns: true iif a node is an instance the spawner created, gone or not
+     * */
+    pub fn owns(self, node: &Node)-> bool {
+        for i in self._instances if i.node.uid == node.uid { return true; }
+        false
+    }
+
+    /**
+     * Connect the signal emitted with each instance, once it is in the scene
+     * */
+    pub fn spawned(mut self)-> dmut &Signal!{&Node3D} {
+        alias self._spawned
+    }
+
+    /**
+     * Connect the signal emitted once every instance of a spawner with a total is gone
+     * */
+    pub fn emptied(mut self)-> dmut &Signal!{()} {
+        alias self._emptied
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          SPAWNING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Create the instances: what a trigger or a lever is connected to
+     * */
+    pub fn start(mut self) {
+        self._active = true;
+    }
+
+    /**
+     * Create no more instances, those there staying
+     * */
+    pub fn stop(mut self) {
+        self._active = false;
+    }
+
+    /**
+     * Begin again: every instance is removed, gone or not, and the spawner creates them all again if it is active
+     * */
+    pub fn restart(mut self) {
+        let dmut old = alias self._instances;
+        self._instances = [];
+        self._gone = [];
+        self._next = 0u32;
+        self._pending = 0u32;
+        self._wait = 0.0f;
+        self._round += 1u32;
+        for dmut i in alias old { self:.drop(alias i.node); }
+    }
+
+    /**
+     * Tell that an instance is gone, though its node is still in the scene: an enemy lying dead
+     * @returns: false for a node that is not one of the spawner, or gone already
+     * */
+    pub fn leave(mut self, node: &Node)-> bool {
+        for dmut i in alias self._instances if i.node.uid == node.uid && !i.left {
+            i.left = true;
+            self:.lose(i.number);
+            return true;
+        }
+
+        false
+    }
+
+    /**
+     * Let time go by
+     * @returns: the instance to create now, given back by take once it is there, none when there is none to create; to be
+     * asked again, for no time, until it is none
+     * */
+    pub fn next(mut self, seconds: f32)-> (SpawnOrder)? {
+        self:.findRemoved();
+        if self._wait > 0.0f { self._wait -= seconds; }
+        if !self._active || self._wait > 0.0f || self._choices.len == 0us { return none; }
+
+        let there = self.count + self._pending;
+        let most  = if self._together == 0u32 && self._total == 0u32 { 1u32 } else { self._together };
+        if most != 0u32 && there >= most { return none; }
+
+        while self._next in self._gone { self._next += 1u32; }
+        if self._total != 0u32 && self._next >= self._total { return none; }
+
+        let number = self._next;
+        let prefab = self.prefabOf(number);
+        if prefab.len == 0us { return none; }
+
+        self._next += 1u32;
+        self._pending += 1u32;
+        self._wait = self._delay;
+        SpawnOrder(number-> number, round-> self._round, prefab-> prefab, place-> self.placeOf(number))?
+    }
+
+    /**
+     * Take an instance created under the spawner, removed when the spawner began again since it was asked for
+     * */
+    pub fn take(mut self, s: SpawnOrder, dmut node: &Node3D) {
+        if s.round != self._round {
+            self:.drop(alias node);
+            return;
+        }
+
+        self._pending -= 1u32;
+        self._instances ~= [copy Spawned(s.number, alias node)];
+        self._spawned:.emit(node);
+    }
+
+    pub over onTick(mut self, delta: Duration) {
+        let dmut scene  = if let Ok(dmut s) = alias self:.getScene() { alias s } else { return; };
+        let mut seconds = cast!f32(delta.allMicros) / 1_000_000.0f;
+        while let Ok(s) = self:.next(seconds) {
+            let dmut me = alias self;
+            scene:.instantiateUnder(alias self, s.prefab, s.place, (copy |dmut node| => { me:.take(s, alias node); })?);
+            seconds = 0.0f;
+        }
+    }
+
+    /**
+     * Find the instances removed from the spawner since the last time
+     * */
+    fn findRemoved(mut self) {
+        let dmut left: [&Spawned] = [];
+        let mut lost: [u32]       = [];
+        for dmut i in alias self._instances {
+            if i.node.isUnder(self) { left ~= [alias i]; } else if !i.left { lost ~= [i.number]; }
+        }
+
+        if left.len == self._instances.len { return; }
+        self._instances = alias left;
+        for n in lost { self:.lose(n); }
+    }
+
+    /**
+     * Keep that an instance is gone, the last one being told
+     * */
+    fn lose(mut self, number: u32) {
+        if self._total == 0u32 { return; }
+        if number !in self._gone { self._gone ~= [number]; }
+
+        for i in 0u32 .. self._total if i !in self._gone { return; }
+        self._emptied:.emit();
+    }
+
+    /**
+     * Remove an instance, once every node ticked in a scene
+     * */
+    fn drop(mut self, dmut node: &Node3D) {
+        if let Ok(dmut scene) = alias self:.getScene() {
+            scene:.removeLater(alias node);
+        } else {
+            node:.dispose();
+        }
+    }
+
+    /**
+     * @returns: the prefab of an instance, the same each time in a run, empty when no choice has a weight and a prefab
+     * */
+    fn prefabOf(self, number: u32)-> [c8] {
+        let weights   = copy [if c.prefab.len == 0us {0.0f} else {c.weight} for c in self._choices];
+        let dmut from = alias runRandom(f"spawner ${self.guid} ${number}");
+        if let Ok(i) = weightedIndex(alias from, weights) { self._choices[i].prefab } else { "" }
+    }
+
+    /**
+     * @returns: the place of an instance in the space of the spawner: a spawn point right under it, each in turn, its
+     * origin without any
+     * */
+    fn placeOf(self, number: u32)-> RigidTransform {
+        let mut points: [&Marker3D] = [];
+        for c in self.childrenInOrder() {
+            if let m: &Marker3D = c { if m.purpose == MarkerPurpose::SPAWN { points ~= [m]; } }
+        }
+
+        if points.len == 0us { return RigidTransform(); }
+        let at = points[cast!usize(number) % points.len];
+        RigidTransform(position-> at.position, rotation-> Quaternion::fromEuler(at.rotation))
+    }
+
+    /**
+     * @returns: the glyph of a spawner, a figure in a fainter square
+     * */
+    pub over editorIcon(self)-> (NodeIcon)? {
+        NodeIcon::spawner()?
+    }
+}
+
+/**
+ * The properties of the spawners
+ * */
+pub mod Spawner3D {
+
+    /**
+     * The groups of the properties of a spawner, its sections of the inspector: what it creates, and what the saves keep
+     * of it, folded at first
+     * */
+    pub def GROUP       = "Spawner";
+    pub def STATE_GROUP = "Spawner state";
+
+    /**
+     * @returns: the schema of the spawners: what they create, when and how many, and what is gone
+     * */
+    pub fn schema()-> &NodeSchema {
+        copy NodeSchema(
+            "spawner",
+            groups-> copy [PropertyGroup(name-> GROUP), PropertyGroup(name-> STATE_GROUP, folded-> true)],
+            properties-> copy [
+                copy CompoundProperty!{&Spawner3D, [SpawnChoice]} (
+                    "choices",
+                    [],
+                    partsOf!{[SpawnChoice]} (PartOptions()),
+                    |dmut s| => s.choices,
+                    |dmut s, c| => { s.choices = c; },
+                    "Prefabs",
+                    GROUP,
+                    false,
+                    false,
+                ),
+                copy Property!{&Spawner3D, bool} (
+                    "active",
+                    true,
+                    |dmut s| => s.active,
+                    set-> (|dmut s, a| => { s.active = a; })?,
+                    label-> "Active",
+                    group-> GROUP,
+                    saved-> true,
+                ),
+                copy Property!{&Spawner3D, u32} (
+                    "total",
+                    1u32,
+                    |dmut s| => s.total,
+                    set-> (|dmut s, t| => { s.total = t; })?,
+                    label-> "In all, 0 for no end",
+                    group-> GROUP,
+                ),
+                copy Property!{&Spawner3D, u32} (
+                    "together",
+                    0u32,
+                    |dmut s| => s.together,
+                    set-> (|dmut s, t| => { s.together = t; })?,
+                    label-> "At once, 0 for all",
+                    group-> GROUP,
+                ),
+                copy Property!{&Spawner3D, f32} (
+                    "delay",
+                    0.0f,
+                    |dmut s| => s.delay,
+                    set-> (|dmut s, d| => { s.delay = d; })?,
+                    label-> "Time between two (s)",
+                    group-> GROUP,
+                    range-> NumberRange(min-> 0.0f, max-> 3600.0f, step-> 0.1f, decimals-> 2u32),
+                ),
+                copy CompoundProperty!{&Spawner3D, [u32]} (
+                    "gone",
+                    [],
+                    partsOf!{[u32]} (PartOptions()),
+                    |dmut s| => s.gone,
+                    |dmut s, g| => { s.gone = g; },
+                    "Instances gone",
+                    STATE_GROUP,
+                    false,
+                    true,
+                ),
+            ],
+        )
+    }
+}
