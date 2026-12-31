@@ -3,8 +3,8 @@
 A plugin is a set of actor classes and of files several games use: a terrain, a vegetation, a water. The engine keeps the
 basics every game needs; what only some games do comes as a plugin. It is a gyllir package of its own, whose shared library the editor and the games load before the one of the game (`Plugins`, `balder::game`).
 
-The plugins of Balder itself are in its directory `plugins/`; `plugins/terrain` is the example of this page. Others are in a
-repository of their own.
+The plugins of Balder itself are in its directory `plugins/`: `terrain`, the example of this page, and `foliage` (see *The
+foliage*). Others are in a repository of their own.
 
 ## Using one
 
@@ -97,3 +97,27 @@ export/my_game/
     plugins/terrain/lib/libterrain.so
     plugins/terrain/res/…
 ```
+
+## The foliage
+
+`plugins/foliage` grows grass, bushes and trees over the surfaces of a scene, whatever draws them (a `Terrain`, a mesh).
+
+1. *Add → Foliage* adds a `foliage` node. Its *Plant* is a data asset `foliage-plant`, dropped on it or chosen in its tab: `meadow`,
+   `bush`, `broadleaf` and `conifer` come with the plugin, in `plugin:/foliage/data`. A forest is several of these nodes, one for each
+   kind of plant.
+2. The node selected, *Paint* (B) paints its plants (see `doc/editor.md`). A plant grows at one place of each square of a grid,
+   always the same: painting twice at the same place adds nothing. The slopes steeper than *Steepest ground* stay bare.
+3. A `foliage-wind` node gives the wind they bend in, one by scene.
+
+A **plant** tells its meshes, each with how often it is chosen and the mesh of a few triangles taking its place far away (*Far mesh*),
+how many grow by square metre, their sizes and how they lean, how far they are drawn and how they thin out before, how much
+they bend, how far they cast shadows, and the radius and the height of its trunk. Copy a file of the plugin in `res/` to make
+another. The look of the plants painted follows the plant as it is saved; where they are, their sizes and their turns stay.
+
+The plants of a node are instances found and drawn by the GPU (`InstancedMesh3D`, see `doc/render-graph.md`), written in the scene
+file as one text; they are not nodes, a click goes through them. Only trunks stop the bodies, as one static body for each
+node, and are walked around by the navigation once it is baked. The plants cast shadows in the light of the sun only, and those
+hidden behind a hill are still drawn. They do not follow a ground that is moved or changed after they were painted: erase
+them and paint them again.
+
+`tools/plants.py` makes the meshes and the images of the plants of the plugin.
