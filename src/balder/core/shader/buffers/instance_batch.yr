@@ -111,6 +111,10 @@ pub class InstanceBatch {
     // The storage buffer of the words read by each frame
     let dmut _wordCopies: [(&Buffer)?] = [];
 
+    // The number of commands drawing something in the buffer of each frame, read by the GPU so that it goes through none of
+    // the others, none on a device which cannot (see VulkanDevice::isDrawIndirectCount)
+    let dmut _counts: [(&Buffer)?] = [];
+
     // The commands of each frame to write in its buffer at its submission
     let mut _dirtyCommands: FrameRanges;
 
@@ -169,6 +173,7 @@ pub class InstanceBatch {
         let dmut words: [[u32]]                             = [];
         let dmut commandCopies: [(&Buffer)?]                = [];
         let dmut wordCopies: [(&Buffer)?]                   = [];
+        let dmut counts: [(&Buffer)?]                       = [];
         let dmut culledCommands: [(&Buffer)?]               = [];
         let dmut culledWords: [(&Buffer)?]                  = [];
         let dmut counters: [(&Buffer)?]                     = [];
@@ -179,6 +184,7 @@ pub class InstanceBatch {
             words ~= [[]];
             commandCopies ~= [none];
             wordCopies ~= [none];
+            counts ~= [none];
             culledCommands ~= [none];
             culledWords ~= [none];
             counters ~= [none];
@@ -190,6 +196,7 @@ pub class InstanceBatch {
         self._words = alias words;
         self._commandCopies = alias commandCopies;
         self._wordCopies = alias wordCopies;
+        self._counts = alias counts;
         self._culledCommands = alias culledCommands;
         self._culledWords = alias culledWords;
         self._counters = alias counters;
@@ -279,6 +286,7 @@ pub class InstanceBatch {
                 self:.reserveCulled(frame, count, cast!usize(self._capacities[frame]));
             } else {
                 self:.reserve(frame, count * VkDrawIndexedIndirectCommand::size, true);
+                self:.reserveCount(frame);
             }
 
             self:.build(frame);
@@ -409,6 +417,19 @@ pub class InstanceBatch {
     }
 
     /**
+     * @returns: the buffer holding the number of commands drawing something among those laid out for the frame 'frame', the
+     * first ones, null when the GPU cannot read it, nothing was laid out or the cull pass counts them
+     * */
+    pub fn getDrawnCountBuffer(self, frame: u32)-> VkBuffer {
+        atomic self {
+            if self._frameCulled[frame] { return null; }
+            if let Ok(c) = self._counts[frame] { return c.getVulkanBuffer(); }
+
+            return null;
+        }
+    }
+
+    /**
      * @returns: the storage buffer of the words of the instances read by the shaders drawing the frame 'frame', written by
      * the cull pass when culled on the GPU, none if nothing was laid out
      * */
@@ -429,6 +450,16 @@ pub class InstanceBatch {
     pub fn getCommandCopy(mut self, frame: u32)-> dmut (&Buffer)? {
         atomic self {
             alias self._commandCopies[frame]
+        }
+    }
+
+    /**
+     * @returns: the buffer the number of commands drawing something is written in for the frame 'frame', none if nothing
+     * was laid out or when the device cannot read it
+     * */
+    pub fn getCountCopy(mut self, frame: u32)-> dmut (&Buffer)? {
+        atomic self {
+            alias self._counts[frame]
         }
     }
 
@@ -630,6 +661,7 @@ pub class InstanceBatch {
     /**
      * Write the commands and the words built for a frame culled on the CPU, the commands past them drawing nothing
      * @atomic
+     * @assume: the previous submission of the frame was awaited
      * */
     fn writeBuilt(mut self, frame: u32, commands: [VkDrawIndexedIndirectCommand], words: [u32]) {
         let count = self._table.getCount(frame);
@@ -641,6 +673,11 @@ pub class InstanceBatch {
         for i in 0u32 .. count {
             let w = if cast!usize(i) < words.len { words[i] } else { 0u32 };
             self:.writeWord(frame, i, w);
+        }
+
+        if let Ok(dmut target) = alias self._counts[frame] {
+            let drawn = cast!u32(commands.len);
+            self:.write(alias target, cast!{*void} (&drawn), WORD_SIZE, 0us, WORD_SIZE);
         }
 
         let mut triangles = 0u32;
@@ -826,6 +863,26 @@ pub class InstanceBatch {
     }
 
     /**
+     * Allocate the buffer of the number of commands of a frame, when the GPU can read it
+     * @atomic
+     * */
+    fn reserveCount(mut self, frame: u32)
+        throws BalderError
+    {
+        if self._counts[frame].hasValue || !self._device.isDrawIndirectCount() { return; }
+
+        let dmut count = self._device
+            :.getMemoryAllocator()
+            :.allocBuffer(
+                WORD_SIZE,
+                cast!u32(VkBufferUsageFlagBits::VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT),
+                cast!u32(VkMemoryPropertyFlagBits::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                         | VkMemoryPropertyFlagBits::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+            );
+        self._counts[frame] = (alias count)?;
+    }
+
+    /**
      * Write a command of a frame, marked for the next write of its buffer if it changed
      * @atomic
      * */
@@ -901,6 +958,7 @@ pub class InstanceBatch {
                     }
                 }
 
+                disposeAll(alias self._counts);
                 disposeAll(alias self._culledCommands);
                 disposeAll(alias self._culledWords);
                 disposeAll(alias self._counters);
@@ -909,6 +967,7 @@ pub class InstanceBatch {
 
                 self._commandCopies = [];
                 self._wordCopies = [];
+                self._counts = [];
                 self._culledCommands = [];
                 self._culledWords = [];
                 self._counters = [];

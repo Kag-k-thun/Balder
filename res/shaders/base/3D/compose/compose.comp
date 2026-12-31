@@ -1,6 +1,8 @@
 #version 450 core
 
-layout (local_size_x = 32, local_size_y = 32) in;
+// The pixels of a group share the lights that may reach them (see cullLights); compose.toml repeats this size, the
+// scene dispatching as many groups as the image holds
+layout (local_size_x = 16, local_size_y = 16) in;
 
 /*!
  * ====================================================================================================
@@ -826,6 +828,146 @@ bool onOutline (ivec2 texel, ivec2 size) {
 /*!
  * ====================================================================================================
  * ====================================================================================================
+ * =================================          LIGHT CULLING          ==================================
+ * ====================================================================================================
+ * ====================================================================================================
+ */
+
+// The point and the spot lights culled for each group, a bit each, those past them being shaded by every pixel in reach
+const uint WORDS = 8u;
+const uint MAX_CULLED = WORDS * 32u;
+
+// The closest and the farthest depths the pixels of the group see, as the bits of their floats, which are ordered as they
+// are, the background left out; and the lights that may reach the points seen by the group
+shared uint closest;
+shared uint farthest;
+shared uint pointMask [WORDS];
+shared uint spotMask [WORDS];
+
+/**
+ * @returns: true iif the sphere a light reaches meets a box
+ */
+bool reaches (vec3 position, float range, vec3 low, vec3 high) {
+    vec3 away = position - clamp (position, low, high);
+    return dot (away, away) < range * range;
+}
+
+/**
+ * Find the lights reaching the box, in world space, around what the pixels of the group see: the part of the view through
+ * the group between their closest and their farthest depths; each invocation tests a light of each type
+ * @params:
+ *    - size: the size of the output
+ *    - z: the depth of the pixel
+ */
+void cullLights (vec2 size, float z) {
+    uint own = gl_LocalInvocationIndex;
+    if (own < WORDS) {
+        pointMask [own] = 0u;
+        spotMask [own] = 0u;
+    }
+
+    if (own == 0u) {
+        closest = 0xffffffffu;
+        farthest = 0u;
+    }
+
+    barrier ();
+
+    if (z < 1.0) {
+        atomicMin (closest, floatBitsToUint (z));
+        atomicMax (farthest, floatBitsToUint (z));
+    }
+
+    barrier ();
+
+    uint nbPoints = min (pointLights.nbLights, MAX_CULLED), nbSpots = min (spotLights.nbLights, MAX_CULLED);
+    if (farthest != 0u && own < max (nbPoints, nbSpots)) {
+        vec2 first = vec2 (gl_WorkGroupID.xy * gl_WorkGroupSize.xy) / size * 2.0 - 1.0;
+        vec2 last = vec2 ((gl_WorkGroupID.xy + 1u) * gl_WorkGroupSize.xy) / size * 2.0 - 1.0;
+
+        vec3 low = vec3 (1e30), high = vec3 (-1e30);
+        for (int i = 0; i < 8; i++) {
+            vec2 ndc = vec2 ((i & 1) == 0 ? first.x : last.x, (i & 2) == 0 ? first.y : last.y);
+            vec3 corner = worldPosition (ndc, uintBitsToFloat ((i & 4) == 0 ? closest : farthest));
+            low = min (low, corner);
+            high = max (high, corner);
+        }
+
+        // what the rounding of the positions far from the origin may move
+        vec3 margin = 1e-3 + 1e-5 * max (abs (low), abs (high));
+        low -= margin;
+        high += margin;
+
+        uint bit = 1u << (own & 31u);
+        if (own < nbPoints && reaches (pointLights.lights [own].position, pointLights.lights [own].range, low, high)) {
+            atomicOr (pointMask [own >> 5], bit);
+        }
+
+        if (own < nbSpots && reaches (spotLights.lights [own].position, spotLights.lights [own].range, low, high)) {
+            atomicOr (spotMask [own >> 5], bit);
+        }
+    }
+
+    barrier ();
+}
+
+/**
+ * @returns: the light a point reflects toward the eye, lit by a point light
+ * @params:
+ *    - s: the surface at the point
+ *    - position: the point, in world space
+ *    - i: the index of the light
+ */
+vec3 shadePoint (Surface s, vec3 position, uint i) {
+    PointLight light = pointLights.lights [i];
+
+    vec3 toLight = light.position - position;
+    float d = length (toLight);
+    if (d >= light.range) {
+        return vec3 (0.0);
+    }
+
+    vec3 L = toLight / max (d, 1e-4);
+    if (dot (s.N, L) <= 0.0) {
+        return vec3 (0.0);
+    }
+
+    float lit = 1.0;
+    if (light.shadow != NO_SHADOW) {
+        lit = localShadowFactor (light.shadow, position, s.N, light.position);
+    }
+
+    return shade (s, L, light.color * light.intensity * attenuation (d, light.range) * lit);
+}
+
+/**
+ * @returns: the light a point reflects toward the eye, lit by a spot light (see shadePoint)
+ */
+vec3 shadeSpot (Surface s, vec3 position, uint i) {
+    SpotLight light = spotLights.lights [i];
+
+    vec3 toLight = light.position - position;
+    float d = length (toLight);
+    if (d >= light.range) {
+        return vec3 (0.0);
+    }
+
+    vec3 L = toLight / max (d, 1e-4);
+    float share = attenuation (d, light.range) * cone (light, L);
+    if (share <= 0.0 || dot (s.N, L) <= 0.0) {
+        return vec3 (0.0);
+    }
+
+    if (light.shadow != NO_SHADOW) {
+        share *= localShadowFactor (light.shadow, position, s.N, light.position);
+    }
+
+    return shade (s, L, light.color * light.intensity * share);
+}
+
+/*!
+ * ====================================================================================================
+ * ====================================================================================================
  * ======================================          MAIN          ======================================
  * ====================================================================================================
  * ====================================================================================================
@@ -833,7 +975,11 @@ bool onOutline (ivec2 texel, ivec2 size) {
 
 void main () {
     ivec2 texelCoord = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 size = imageSize(outTex);
+    ivec2 size = imageSize(outTex);
+
+    // the depth is still the one it was cleared to where nothing was drawn, and out of the image
+    float z = all (lessThan (texelCoord, size)) ? texelFetch (depth, texelCoord, 0).x : 1.0;
+    cullLights (vec2 (size), z);
 
     if(texelCoord.x < size.x && texelCoord.y < size.y)
         {
@@ -849,8 +995,7 @@ void main () {
             // was written with the camera of this frame, the one bound here
             vec2 ndc = (vec2 (texelCoord) + 0.5) / vec2 (size) * 2.0 - 1.0;
 
-            // the depth is still the one it was cleared to where nothing was drawn: the environment is seen there
-            float z = texelFetch (depth, texelCoord, 0).x;
+            // the environment is seen where nothing was drawn
             if (z >= 1.0) {
                 vec3 sky = ambient.background;
                 if (ambient.lit != 0u && ambient.skybox != 0u) {
@@ -928,40 +1073,25 @@ void main () {
                 color += shade (s, -light.direction, light.color * light.intensity * lit);
             }
 
-            for (uint i = 0 ; i < pointLights.nbLights ; i++) {
-                PointLight light = pointLights.lights [i];
-
-                vec3 toLight = light.position - position;
-                float d = length (toLight);
-                if (d >= light.range) {
-                    continue;
+            // the lights reaching the group, then those too many to be culled
+            for (uint w = 0u ; w < WORDS && w * 32u < pointLights.nbLights ; w++) {
+                for (uint left = pointMask [w] ; left != 0u ; left &= left - 1u) {
+                    color += shadePoint (s, position, w * 32u + uint (findLSB (left)));
                 }
-
-                vec3 L = toLight / max (d, 1e-4);
-                float lit = 1.0;
-                if (light.shadow != NO_SHADOW && dot (s.N, L) > 0.0) {
-                    lit = localShadowFactor (light.shadow, position, s.N, light.position);
-                }
-
-                color += shade (s, L, light.color * light.intensity * attenuation (d, light.range) * lit);
             }
 
-            for (uint i = 0 ; i < spotLights.nbLights ; i++) {
-                SpotLight light = spotLights.lights [i];
+            for (uint i = MAX_CULLED ; i < pointLights.nbLights ; i++) {
+                color += shadePoint (s, position, i);
+            }
 
-                vec3 toLight = light.position - position;
-                float d = length (toLight);
-                if (d >= light.range) {
-                    continue;
+            for (uint w = 0u ; w < WORDS && w * 32u < spotLights.nbLights ; w++) {
+                for (uint left = spotMask [w] ; left != 0u ; left &= left - 1u) {
+                    color += shadeSpot (s, position, w * 32u + uint (findLSB (left)));
                 }
+            }
 
-                vec3 L = toLight / max (d, 1e-4);
-                float share = attenuation (d, light.range) * cone (light, L);
-                if (light.shadow != NO_SHADOW && share > 0.0 && dot (s.N, L) > 0.0) {
-                    share *= localShadowFactor (light.shadow, position, s.N, light.position);
-                }
-
-                color += shade (s, L, light.color * light.intensity * share);
+            for (uint i = MAX_CULLED ; i < spotLights.nbLights ; i++) {
+                color += shadeSpot (s, position, i);
             }
 
 #ifdef BALDER_DEBUG

@@ -333,12 +333,27 @@ slope; the 4x4 texels around it soften the edges of the shadows as for the casca
 weighed as 3x3 lookups a texel apart, each filtering four texels, would weigh them, by 4 lookups placed between the texels
 (`softTaps` in `compose.comp`).
 
+Each group of 16 x 16 pixels of the composition first finds the lights that may reach what it sees (`cullLights`): those whose
+sphere meets the box, in the world, around the part of the view between the closest and the farthest depths of the group. Its
+pixels then go through these lights alone. The first 256 lights of each type are culled, every pixel testing the others.
+
 `Scene::localShadowStats` counts the lights casting shadows, those shadowed, their views and the texels of their tiles,
 with the time the GPU took to draw the atlas at the last submission measured (the time of each subpass, measured by its
 clock, kept by `VulkanSubpass::getGpuTime`); the demo shows them under the frame rate (`./demo --shadows --room`, the
 room holding a lamp under its ceiling). At 1280 × 720 on an Intel Lunar Lake iGPU, with the lamp, the spot and the lamp
 of the room shadowed (13 views, 13.6 million texels), the subpass took from 0.4 to 1 ms depending on the casters the
 views saw, a point light drawing its casters in six views, a spot light in one.
+
+## The passes of the shadow maps
+
+A raster shader draws the shadow maps with the passes of its `[shadow]` table (`RasterShaderConfig.shadow`), or with those of its
+depth prepass without one. The shaders of the materials have a vertex pass alone (`shadow.vert`), reading the positions: a
+caster is drawn at one level of detail, so there is no cross-fade discarding pixels, and no fragment shader to run. A shader
+cutting holes in its geometry needs a fragment pass there.
+
+The commands of a view are built by the CPU, those drawing something first. Their number is written next to them for each
+frame (`InstanceBatch::getDrawnCountBuffer`), and the multi-draw reads it (`vkCmdDrawIndexedIndirectCount`): a cascade lays every
+caster out, and the GPU goes through none of the commands left empty.
 
 ## The views kept
 
