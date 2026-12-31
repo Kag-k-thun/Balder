@@ -545,6 +545,11 @@ played, back once it is stopped.
   - *Maximize* (Shift+Space) maximizes the viewport, the docks and their rails out of the way, what they show kept, and
     restores them as they were; its icon and its name tell what it does next. Ctrl+F (the filter of the inspector)
     restores the docks to show the inspector, and so does a material shown.
+- **Paint** (B, or the brush of the toolbar): present while the node selected is painted (a `PaintedNode3D`, see
+  `doc/actors.md`). A disc follows the surface under the cursor; the left button paints it, Ctrl held
+  removes what is painted, as the eraser of the bar does. The bar holds the radius of the brush (Shift and the wheel) and its
+  strength, the part of what it paints with laid under it. A stroke, from the press to the release, is one change undone as any other.
+  Another tool (Q, W, E, R) puts the brush away. A data asset saved in its tab is read again by the nodes using it.
 - **Path bar**: a bar under the toolbar tells the path of the node selected last: the name of the scene, the parents
   of the node, then the node, its icon before its name, separated by chevrons. A click on a parent selects it, a click
   on the scene clears the selection. On the right, the position of the node in the world (`x 1.00 · y 0.00 · z
