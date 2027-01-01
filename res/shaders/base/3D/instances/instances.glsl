@@ -67,12 +67,21 @@ layout (std430, set = INSTANCES_SET, binding = 1) readonly buffer Field {
 
     // The planes of the volume each view sees, their normals towards the inside
     vec4 planes [30];
+
+    // The view of the camera, then the size of its image in pixels and the levels of the depth pyramid hiding the instances from
+    // it, 0 when nothing hides them
+    mat4 viewProj;
+    vec4 screen;
+
+    // What turns the normals with the node
+    mat4 normals;
 } field;
 
 // The instances seen, those of each level for the camera, then those of each cascade: the index of the place in the low bits,
-// then the fade
+// then the fade; and in y the gusts at its foot, for this frame in the low half and for the one before in the other, found once
+// for all the points of the instance
 layout (std430, set = INSTANCES_SET, binding = 2) VISIBLE_ACCESS buffer Visible {
-    uint visible [];
+    uvec2 visible [];
 };
 
 const uint FADE_SHIFT = 26u;
@@ -123,29 +132,44 @@ struct Sway {
 };
 
 /**
+ * @returns: true iff a wind moves the instances
+ */
+bool isWindy (vec4 wind) {
+    return field.detail.z + field.flutter.x > 0.0 && dot (wind.xyz, wind.xyz) >= 1e-6;
+}
+
+/**
+ * @returns: how strong the gust at the foot of an instance is, from 0 to 1: large gusts, and smaller ones in them, going with the
+ * wind. Their pace does not follow its speed: the time it would multiply grows without an end, and a change of the speed would
+ * make them jump
+ */
+float gustAt (vec3 foot, vec4 wind) {
+    if (!isWindy (wind)) {
+        return 0.0;
+    }
+
+    vec2 ground = foot.xz - normalize (wind.xyz).xz * wind.w * 3.5;
+    return smoothstep (0.2, 0.8, 0.7 * hillsOf (ground * 0.11) + 0.3 * hillsOf (ground * 0.43 + 17.0));
+}
+
+/**
  * @returns: how the wind moves a point of an instance: its foot stays, its top goes the farthest. Gusts cross the field, each
  * instance springs back at the pace of its height, and its boughs and its leaves shake, the farther from its stem the more
  * @params:
- *    - foot: where the instance stands, in the world
+ *    - gust: the gust at its foot (see gustAt)
  *    - point: the point, in the space of the mesh
  *    - scale: the size of the instance in the world
  *    - wind: the wind and the time
  */
-Sway swayOf (uint index, vec3 foot, vec3 point, float scale, vec4 wind) {
+Sway swayOf (uint index, float gust, vec3 point, float scale, vec4 wind) {
     Sway sway = Sway (vec3 (0.0), vec3 (0.0));
     float speed = length (wind.xyz), top = field.detail.w * scale;
-    if (field.detail.z + field.flutter.x <= 0.0 || speed < 1e-3 || top <= 0.0 || point.y <= 0.0) {
+    if (!isWindy (wind) || top <= 0.0 || point.y <= 0.0) {
         return sway;
     }
 
     vec3 along = wind.xyz / speed, across = vec3 (-along.z, 0.0, along.x);
     float own = valueOf (index) * 6.2831853, time = wind.w;
-
-    // large gusts, and smaller ones in them, going with the wind. Their pace does not follow its speed: the time it would multiply
-    // grows without an end, and a change of the speed would make them jump
-    vec2 ground = foot.xz - along.xz * time * 3.5;
-    float gust = 0.7 * hillsOf (ground * 0.11) + 0.3 * hillsOf (ground * 0.43 + 17.0);
-    gust = smoothstep (0.2, 0.8, gust);
 
     // a small plant springs back faster than a tall one
     float pace = time * 3.6 / sqrt (max (top, 0.15)) + own;
@@ -266,22 +290,18 @@ Place placeAt (uint index, float clock, bool before) {
 /**
  * @returns: where a point of the mesh is in the world for an instance
  * @params:
+ *    - p: where the instance is then (see placeAt)
+ *    - gusts: those at its foot, as they are kept in visible
  *    - before: true for where the frame before drew it
  *    - sway: set to how the wind moves it there
  */
-vec3 pointOf (uint index, vec3 point, bool before, out Sway sway) {
-    Place p = placeAt (index, before ? field.clock.y : field.clock.x, before);
+vec3 pointOf (uint index, Place p, uint gusts, vec3 point, bool before, out Sway sway) {
     mat4 world = before ? field.worldBefore : field.world;
     float scale = p.scale * field.eye.w;
-    vec3 foot = (world * vec4 (p.position, 1.0)).xyz;
     vec3 at = (world * vec4 (p.position + turned (p.turn, point) * p.scale, 1.0)).xyz;
-    sway = swayOf (index, foot, point, scale, before ? field.windBefore : field.wind);
+    vec2 gust = unpackUnorm2x16 (gusts);
+    sway = swayOf (index, before ? gust.y : gust.x, point, scale, before ? field.windBefore : field.wind);
     return at + sway.off;
-}
-
-vec3 pointOf (uint index, vec3 point, bool before) {
-    Sway sway;
-    return pointOf (index, point, before, sway);
 }
 
 #ifdef BALDER_TESSEL

@@ -52,19 +52,26 @@ const float OUTGOING = 1.0;
 const float INCOMING = 2.0;
 
 void main () {
-    uint word = visible [gl_InstanceIndex];
+    uvec2 seen = visible [gl_InstanceIndex];
+    uint word = seen.x;
     uint index = word & PLACE_MASK, fade = word >> FADE_SHIFT;
     Place p = placeAt (index, field.clock.x, false);
 
-    Sway sway;
-    vec3 position = pointOf (index, inPosition, false, sway);
-    vec3 previous = pointOf (index, inPosition, true);
+    // an instance which does not fall stays where it is
+    Place b = p;
+    if (field.clock.w != 0.0) {
+        b = placeAt (index, field.clock.y, true);
+    }
+
+    Sway sway, swayBefore;
+    vec3 position = pointOf (index, p, seen.y, inPosition, false, sway);
+    vec3 previous = pointOf (index, b, seen.y, inPosition, true, swayBefore);
 
     float role = fade == 0u ? 0.0 : (fade & COMPLEMENT) != 0u ? OUTGOING : INCOMING;
     outFade = vec2 (float (fade & (FADE_STEPS - 1u)) / float (FADE_STEPS), role);
     outUV = inUV;
     outMaterial = part.material;
-    outNormals = swayed (normalize (transpose (inverse (mat3 (field.world))) * turned (p.turn, inNormals)), sway);
+    outNormals = swayed (normalize (mat3 (field.normals) * turned (p.turn, inNormals)), sway);
     outTangents = vec4 (mat3 (field.world) * turned (p.turn, inTangents.xyz), inTangents.w);
     outCurrent = camera.viewProj * vec4 (position, 1.0);
     outPrevious = camera.prevViewProj * vec4 (previous, 1.0);
@@ -72,7 +79,6 @@ void main () {
     gl_Position = camera.proj * camera.view * vec4 (position, 1.0);
 
 #ifdef BALDER_TESSEL
-    Place b = placeAt (index, field.clock.y, true);
     vec3 direction = reliefDirection (inNormals, inTangents);
     outTangents.xyz *= p.scale;
     outSeams = reliefSeams (inTangents);

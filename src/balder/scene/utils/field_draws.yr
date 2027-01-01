@@ -11,6 +11,7 @@ use balder::scene::instances::{field_params, field_view, instance_look, instance
 use balder::scene::utils::{field_part, particle_draws};
 
 use std::algorithm::comparison;
+use std::math;
 
 use ::vulkan::core;
 
@@ -25,6 +26,11 @@ pub def MOST_INSTANCES = 67108863us;
  * */
 def MOST_BEND = 1.55f;
 def STRONGEST = 4.0f;
+
+/**
+ * The steps of distance the chunks are drawn by (see nearestFirst)
+ * */
+def NEAR_STEPS = 64us;
 
 /**
  * What a draw is told of the part of the mesh drawn (see instances.vert and cut.glsl)
@@ -75,8 +81,9 @@ pub class FieldDraws {
     let dmut _finds: &InFlightBuffer;
     let dmut _commands: &InFlightBuffer;
 
-    // The sets of the pass finding the instances, of the shader in the g-buffer and in the shadow map
+    // The sets of the passes finding the instances the camera sees and those the cascades do, of the shader in the g-buffer and in the shadow map
     let dmut _findSet: &DescriptorSet;
+    let dmut _shadowFindSet: &DescriptorSet;
     let dmut _drawSet: &DescriptorSet;
     let dmut _shadowSet: &DescriptorSet;
 
@@ -146,6 +153,7 @@ pub class FieldDraws {
             cast!usize(FieldDraws::LISTS) * parts.len * VkDrawIndexedIndirectCommand::size,
         )
         , _findSet = finder:.allocateDescriptorSet(DescriptorContext::OBJECT)
+        , _shadowFindSet = finder:.allocateDescriptorSet(DescriptorContext::OBJECT)
         , _drawSet = draw:.allocateDescriptorSet(DescriptorContext::OBJECT)
         , _shadowSet = draw:.allocateDescriptorSet(DescriptorContext::OBJECT)
         throws BalderError
@@ -154,17 +162,28 @@ pub class FieldDraws {
 
         // the lists of the cascades are not there for a field without shadows
         let lists = if look.castShadow { FieldDraws::LISTS } else { FIELD_LEVELS };
-        let size  = chunks.places.len * cast!usize(lists) * u32::size;
+        let size  = chunks.places.len * cast!usize(lists) * FieldDraws::SEEN_SIZE;
         for f in 0u32 .. cast!u32(window:.getVulkanDevice():.getSwapchain().nbFrames) {
             let dmut found = ParticleDraws::localBuffer(alias window, size);
-            for dmut s in alias [alias self._findSet, alias self._drawSet, alias self._shadowSet] {
+            for dmut s in alias [
+                alias self._findSet,
+                alias self._shadowFindSet,
+                alias self._drawSet,
+                alias self._shadowSet,
+            ] {
                 s:.setBuffer(UniformNames::PLACES, self._places, f);
                 s:.setBuffer(UniformNames::PARAMS, self._params, f);
                 s:.setBuffer(UniformNames::VISIBLE, found, f);
             }
 
-            self._findSet:.setBuffer(UniformNames::CHUNKS, self._seen, f);
-            self._findSet:.setBuffer(UniformNames::COMMANDS, self._commands, f);
+            for dmut s in alias [alias self._findSet, alias self._shadowFindSet] {
+                s:.setBuffer(UniformNames::CHUNKS, self._seen, f);
+                s:.setBuffer(UniformNames::COMMANDS, self._commands, f);
+
+                // no pyramid hides them until the one of the frame is bound (see recordFind), never read then
+                s:.setBuffer(UniformNames::PYRAMID, self._places, f);
+            }
+
             self._visible ~= [alias found];
         }
     }
@@ -294,7 +313,9 @@ pub class FieldDraws {
      * */
     pub fn cull(mut self, view: FieldView)-> bool {
         self._view = view;
-        let mut lists: [[u32]] = copy [self.chunksIn(view.frustum, view.eye, self._look.distance)];
+        let mut lists: [[u32]] = copy [
+            self.nearestFirst(self.chunksIn(view.frustum, view.eye, self._look.distance), view.eye),
+        ];
         if self._look.castShadow {
             let far = if self._look.distance > 0.0f { min(self._look.distance, self._look.shadowDistance) } else {
                 self._look.shadowDistance
@@ -340,6 +361,33 @@ pub class FieldDraws {
         found[0us .. count]
     }
 
+    /**
+     * @returns: chunks from the nearest to the eye to the farthest, by steps growing with the distance: the instances drawn first hide
+     * those behind them, which are not shaded
+     * */
+    fn nearestFirst(self, chunks: [u32], eye: vec3)-> [u32] {
+        let dmut steps  = copy [0u32; chunks.len];
+        let dmut starts = copy [0us; NEAR_STEPS + 1us];
+        for i, c in chunks {
+            let step = min(
+                cast!u32(math::sqrt(FieldDraws::distanceTo(self._boxes[c], eye)) * 4.0f),
+                cast!u32(NEAR_STEPS) - 1u32,
+            );
+            steps[i] = step;
+            starts[step + 1u32] += 1us;
+        }
+
+        for s in 1us .. NEAR_STEPS { starts[s] += starts[s - 1us]; }
+
+        let dmut sorted = copy [0u32; chunks.len];
+        for i, c in chunks {
+            sorted[starts[steps[i]]] = c;
+            starts[steps[i]] += 1us;
+        }
+
+        sorted
+    }
+
     /*!
      * ====================================================================================================
      * ====================================================================================================
@@ -383,11 +431,25 @@ pub class FieldDraws {
     /**
      * Record the search of the instances the camera sees, or of those the cascades do
      * @assume: the shader finding them is bound
+     * @params:
+     *    - pyramid: the depth pyramid of the frame, hiding the instances from the camera, none while there is none
      * */
-    pub fn recordFind(self, frame: u32, cmd: VkCommandBuffer, dmut finder: &Shader, shadow: bool) {
-        if shadow && !self._look.castShadow { return; }
+    pub fn recordFind(
+        mut self,
+        frame: u32,
+        cmd: VkCommandBuffer,
+        dmut finder: &Shader,
+        shadow: bool,
+        pyramid: (&Buffer)?,
+    ) {
+        if shadow {
+            if !self._look.castShadow { return; }
+            self._shadowFindSet.select(frame, cmd);
+        } else {
+            if let Ok(p) = pyramid { self._findSet:.setBuffer(UniformNames::PYRAMID, p, frame); }
+            self._findSet.select(frame, cmd);
+        }
 
-        self._findSet.select(frame, cmd);
         for v in (if shadow { 1u32 } else { 0u32 }) .. (if shadow { FIELD_VIEWS } else { 1u32 }) {
             finder:.setPush(cmd, UniformNames::SEEN, v);
             vkCmdDispatchIndirect(
@@ -504,6 +566,15 @@ pub class FieldDraws {
             for i, plane in f.planes { p.planes[(c + 1us) * 6us + i] = makeVec4(plane.normal, plane.distance); }
         }
 
+        p.viewProj = self._view.viewProj;
+        p.screen = makeVec4(
+            cast!f32(self._view.width),
+            cast!f32(self._view.height),
+            cast!f32(self._view.levels),
+            0.0f,
+        );
+
+        p.normals = self._world.inversed().transposed();
         self._drawn = (self._world)?;
         self._drawnWind = wind;
         self._drawnClock = self._clock;
@@ -529,6 +600,7 @@ pub class FieldDraws {
      * */
     pub fn retire(mut self, dmut window: &Window, freeMaterial: dg (u32)-> void) {
         window:.retire(alias self._findSet);
+        window:.retire(alias self._shadowFindSet);
         window:.retire(alias self._drawSet);
         window:.retire(alias self._shadowSet);
         window:.retire(alias self._places);
@@ -559,25 +631,36 @@ pub mod FieldDraws {
     pub def LISTS = 8u32;
 
     /**
+     * The bytes of an instance found (see Visible of instances.glsl)
+     * */
+    pub def SEEN_SIZE = 8us;
+
+    /**
+     * @returns: the distance from a point to a box, 0 in it
+     * */
+    pub fn distanceTo(box: Aabb, point: vec3)-> f32 {
+        let c = box.center, e = box.extent, offset = c - point;
+        makeVec3(
+            max(max(offset.x, -offset.x) - e.x, 0.0f),
+            max(max(offset.y, -offset.y) - e.y, 0.0f),
+            max(max(offset.z, -offset.z) - e.z, 0.0f),
+        ).length()
+    }
+
+    /**
      * @returns: true iif a box may hold a point between two distances from the eye, the second being 0 for no end
      * @info: the instances begin fading in a little before the first one (see scatter.comp)
      * */
     pub fn isBetween(box: Aabb, eye: vec3, from: f32, distance: f32)-> bool {
         let c = box.center, e = box.extent;
         let offset = c - eye;
-        let near = makeVec3(
-            max(max(offset.x, -offset.x) - e.x, 0.0f),
-            max(max(offset.y, -offset.y) - e.y, 0.0f),
-            max(max(offset.z, -offset.z) - e.z, 0.0f),
-        );
-
         let far = makeVec3(
             max(offset.x, -offset.x) + e.x,
             max(offset.y, -offset.y) + e.y,
             max(offset.z, -offset.z) + e.z,
         );
 
-        (distance <= 0.0f || near.length() < distance) && far.length() >= from * 0.85f
+        (distance <= 0.0f || FieldDraws::distanceTo(box, eye) < distance) && far.length() >= from * 0.85f
     }
 
     /**

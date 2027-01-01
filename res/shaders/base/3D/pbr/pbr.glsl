@@ -511,6 +511,8 @@ vec4 blended (Material mat, Surface s) {
     }
 
     float fade = 1.0;
+    Surface s = mappedSurface (mat, uv);
+
     if (mat.softness > 0.0) {
         fade = clamp (abs (viewDepth (behind) - viewDepth (gl_FragCoord.z)) / mat.softness, 0.0, 1.0);
     }
@@ -591,11 +593,9 @@ void main() {
         uv = seenThrough (mat, uv);
     }
 
-    Surface s = mappedSurface (mat, uv);
-
 #ifdef BALDER_CUT
     if (mat.baseColorImage != 0u
-        && isHole (s.opacity, textureQueryLod (images [nonuniformEXT (mat.baseColorImage)], uv).x)) {
+        && isHole (texel (mat.baseColorImage, uv, vec4 (1.0)).a, textureQueryLod (images [nonuniformEXT (mat.baseColorImage)], uv).x)) {
         discard;
     }
 #endif

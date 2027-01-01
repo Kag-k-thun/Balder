@@ -37,12 +37,14 @@ layout (location = 0) out vec2 outUV;
 #endif
 
 void main () {
-    uint index = visible [gl_InstanceIndex] & PLACE_MASK;
-    vec3 at = pointOf (index, inPosition, false);
+    uvec2 seen = visible [gl_InstanceIndex];
+    uint index = seen.x & PLACE_MASK;
+    Place p = placeAt (index, field.clock.x, false);
+    Sway sway;
+    vec3 at = pointOf (index, p, seen.y, inPosition, false, sway);
     gl_Position = camera.viewProj * vec4 (at, 1.0);
 
 #ifdef BALDER_TESSEL
-    Place p = placeAt (index, field.clock.x, false);
     mat3 linear = mat3 (field.world);
     outAt = at;
     outUV = inUV;
