@@ -5,7 +5,7 @@ use balder::core::application::window;
 use balder::core::config::shader::_;
 use balder::core::driver::cmd_alloc;
 use balder::core::shader::{_, buffers::_};
-use balder::scene::utils::shadow_map;
+use balder::scene::utils::{image_table, shadow_map};
 use balder::utils::log;
 
 /**
@@ -47,6 +47,23 @@ class ViewDraws {
 }
 
 /**
+ * The images of the materials as the recordings of a shadow map read them, for the shaders moving the surface by their heights in the
+ * shadows too: the shadow maps and the g-buffer are recorded apart, none writing the set the recording of another holds
+ * */
+@final
+class CasterImages {
+
+    pub let dmut set: &DescriptorSet;
+
+    // The revision of the images each frame was written at (see ImageTable.fill)
+    pub let dmut written: [u32 => u64] = copy [];
+
+    pub self (dmut set: &DescriptorSet)
+        with set = alias set
+    {}
+}
+
+/**
  * The casters of shadows drawn by a shader, and their draws in the views of the shadow maps of the scene
  * @info: a caster draws the level of detail the camera selected for it, alone, in the views seeing it only (see see);
  * its draws are laid out at each recording of its shadow map, and modified in place when its level changes or when a view
@@ -64,6 +81,9 @@ pub class ShadowCasters {
 
     // The draws of each view of the shadow maps drawn, by shadow map
     let dmut _maps: [u32 => [&ViewDraws]] = copy [];
+
+    // The images read by the recordings of each shadow map, for the shaders reading them there
+    let dmut _images: [u32 => &CasterImages] = copy [];
 
     // Counts the casters set for the first time, the views laying every caster out having to take them in
     let mut _entries: usize = 0us;
@@ -216,6 +236,7 @@ pub class ShadowCasters {
      *    - shader: the shader of the casters, allocating the descriptor sets
      *    - cameras: the buffer holding the view of the light of each view, read as the camera of the shader
      *    - offsets: the offset of the camera of each view in the buffer
+     *    - readsImages: true when the shadow pipeline of the shader reads the images of the materials
      * */
     pub fn start(
         mut self,
@@ -224,6 +245,7 @@ pub class ShadowCasters {
         dmut shader: &Shader,
         cameras: &UniformBufferObject,
         offsets: [usize],
+        readsImages: bool = false,
     )
         throws BalderError
     {
@@ -240,6 +262,9 @@ pub class ShadowCasters {
 
         let key: u32 = map;
         self._maps[key] = alias views;
+        if readsImages {
+            self._images[key] = copy CasterImages(alias shader:.allocateDescriptorSet(DescriptorContext::MAPS));
+        }
     }
 
     /**
@@ -254,7 +279,10 @@ pub class ShadowCasters {
             retireViews(alias window, alias views);
         }
 
+        if let Ok(dmut images) = alias self._images[key] { window:.retire(alias images.set); }
+
         self._maps:.remove(key);
+        self._images:.remove(key);
     }
 
     /**
@@ -267,7 +295,10 @@ pub class ShadowCasters {
             retireViews(alias window, alias views);
         }
 
+        for _, dmut images in alias self._images { window:.retire(alias images.set); }
+
         self._maps = copy [];
+        self._images = copy [];
     }
 
     /**
@@ -277,10 +308,26 @@ pub class ShadowCasters {
      *    - map: the shadow map
      *    - frame: the frame being recorded
      *    - objects: the objects of the shader
+     *    - materials: the materials of the scene, bound for the shaders reading them in the shadows
+     *    - table: the images of the scene, bound for the same ones
      * */
-    pub fn layout(mut self, map: ShadowMap, frame: u32, objects: &ObjectStorage) {
+    pub fn layout(
+        mut self,
+        map: ShadowMap,
+        frame: u32,
+        objects: &ObjectStorage,
+        materials: (&StorageBufferObject)?,
+        table: &ImageTable,
+    ) {
         let key: u32   = map;
         let dmut views = if let Ok(dmut v) = alias self._maps[key] { alias v } else { return; };
+        if let Ok(dmut images) = alias self._images[key] {
+            {
+                images.written[frame] = table.fill(alias images.set, frame, images.written[frame] ?? 0u64);
+            } catch {
+                err => { log::error #("Scene", "Failed to bind the images of the casters", err); }
+            }
+        }
 
         for i, dmut c in alias views {
             {
@@ -300,6 +347,10 @@ pub class ShadowCasters {
                 }
 
                 c.set:.setBuffer(UniformNames::OBJECTS, objects.getBuffer(), frame);
+                if let Ok(m) = materials && c.set.hasBuffer(UniformNames::MATERIAL) {
+                    c.set:.setBuffer(UniformNames::MATERIAL, m, frame-> cast!i32(frame));
+                }
+
                 if let Ok(words) = c.draws.getWordBuffer(frame) {
                     c.set:.setBuffer(UniformNames::INSTANCES, words, frame);
                 }
@@ -347,6 +398,7 @@ pub class ShadowCasters {
 
         c.camera.select(frame, cmd.getCommandBuffer());
         c.set.select(frame, cmd.getCommandBuffer());
+        if let Ok(images) = self._images[key] { images.set.select(frame, cmd.getCommandBuffer()); }
         cmd:.drawIndexed(c.draws, 0u32, c.count);
     }
 }

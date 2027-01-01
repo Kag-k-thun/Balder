@@ -40,7 +40,8 @@ layout (std430, set = INSTANCES_SET, binding = 1) readonly buffer Field {
     // they cast shadows
     vec4 reach;
 
-    // The errors of the levels of detail after the first one, in the space of the mesh
+    // The errors of the levels of detail after the first one, in the space of the mesh, and in w how far from the mesh its relief goes, in
+    // world units
     vec4 errors;
 
     // The pixels a metre covers a metre away from the eye, the error drawn at most in pixels, how far the wind moves the top of
@@ -217,3 +218,14 @@ vec3 pointOf (uint index, vec3 point, bool before) {
     vec3 at = (world * vec4 (p.position + turned (p.turn, point) * p.scale, 1.0)).xyz;
     return at + swayOf (index, foot, point.y * scale, field.detail.w * scale, before ? field.windBefore : field.wind);
 }
+
+#ifdef BALDER_TESSEL
+#include "../tessel/direction.glsl"
+
+/**
+ * @returns: where the noise of the relief is read for a point of the mesh, in world units: each instance has its own part of it
+ */
+vec3 restOf (uint index, vec3 point, float scale) {
+    return point * scale * field.eye.w + vec3 (valueOf (index), valueOf (index + 7919u), valueOf (index + 104729u)) * 64.0;
+}
+#endif

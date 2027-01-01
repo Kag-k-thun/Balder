@@ -1,0 +1,390 @@
+in relief;
+
+use balder::math::vector;
+use balder::scene::node::node3D::visual::{array, lod, mesh_shape};
+
+use std::math;
+use std::algorithm::comparison;
+
+/**
+ * The steps of each of the two numbers the direction a vertex sinks against is folded in (see direction.glsl)
+ * */
+def DIRECTION_STEPS = 1024u32;
+
+/**
+ * What the code of a vertex tells of the seams of its texture coordinates, under its direction: it is on one, and the side from it to the
+ * next vertex of its triangle is one
+ * */
+def ON_SEAM    = 1u32;
+def SEAM_AFTER = 2u32;
+def SEAM_CODES = 4u32;
+
+/**
+ * The largest difference between two normals of one place for the vertices to sink against their own
+ * */
+def SAME_NORMAL = 1.0e-6f;
+
+/**
+ * Make the vertices of a mesh ready to be moved by the relief of a material tessellated (see tessel/evaluation.glsl) without a hole
+ * opening between its triangles:
+ *    - the vertices of the same place sink against one direction, the edges of a box having a normal for each side
+ *    - the sides of the triangles whose texture coordinates are not the same in the next triangle are known, the heights of the map
+ *      coming back to the surface there
+ *    - the length of a tangent is how much of the mesh a whole texture covers, its direction being made when the mesh has none
+ * @info: the direction and the seams are told in the w of the tangent (see direction.glsl), whose sign stays the handedness: the other
+ * shaders read nothing else of it. A vertex on a seam is copied when its triangles do not have the same sides on it, so the
+ * levels keep their number of triangles
+ * @params:
+ *    - array: the vertices of the mesh
+ *    - chain: its levels of detail
+ *    - deformed: true for a mesh whose vertices are moved by joints or shapes, the directions turning with them
+ * @returns:
+ *    - .0: the vertices, those of the mesh first
+ *    - .1: the levels, of the same ranges
+ * */
+pub fn buildRelief(array: MeshArray, chain: LodChain, deformed: bool)-> (MeshArray, LodChain) {
+    let places     = placesOf(array);
+    let full       = chain.fullIndices;
+    let tangents   = tangentsOf(array, places, full);
+    let directions = directionsOf(array, places, full);
+
+    // the vertices made: the one of the mesh each comes from, and its code, 0 for none
+    let mut sources: [u32]             = copy [cast!u32(i) for i in 0us .. array.positions.len];
+    let dmut codes: [u32]              = copy [0u32; array.positions.len];
+    let dmut made: [(u32, u32) => u32] = copy [];
+    let dmut used                      = copy [false; array.positions.len];
+    let dmut indices                   = copy chain.indices;
+    for l in chain.levels {
+        let first = cast!usize(l.firstIndex), end = first + cast!usize(l.count);
+        if end > indices.len { continue; }
+
+        let (onSeam, after) = seamsOf(array, places, indices[first .. end]);
+        for i in first .. end {
+            let v = indices[i], place = places[v];
+            let seams = (if onSeam[place] { ON_SEAM } else { 0u32 })
+                         | (if after[i - first] { SEAM_AFTER } else { 0u32 });
+
+            let mut code = 0u32;
+            let shared = directions[place], isShared = shared.length() > 0.0f;
+            if isShared || seams != 0u32 {
+                let own = normalOf(array, v), d = if isShared { shared } else { own };
+                let folded = if deformed { foldedDirection(inFrame(d, own, tangents[v])) } else { foldedDirection(d) };
+                code = 2u32 + seams + SEAM_CODES * folded;
+            }
+
+            if let Ok(m) = made[(v, code)] {
+                indices[i] = m;
+                continue;
+            }
+
+            // the first one takes the place of the vertex of the mesh
+            let at = if !used[v] { v } else { cast!u32(sources.len) };
+            if !used[v] {
+                used[v] = true;
+                codes[v] = code;
+            } else {
+                sources ~= [v];
+                codes ~= [code];
+            }
+
+            made[(v, code)] = at;
+            indices[i] = at;
+        }
+    }
+
+    let mut levels = chain;
+    levels.indices = indices;
+    (copiedFrom(array, sources, tangents, codes), levels)
+}
+
+/**
+ * @returns: the place of each vertex, the same number for the vertices which are always at the same position whatever moves them: two
+ * lips touching each other open apart
+ * */
+fn placesOf(array: MeshArray)-> [u32] {
+    let size = 3us
+               + (if array.bones.len == array.positions.len && array.weights.len == array.positions.len {
+                   8us
+               } else { 0us }) + 3us * array.shapes.len;
+
+    let dmut known: [[f32] => u32] = copy [];
+    let dmut places                = copy [0u32; array.positions.len];
+    for p, v in array.positions {
+        let dmut data = copy [0.0f; size];
+        let mut at    = putVec3(alias data, 0us, v);
+        for s in array.shapes { at = putVec3(alias data, at, s.positions[p]); }
+        if at < size {
+            let b = array.bones[p], w = array.weights[p];
+            at = putVec3(alias data, at, makeVec3(b.x, b.y, b.z));
+            at = putVec3(alias data, at, makeVec3(w.x, w.y, w.z));
+            data[at] = b.w + 0.0f;
+            data[at + 1us] = w.w + 0.0f;
+        }
+
+        if let Ok(k) = known[data] { places[p] = k; } else {
+            let k = cast!u32(known.len);
+            known[data] = k;
+            places[p] = k;
+        }
+    }
+
+    places
+}
+
+/**
+ * Write a vector in an array, -0 as 0
+ * @returns: where the next value goes
+ * */
+fn putVec3(dmut data: [f32], at: usize, v: vec3)-> usize {
+    data[at] = v.x + 0.0f;
+    data[at + 1us] = v.y + 0.0f;
+    data[at + 2us] = v.z + 0.0f;
+    at + 3us
+}
+
+/**
+ * @returns: the normal of a vertex, of length 1, upward for a vertex which has none
+ * */
+fn normalOf(array: MeshArray, v: u32)-> vec3 {
+    let n = if cast!usize(v) < array.normals.len { array.normals[v] } else { vec3() };
+    if n.length() > 1.0e-10f { n.normalized() } else { makeVec3(0.0f, 1.0f, 0.0f) }
+}
+
+/**
+ * @returns: the direction the vertices of each place sink against, the normals of the triangles around it weighted by their angles there,
+ * null for a place whose vertices have the same normal, or whose triangles face opposite ways (the two sides of a sheet)
+ * */
+fn directionsOf(array: MeshArray, places: [u32], indices: [u32])-> [vec3] {
+    let nbPlaces     = placeCount(places);
+    let dmut normals = copy [vec3(); nbPlaces];
+    let dmut differ  = copy [false; nbPlaces];
+    for p, v in places {
+        let n = normalOf(array, cast!u32(p));
+        if normals[v].length() == 0.0f { normals[v] = n; } else if (normals[v] - n).length() > SAME_NORMAL {
+            differ[v] = true;
+        }
+    }
+
+    let dmut sums = copy [vec3(); nbPlaces];
+    for t in 0us .. indices.len / 3us {
+        let p = cornersOf(array, indices, t);
+        let n = (p[1us] - p[0us]).cross(p[2us] - p[0us]);
+        if n.length() <= 0.0f { continue; }
+
+        let face = n * (1.0f / n.length());
+        for c in 0us .. 3us {
+            let place = places[indices[3us * t + c]];
+            sums[place] = sums[place] + face * angleAt(p[c], p[(c + 1us) % 3us], p[(c + 2us) % 3us]);
+        }
+    }
+
+    let dmut res = copy [vec3(); nbPlaces];
+    for i in 0us .. nbPlaces {
+        if differ[i] && sums[i].length() > 1.0e-3f { res[i] = sums[i].normalized(); }
+    }
+
+    res
+}
+
+/**
+ * @returns: the angle of a triangle at one of its corners
+ * */
+fn angleAt(corner: vec3, a: vec3, b: vec3)-> f32 {
+    let u = a - corner, v = b - corner;
+    let lengths = u.length() * v.length();
+    if lengths <= 0.0f { return 0.0f; }
+    acos(clamp(u.dot(v) / lengths, -1.0f, 1.0f))
+}
+
+/**
+ * @returns: the tangents of the vertices, with their handedness, their length being the distance a whole texture covers, the same for
+ * the vertices of a place: those of the mesh when it has some, those its texture coordinates give otherwise
+ * */
+fn tangentsOf(array: MeshArray, places: [u32], indices: [u32])-> [vec4] {
+    let nbVertices = array.positions.len, nbPlaces = placeCount(places);
+    let dmut along  = copy [vec3(); nbVertices];
+    let dmut down   = copy [vec3(); nbVertices];
+    let dmut covers = copy [0.0f; nbPlaces];
+    let dmut areas  = copy [0.0f; nbPlaces];
+    if array.textureUVs.len == nbVertices {
+        for t in 0us .. indices.len / 3us {
+            let p = cornersOf(array, indices, t);
+            let a = array.textureUVs[indices[3us * t]];
+            let b = array.textureUVs[indices[3us * t + 1us]] - a, c = array.textureUVs[indices[3us * t + 2us]] - a;
+            let e1 = p[1us] - p[0us], e2 = p[2us] - p[0us];
+            let det = b.x * c.y - c.x * b.y, area = e1.cross(e2).length();
+            if max(det, -det) < 1.0e-12f || area <= 0.0f { continue; }
+
+            let u = (e1 * c.y - e2 * b.y) * (1.0f / det), v = (e2 * b.x - e1 * c.x) * (1.0f / det);
+            for i in 0us .. 3us {
+                let at = indices[3us * t + i];
+                along[at] = along[at] + u * area;
+                down[at] = down[at] + v * area;
+                covers[places[at]] = covers[places[at]] + u.length() * area;
+                areas[places[at]] = areas[places[at]] + area;
+            }
+        }
+    }
+
+    let dmut res = copy [vec4(); nbVertices];
+    for v in 0us .. nbVertices {
+        let n = normalOf(array, cast!u32(v)), place = places[v];
+        let given = if v < array.tangents.len { array.tangents[v] } else { vec4() };
+        let mut t = inPlane(given.xyz, n), mut side = if given.w < 0.0f { -1.0f } else { 1.0f };
+        if t.length() <= 1.0e-6f {
+            t = inPlane(along[v], n);
+            side = if n.cross(t).dot(down[v]) < 0.0f { -1.0f } else { 1.0f };
+        }
+
+        if t.length() <= 1.0e-12f {
+            t = inPlane(if max(n.x, -n.x) < 0.9f { makeVec3(1.0f, 0.0f, 0.0f) } else { makeVec3(0.0f, 1.0f, 0.0f) }, n);
+            side = 1.0f;
+        }
+
+        let cover = if areas[place] > 0.0f { covers[place] / areas[place] } else { 1.0f };
+        res[v] = makeVec4(t.normalized() * max(cover, 1.0e-4f), side);
+    }
+
+    res
+}
+
+/**
+ * @returns: the part of a vector in the plane of a normal
+ * */
+fn inPlane(v: vec3, n: vec3)-> vec3 {
+    v - n * n.dot(v)
+}
+
+/**
+ * Find the seams of the texture coordinates of a level: the sides of its triangles at whose ends the next triangle has others
+ * @returns:
+ *    - .0: for each place, true when a seam goes through it, or when its vertices do not have the same texture coordinates
+ *    - .1: for each index, true when the side from it to the next one of its triangle is a seam
+ * */
+fn seamsOf(array: MeshArray, places: [u32], indices: [u32])-> ([bool], [bool]) {
+    let dmut onSeam = copy [false; placeCount(places)];
+    let dmut after  = copy [false; indices.len];
+    if array.textureUVs.len != array.positions.len { return (onSeam, after); }
+
+    // the texture coordinates of the first triangle found at each place, and along each side
+    let dmut first: [u32 => vec2]                = copy [];
+    let dmut sides: [(u32, u32) => (vec2, vec2)] = copy [];
+    let dmut seams: [(u32, u32) => ()]           = copy [];
+    for i in 0us .. indices.len {
+        let place = places[indices[i]], uv = array.textureUVs[indices[i]];
+        if let Ok(o) = first[place] {
+            if o != uv { onSeam[place] = true; }
+        } else { first[place] = uv; }
+
+        let (side, a, b) = sideOf(array, places, indices, i);
+        if let Ok(o) = sides[side] {
+            if o._0 != a || o._1 != b { seams[side] = (); }
+        } else { sides[side] = (a, b); }
+    }
+
+    for i in 0us .. indices.len {
+        let side = sideOf(array, places, indices, i)._0;
+        if side !in seams { continue; }
+
+        after[i] = true;
+        onSeam[side._0] = true;
+        onSeam[side._1] = true;
+    }
+
+    (onSeam, after)
+}
+
+/**
+ * @returns: the side of a triangle from one of its indices to the next one
+ *    - .0: its places, in order
+ *    - .1, .2: the texture coordinates there
+ * */
+fn sideOf(array: MeshArray, places: [u32], indices: [u32], i: usize)-> ((u32, u32), vec2, vec2) {
+    let a = indices[i], b = indices[if i % 3us == 2us { i - 2us } else { i + 1us }];
+    let p = places[a], q = places[b];
+    if p <= q { return ((p, q), array.textureUVs[a], array.textureUVs[b]); }
+    ((q, p), array.textureUVs[b], array.textureUVs[a])
+}
+
+/**
+ * @returns: a direction in the space of a tangent, of the other vector in the surface and of a normal, as the shaders make it from the
+ * vertex
+ * */
+fn inFrame(d: vec3, normal: vec3, tangent: vec4)-> vec3 {
+    let t = inPlane(tangent.xyz, normal).normalized();
+    makeVec3(d.dot(t), d.dot(normal.cross(t)), d.dot(normal))
+}
+
+/**
+ * @returns: a direction folded on the octahedron |x| + |y| + |z| = 1 then on a square, as a number under DIRECTION_STEPS²
+ * */
+fn foldedDirection(d: vec3)-> u32 {
+    let sum = max(d.x, -d.x) + max(d.y, -d.y) + max(d.z, -d.z);
+    let x = d.x / sum, y = d.y / sum;
+    if d.z >= 0.0f { return stepOf(x) + DIRECTION_STEPS * stepOf(y); }
+
+    let u = (1.0f - max(y, -y)) * (if x >= 0.0f { 1.0f } else { -1.0f });
+    let v = (1.0f - max(x, -x)) * (if y >= 0.0f { 1.0f } else { -1.0f });
+    stepOf(u) + DIRECTION_STEPS * stepOf(v)
+}
+
+fn stepOf(x: f32)-> u32 {
+    cast!u32(clamp(x * 0.5f + 0.5f, 0.0f, 1.0f) * cast!f32(DIRECTION_STEPS - 1u32) + 0.5f)
+}
+
+/**
+ * @returns: the three corners of a triangle
+ * */
+fn cornersOf(array: MeshArray, indices: [u32], t: usize)-> [vec3; 3us] {
+    [
+        array.positions[indices[3us * t]],
+        array.positions[indices[3us * t + 1us]],
+        array.positions[indices[3us * t + 2us]],
+    ]
+}
+
+fn placeCount(places: [u32])-> usize {
+    let mut most = 0us;
+    for p in places { most = max(most, cast!usize(p) + 1us); }
+    most
+}
+
+/**
+ * @returns: vertices each copied from one of a mesh, with their tangents and their codes
+ * */
+fn copiedFrom(array: MeshArray, sources: [u32], tangents: [vec4], codes: [u32])-> MeshArray {
+    let dmut held = copy [vec4(); sources.len];
+    for i, s in sources {
+        let t = tangents[s];
+        held[i] = if codes[i] == 0u32 { t } else { makeVec4(t.xyz, t.w * cast!f32(codes[i])) };
+    }
+
+    let dmut shapes: [MeshShape] = [];
+    for s in array.shapes {
+        shapes ~= [MeshShape(s.shape, picked(s.positions, sources), picked(s.normals, sources))];
+    }
+
+    let mut res = MeshArray();
+    res.positions = picked(array.positions, sources);
+    res.normals = picked(array.normals, sources);
+    res.tangents = alias held;
+    res.colors = picked(array.colors, sources);
+    res.textureUVs = picked(array.textureUVs, sources);
+    res.textureUVs2 = picked(array.textureUVs2, sources);
+    res.bones = picked(array.bones, sources);
+    res.weights = picked(array.weights, sources);
+    res.shapes = alias shapes;
+    res
+}
+
+/**
+ * @returns: the values of vertices picked among those of a mesh, nothing when it has none
+ * */
+fn picked {T} (values: [T], sources: [u32])-> dmut [T] {
+    let dmut res: [T] = [];
+    if values.len == 0us { return alias res; }
+
+    res = copy [values[0us]; sources.len];
+    for i, s in sources { res[i] = values[s]; }
+    alias res
+}

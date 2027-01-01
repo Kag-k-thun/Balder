@@ -19,6 +19,11 @@ pub def SKIN_SUFFIX = "#skin";
 pub def FORWARD_SUFFIX = "#forward";
 
 /**
+ * What follows the name of a shader, or of one of its variants, in the one of its variant drawing surfaces tessellated
+ * */
+pub def TESSEL_SUFFIX = "#tessel";
+
+/**
  * Load a shader config from a toml file
  * */
 pub fn loadShaderConfig(name: [c8])-> dmut &ShaderConfig
@@ -144,16 +149,42 @@ fn loadRaster(name: [c8], cfg: &Config)-> dmut &RasterShaderConfig
     result.pushConstant = loadPushConstant(cfg);
 
     let skin = variantOf(name, cfg, "skin"), forward = variantOf(name, cfg, "forward");
+    let tessel = tablesOf(name, cfg, "tessel"), hasTessel = tessel.len != 0us;
+    let tesselSkin    = tessel ~ tablesOf(name, cfg, "tessel-skin");
+    let tesselForward = tablesOf(name, cfg, "tessel-forward");
+    checkTessel(result);
+
+    if hasTessel {
+        let dmut cut = loadVariant(name ~ TESSEL_SUFFIX, cfg, tessel);
+        result.tessel = (alias cut)?;
+    }
+
     if let Ok(f) = forward {
         let dmut blended = loadForward(name ~ FORWARD_SUFFIX, cfg, copy [f]);
+        if hasTessel {
+            let dmut cut = loadForward(name ~ FORWARD_SUFFIX ~ TESSEL_SUFFIX, cfg, [f] ~ tessel ~ tesselForward);
+            blended.tessel = (alias cut)?;
+        }
+
         result.forward = (alias blended)?;
     }
 
     if let Ok(s) = skin {
         let dmut skinned = loadVariant(name ~ SKIN_SUFFIX, cfg, copy [s]);
         if let Ok(f) = forward {
-            let dmut blended = loadForward(name ~ SKIN_SUFFIX ~ FORWARD_SUFFIX, cfg, copy [s, f]);
+            let both         = name ~ SKIN_SUFFIX ~ FORWARD_SUFFIX;
+            let dmut blended = loadForward(both, cfg, copy [s, f]);
+            if hasTessel {
+                let dmut cut = loadForward(both ~ TESSEL_SUFFIX, cfg, [s, f] ~ tesselSkin ~ tesselForward);
+                blended.tessel = (alias cut)?;
+            }
+
             skinned.forward = (alias blended)?;
+        }
+
+        if hasTessel {
+            let dmut cut = loadVariant(name ~ SKIN_SUFFIX ~ TESSEL_SUFFIX, cfg, [s] ~ tesselSkin);
+            skinned.tessel = (alias cut)?;
         }
 
         result.skin = (alias skinned)?;
@@ -174,6 +205,39 @@ fn variantOf(name: [c8], cfg: &Config, key: [c8])-> (&Config)?
 }
 
 /**
+ * @returns: the table of a shader describing one of its variants, alone, nothing when it has not this one
+ * */
+fn tablesOf(name: [c8], cfg: &Config, key: [c8])-> [&Config]
+    throws BalderError
+{
+    if let Ok(t) = variantOf(name, cfg, key) { return copy [t]; }
+    []
+}
+
+/**
+ * Check that the two stages cutting the triangles go together, in the passes of a shader and in those of its shadows
+ * @throws: BalderError when one is there without the other
+ * */
+fn checkTessel(cfg: &RasterShaderConfig)
+    throws BalderError
+{
+    for passes in [cfg.passes, cfg.prepass, cfg.shadow] {
+        let control = hasStage(passes, ShaderStage::TESSEL_CTRL._1);
+        if control != hasStage(passes, ShaderStage::TESSEL_EVAL._1) {
+            throw copy BalderError(f"The shader ${cfg.name} has one of the tessellation stages without the other");
+        }
+    }
+}
+
+/**
+ * @returns: true iif a stage is among passes
+ * */
+fn hasStage(passes: [ShaderPass], stage: VkShaderStageFlagBits)-> bool {
+    for p in passes if p.stage == stage { return true; }
+    false
+}
+
+/**
  * Load the variant of a raster shader drawing the blended materials, described by the [forward] table of its file (see
  * loadVariant): it draws in one image, blended with what is there, without a depth of its own, a prepass nor a shadow
  * */
@@ -191,14 +255,16 @@ fn loadForward(name: [c8], cfg: &Config, tables: [&Config])-> dmut &RasterShader
 
 /**
  * Load a variant of a raster shader, described by tables of its file, the [skin] one for the skinned vertices, the [forward] one
- * for the blended materials, or both:
+ * for the blended materials, the [tessel] one for the surfaces tessellated, or several, each over those before:
  *    - [<table>.vertex]: the vertex entries the vertices hold besides those of the shader (previous...)
- *    - [<table>.pass.<stage>]: the passes replacing those of the same stage (the vertex pass reading the entries added)
+ *    - [<table>.pass.<stage>]: the passes replacing those of the same stage (the vertex pass reading the entries added), or
+ *      the two tessellation stages, added to those of the shader
+ *    - [<table>.shadow.<stage>]: the same for the passes of the shadow maps
  *    - [<table>.set.<context>]: the descriptor sets it has besides those of the shader
  *    - [<table>.blend]: how it blends, in place of the shader
- * the rest of the variant (its depth prepass, its shadow passes, its push constants...) read from the file as the shader is
+ * a variant cutting the triangles has no depth prepass; the rest of the variant (its depth prepass, its shadow passes, its push constants...) read from the file as the shader is
  * @params:
- *    - name: the name of the variant, the one of the shader with SKIN_SUFFIX or FORWARD_SUFFIX
+ *    - name: the name of the variant, the one of the shader with SKIN_SUFFIX, FORWARD_SUFFIX or TESSEL_SUFFIX
  *    - cfg: the file of the shader
  *    - tables: the tables describing the variant
  * @returns: the configuration of the variant
@@ -215,7 +281,7 @@ fn loadVariant(name: [c8], cfg: &Config, tables: [&Config])-> dmut &RasterShader
     if (cfg["prepass"]?).hasValue {
         result.prepass = loadRasterPasses(cfg, "prepass");
     }
-    result.shadow = if (cfg["shadow"]?).hasValue { loadRasterPasses(cfg, "shadow") } else { result.prepass };
+    let mut shadow = if (cfg["shadow"]?).hasValue { loadRasterPasses(cfg, "shadow") } else { result.prepass };
 
     let mut sets = copy [cfg];
     for t in tables { sets ~= [t]; }
@@ -223,30 +289,51 @@ fn loadVariant(name: [c8], cfg: &Config, tables: [&Config])-> dmut &RasterShader
     result.pushConstant = loadPushConstant(cfg);
 
     let dmut entries = loadVertexEntries(cfg);
-    let dmut passes  = loadRasterPasses(cfg, "pass");
+    let mut passes   = loadRasterPasses(cfg, "pass");
     for table in tables {
         if (table["blend"]?).hasValue { result.blend = loadBlend(table); }
         if (table["vertex"]?).hasValue {
             for e, t in loadVertexEntries(table) { entries[e] = t; }
         }
 
-        if !(table["pass"]?).hasValue { continue; }
-        for p in loadReplacedPasses(table) {
-            let mut replaced = false;
-            for i in 0us .. passes.len if passes[i].stage == p.stage {
-                passes[i] = p;
-                replaced = true;
-            }
-
-            if !replaced {
-                throw copy BalderError(f"The shader ${name} replaces a stage it does not have");
-            }
-        }
+        if (table["pass"]?).hasValue { passes = replacedBy(name, passes, loadReplacedPasses(table, "pass")); }
+        if (table["shadow"]?).hasValue { shadow = replacedBy(name, shadow, loadReplacedPasses(table, "shadow")); }
     }
 
     result.entries = entries;
     result.passes = passes;
+    result.shadow = shadow;
+    if result.isTessellated { result.prepass = []; }
+    checkTessel(result);
+
     alias result
+}
+
+/**
+ * @returns: the passes of a shader, those of a variant in place of the ones of the same stage, its tessellation stages added
+ * @params:
+ *    - name: the name of the variant
+ * @throws: BalderError when the variant has another stage the shader has not
+ * */
+fn replacedBy(name: [c8], passes: [ShaderPass], others: [ShaderPass])-> [ShaderPass]
+    throws BalderError
+{
+    let mut res: [ShaderPass] = [];
+    for p in passes {
+        let mut kept = p;
+        for o in others if o.stage == p.stage { kept = o; }
+        res ~= [kept];
+    }
+
+    for o in others if !hasStage(passes, o.stage) {
+        if o.stage != ShaderStage::TESSEL_CTRL._1 && o.stage != ShaderStage::TESSEL_EVAL._1 {
+            throw copy BalderError(f"The shader ${name} replaces a stage it does not have");
+        }
+
+        res ~= [o];
+    }
+
+    res
 }
 
 /*!
@@ -443,12 +530,14 @@ fn loadRasterPasses(cfg: &Config, key: [c8])-> dmut [ShaderPass]
 
 /**
  * Load the passes a variant of a raster shader replaces, in no particular order
+ * @params:
+ *    - key: the table holding them, as loadRasterPasses has it
  * */
-fn loadReplacedPasses(table: &Config)-> [ShaderPass]
+fn loadReplacedPasses(table: &Config, key: [c8])-> [ShaderPass]
     throws BalderError
 {
     let mut passes: [ShaderPass] = [];
-    if let Ok(d: &Dict) = table["pass"]? {
+    if let Ok(d: &Dict) = table[key]? {
         for p, c in d[] { passes ~= [loadPass(p, c)]; }
     } else {
         throw copy BalderError("Raster shader passes, must be a dictionnary");

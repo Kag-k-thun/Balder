@@ -42,7 +42,13 @@ struct Material {
     // The index of its map, past those above, the vector after it leaving this place
     uint translucencyImage;
     vec3 translucencyColor;
-    float pad1;
+
+    // In how many pieces the sides of the triangles are cut at most, 1 or less for none, how deep the noise digs in the surface and how
+    // far apart its largest cracks are, in world units (see tessel/relief.glsl)
+    float tessellation;
+    float noiseDepth;
+    float noiseSize;
+    vec2 pad1;
 };
 
 // The materials of the scene, by the index the material word of an object holds

@@ -2,7 +2,8 @@
 // by pbr_bound.frag (BALDER_BOUND_MAPS), the maps bound one by one: on a device which cannot index such an array, and for the
 // materials made as graphs (BALDER_GRAPH, see SurfaceShader); and of the forward pass drawing the blended ones (BALDER_FORWARD,
 // compiled by pbr_forward.frag and pbr_bound_forward.frag), the same surface being lit there rather than written in the g-buffer;
-// the materials cut out by the alpha of their base colour (BALDER_CUT, compiled by pbr_cut.frag) are those of the instances of
+// the surfaces tessellated (BALDER_RELIEF, compiled by the *_relief.frag), whose heights moved the geometry already (see
+// tessel/evaluation.glsl); the materials cut out by the alpha of their base colour (BALDER_CUT, compiled by pbr_cut.frag) are those of the instances of
 // the fields only (see InstancedMesh3D), the others drawing no hole
 
 layout (location = 0) in vec3 inNormals;
@@ -28,6 +29,11 @@ layout (location = 7) flat in uvec4 inDebug;
 
 // The position in world space, from the eye
 layout (location = 8) in vec3 inFromEye;
+
+#ifdef BALDER_RELIEF
+// Where the noise of the relief is read
+layout (location = 9) in vec3 inRest;
+#endif
 
 #ifdef BALDER_FORWARD
 // The light of the surface, times what it hides of what is behind it, which alpha holds: the surfaces drawn from the farthest to
@@ -78,6 +84,10 @@ layout (set = 2, binding = 0) uniform sampler2D images [4096];
 
 #ifdef BALDER_CUT
 #include "cut.glsl"
+#endif
+
+#ifdef BALDER_RELIEF
+#include "../tessel/relief.glsl"
 #endif
 
 // The bits of the material word set when the object is outlined, and dimmed, the other bits holding its material
@@ -359,6 +369,31 @@ vec2 seenThrough (Material mat, vec2 uv) {
     return uv + shift;
 }
 
+#ifdef BALDER_RELIEF
+/**
+ * @returns: a normal of the surface bent along the slopes of the noise of its relief, down to those smaller than the triangles
+ * @info: the slopes are turned in world space by the derivatives of the place the noise is read at, as seenThrough does
+ */
+vec3 reliefNormal (Material mat, vec3 normal) {
+    vec3 across = dFdx (inFromEye), down = dFdy (inFromEye);
+    vec3 restAcross = dFdx (inRest), restDown = dFdy (inRest);
+    float pixel = max (min (length (across), length (down)), 1e-9);
+    float drawn = drawnPart (mat.noiseDepth, pixel);
+
+    vec3 N = normalize (inNormals);
+    vec3 alongAcross = cross (down, N), alongDown = cross (N, across);
+    float area = dot (across, alongAcross);
+    if (drawn <= 0.0 || mat.tessellation <= 1.0 || abs (area) < 1e-20) {
+        return normal;
+    }
+
+    float apart = max (mat.noiseSize, 1e-4);
+    float footprint = max (length (restAcross), length (restDown)) / apart;
+    vec3 slope = drawn * mat.noiseDepth / apart * cracks (inRest / apart, footprint, 0.0).yzw;
+    return normalize (normal + (alongAcross * dot (slope, restAcross) + alongDown * dot (slope, restDown)) / area);
+}
+#endif
+
 #ifdef BALDER_GRAPH
 // The position in world space, for the graph of the material (see SurfaceShader)
 vec3 inPosition = inFromEye + camera.eyePos;
@@ -549,6 +584,9 @@ void main() {
     uvAcross = dFdx (uv);
     uvDown = dFdy (uv);
     raised = gl_FrontFacing && hasHeights (mat);
+#ifdef BALDER_RELIEF
+    raised = raised && mat.tessellation <= 1.0;
+#endif
     if (raised) {
         uv = seenThrough (mat, uv);
     }
@@ -564,6 +602,10 @@ void main() {
 
 #ifdef BALDER_GRAPH
     applyGraph (mat, uv, s);
+#endif
+
+#ifdef BALDER_RELIEF
+    s.normal = reliefNormal (mat, s.normal);
 #endif
 
     // the other side of a sheet, drawn for the materials cut out and those light goes through only: it is lit on its own side, but

@@ -93,6 +93,9 @@ normal-map = "res:/textures/brick_normal.png"
 | `softness` | the distance a blended surface fades over in front of an opaque one, in metres, 0.05 by default, 0 for a sharp edge |
 | `translucency` | how much of the light reaching the other side of the surface goes through it, from 0, the default, to 1: a leaf, cloth, paper (see *The light through thin surfaces* in `doc/render-graph.md`) |
 | `translucency-color` | the linear colour this light takes, multiplying the one of the surface, white by default |
+| `tessellation` | in how many pieces the sides of the triangles are cut at most when they are seen closely, their points moved down to the heights of the material (see *The surfaces tessellated* in `doc/render-graph.md`; `./chalk` shows some), 64 at most; 0, the default, draws the mesh as it is |
+| `noise-depth` | how deep the cracks made by a noise dig in a surface tessellated, in world units, 0 by default |
+| `noise-size` | how far apart the largest cracks are, in world units (in texture coordinates on a skinned mesh), 0.5 by default; smaller ones come with the eye |
 | `emissive-strength` | the factor of the emissive colour, above 1 for an HDR glow |
 | `tiling-u`, `tiling-v`, `offset-u`, `offset-v` | the texture coordinates of every map: those of the vertices times the tiling plus the offset |
 | `base-color-map`, `metallic-roughness-map`, `normal-map`, `occlusion-map`, `emissive-map`, `height-map` | the path of a texture, the maps as `MaterialMaps` has them |
@@ -127,7 +130,7 @@ names of the entries of a `.material` file (`GltfExtras`); the path is relative 
 { "name": "wall", "extras": { "height-map": "wall_height.png", "height-depth": 0.05 } }
 ```
 
-`translucency`, `translucency-color` (an array of three numbers) and `translucency-map` are read there too.
+`translucency`, `translucency-color` (an array of three numbers) and `translucency-map` are read there too, as are `tessellation`, `noise-depth` and `noise-size`.
 
 ### The graph of a material
 
