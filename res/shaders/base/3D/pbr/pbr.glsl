@@ -63,18 +63,7 @@ layout (location = 5) out vec2 velocity;
 #endif
 
 #ifdef BALDER_BOUND_MAPS
-// The maps of the materials drawn together, those a material has not being white (the normal map flat)
-layout (set = 0, binding = 2) uniform sampler2D baseColorMap;
-
-// The roughness in green, the metalness in blue, as glTF packs them
-layout (set = 0, binding = 3) uniform sampler2D metallicRoughnessMap;
-layout (set = 0, binding = 4) uniform sampler2D normalMap;
-layout (set = 0, binding = 5) uniform sampler2D occlusionMap;
-layout (set = 0, binding = 6) uniform sampler2D emissiveMap;
-layout (set = 0, binding = 8) uniform sampler2D heightMap;
-
-// How much light goes through, in red
-layout (set = 0, binding = 9) uniform sampler2D translucencyMap;
+#include "maps.glsl"
 #else
 // The images of the materials of the scene (see ImageTable), the index 0 being no image
 layout (set = 2, binding = 0) uniform sampler2D images [4096];
@@ -156,31 +145,6 @@ vec2 octEncode (vec3 n) {
 }
 
 /**
- * @returns: the normal of the surface at the fragment, its interpolated normal bent by a texel of a normal map, its slopes
- * scaled by a strength
- * @info: the tangent space is the tangent, along the growing u, the bitangent, along the growing v, which runs down the
- * images (the texture coordinates of the meshes start at the top left), and the normal; the normal maps point their y up
- * the images (as glTF and OpenGL read them), against the bitangent; the handedness flips the bitangent where the
- * texture is mirrored
- */
-vec3 bentNormal (vec3 texel, float strength) {
-    vec3 N = normalize (inNormals);
-
-    // the tangent made perpendicular to the interpolated normal; none where the texture coordinates are degenerate
-    vec3 T = inTangents.xyz - N * dot (N, inTangents.xyz);
-    if (dot (T, T) < 1e-12 || any (isnan (T))) {
-        return N;
-    }
-
-    T = normalize (T);
-    vec3 B = cross (N, T) * (inTangents.w < 0.0 ? -1.0 : 1.0);
-
-    vec3 m = texel * 2.0 - 1.0;
-    m.xy *= strength;
-    return normalize (T * m.x - B * m.y + N * m.z);
-}
-
-/**
  * @returns: the motion of the fragment since the frame before, in texture coordinates (half the motion in normalized
  * device coordinates); a point behind the camera in the frame before moves out of the image
  */
@@ -190,23 +154,7 @@ vec2 motion () {
     return (current - previous) * 0.5;
 }
 
-// What a material writes in the g-buffer, the factors of the material multiplying it in the composition but its normal
-struct Surface {
-    vec3 baseColor;
-
-    // How much the surface hides what is behind it, read by the forward pass only
-    float opacity;
-    float occlusion;
-    float metallic;
-    float roughness;
-    vec3 emissive;
-
-    // How much of the light behind the surface goes through it, multiplying the factor of the material
-    float translucency;
-
-    // In world space
-    vec3 normal;
-};
+#include "bent.glsl"
 
 // The changes of the texture coordinates to the next pixel across and down before the heights move them, which breaks them
 // where a height hides another, and whether the material has heights
@@ -398,43 +346,7 @@ vec3 reliefNormal (Material mat, vec3 normal) {
 // The position in world space, for the graph of the material (see SurfaceShader)
 vec3 inPosition = inFromEye + camera.eyePos;
 
-/**
- * @returns: a value in [0, 1] picked by the corner of a grid
- */
-float cornerValue (ivec3 corner) {
-    uvec3 c = uvec3 (corner) * uvec3 (1597334673u, 3812015801u, 2798796415u);
-    uint h = (c.x ^ c.y ^ c.z) * 1597334673u;
-    h ^= h >> 16;
-    return float (h & 0xffffffu) / 16777215.0;
-}
-
-/**
- * @returns: a smooth noise in [0, 1], a value picked at each corner of a grid of size 1 and blended between them
- */
-float noise (vec3 p) {
-    ivec3 i = ivec3 (floor (p));
-    vec3 f = fract (p);
-    f = f * f * (3.0 - 2.0 * f);
-
-    vec4 x = mix (vec4 (cornerValue (i), cornerValue (i + ivec3 (0, 1, 0)),
-                        cornerValue (i + ivec3 (0, 0, 1)), cornerValue (i + ivec3 (0, 1, 1))),
-                  vec4 (cornerValue (i + ivec3 (1, 0, 0)), cornerValue (i + ivec3 (1, 1, 0)),
-                        cornerValue (i + ivec3 (1, 0, 1)), cornerValue (i + ivec3 (1, 1, 1))), f.x);
-    vec2 y = mix (x.xz, x.yw, f.y);
-    return mix (y.x, y.y, f.z);
-}
-
-/**
- * @returns: how much the surface is seen from the side, from 0 facing the eye to 1 at its edges
- */
-float fresnel (float power) {
-    float facing = dot (normalize (inNormals), normalize (-inFromEye));
-    return pow (1.0 - clamp (gl_FrontFacing ? facing : -facing, 0.0, 1.0), max (power, 1e-3));
-}
-
-// The textures of the graph, and applyGraph (Material mat, vec2 uv, inout Surface s) giving the surface what the graph does,
-// written by SurfaceWriter
-#include "surface.glsl"
+#include "graph.glsl"
 #endif
 
 #ifdef BALDER_DEBUG
@@ -511,8 +423,6 @@ vec4 blended (Material mat, Surface s) {
     }
 
     float fade = 1.0;
-    Surface s = mappedSurface (mat, uv);
-
     if (mat.softness > 0.0) {
         fade = clamp (abs (viewDepth (behind) - viewDepth (gl_FragCoord.z)) / mat.softness, 0.0, 1.0);
     }
@@ -594,11 +504,14 @@ void main() {
     }
 
 #ifdef BALDER_CUT
+    // before the other maps are read, a hole needing none of them
     if (mat.baseColorImage != 0u
         && isHole (texel (mat.baseColorImage, uv, vec4 (1.0)).a, textureQueryLod (images [nonuniformEXT (mat.baseColorImage)], uv).x)) {
         discard;
     }
 #endif
+
+    Surface s = mappedSurface (mat, uv);
 
 #ifdef BALDER_GRAPH
     applyGraph (mat, uv, s);
