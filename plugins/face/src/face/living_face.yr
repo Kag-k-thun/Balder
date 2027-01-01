@@ -1,0 +1,567 @@
+in living_face;
+
+use balder::core::error;
+use balder::core::application::signal;
+use balder::math::{matrix, quaternion, vector};
+use balder::scene;
+use balder::scene::actors::tags;
+use balder::scene::animation::{joint_pose, laid_joint, skeleton};
+use balder::scene::asset::assets;
+use balder::scene::node;
+use balder::scene::node::node3D;
+use balder::scene::node::node3D::{guide, icon, mesh_instance};
+use balder::scene::property::name_source;
+use balder::utils::log;
+
+use face::{blinks, clip_face, expression, gaze, mixture, speech, worn};
+
+use std::{math, rand, time, uuid};
+
+// How far on a side what is looked at is no longer looked at, behind the character, in radians
+def BEHIND = 1.9f;
+
+// How long the eyes take to care for what they are given to look at, or to leave it, in seconds
+def ATTENTION = 0.2f;
+
+// How long it waits before looking again for a node which is not in the scene, in seconds
+def SEARCH = 1.0f;
+
+/**
+ * The face of the skinned mesh it is under: it goes from an expression to another, mixes several, blinks by itself, follows a node with its
+ * eyes and moves its mouth as it talks, over what the clips of the mesh play
+ * @info: its eyes look from where the node is, its -Z axis being the way the face looks, as a camera and the models do: put it between the eyes, under a socket following the
+ * joint of the head when the mesh has one. What it lays on the mesh is never saved (see MeshInstance3D.layOver), and a shape
+ * the game holds stays as it is held
+ * @example:
+ * ```
+ * face:.wear("res:/expressions/angry.data");
+ * face:.mix("res:/expressions/tired.data", 0.3f);
+ * face:.lookAt(player.guid);
+ * face:.talk(2.5f);
+ * ```
+ * */
+#[actor("face", category-> "Characters")]
+pub class Face over Node3D {
+
+    // The expression it wears
+    #[export(data-> "face-expression")]
+    pub let mut expression: [c8] = "";
+
+    // How long it takes to go from an expression to another, in seconds
+    #[export(min-> 0.0f, max-> 10.0f, step-> 0.01f)]
+    pub let mut fade: f32 = 0.15f;
+
+    // The expressions it takes by itself at the events of the clips, over the one it wears
+    #[export(label-> "At the events of the clips")]
+    pub let mut clipFaces: [ClipFace] = [];
+
+    // The expressions the eyes go through to be closed, the last one being the eyes closed: one is enough for most faces
+    #[export(data-> "face-expression", label-> "Closed eyes", group-> "Blinks")]
+    pub let mut closing: [[c8]] = [];
+
+    // The mean time between two blinks, in seconds, 0 for none
+    #[export(label-> "Blinks every", group-> "Blinks", min-> 0.0f, max-> 60.0f, step-> 0.1f, decimals-> 1u32)]
+    pub let mut blinkEvery: f32 = 4.0f;
+
+    // The node its eyes follow, those of its face when it has one, none to leave them to the expressions and the clips
+    #[export(label-> "Looks at", group-> "Gaze")]
+    pub let mut watched: Uuid = Uuid::nil();
+
+    // The joints of the eyes, turned to what they look at
+    #[export(label-> "Joints of the eyes", group-> "Gaze")]
+    pub let mut eyes: [[c8]] = [];
+
+    // The shapes moving the eyes, for a face without joints for them: to the left and to the right of the character, up and down
+    #[export(label-> "Shapes to its left", group-> "Gaze")]
+    pub let mut leftShapes: [[c8]] = [];
+
+    #[export(label-> "Shapes to its right", group-> "Gaze")]
+    pub let mut rightShapes: [[c8]] = [];
+
+    #[export(label-> "Shapes up", group-> "Gaze")]
+    pub let mut upShapes: [[c8]] = [];
+
+    #[export(label-> "Shapes down", group-> "Gaze")]
+    pub let mut downShapes: [[c8]] = [];
+
+    // The most the eyes turn, in radians, where their shapes are whole
+    #[export(
+        label-> "Most on a side",
+        group-> "Gaze",
+        degrees-> true,
+        min-> 1.0f,
+        max-> 90.0f,
+        step-> 1.0f,
+        decimals-> 0u32,
+    )]
+    pub let mut sideReach: f32 = 0.6108652f;
+
+    #[export(
+        label-> "Most up and down",
+        group-> "Gaze",
+        degrees-> true,
+        min-> 1.0f,
+        max-> 90.0f,
+        step-> 1.0f,
+        decimals-> 0u32,
+    )]
+    pub let mut upReach: f32 = 0.4363323f;
+
+    // The expressions the mouth goes through as it talks: open, round, wide...
+    #[export(data-> "face-expression", label-> "Mouths", group-> "Speech")]
+    pub let mut mouths: [[c8]] = [];
+
+    // The mesh it is laid on, none when it is under no skinned one
+    let dmut _mesh: (&MeshInstance3D)? = none;
+
+    // What it wears, and what it wears over it at the events of the clips, with the time each has left
+    let mut _worn: [Worn]      = [];
+    let mut _reactions: [Worn] = [];
+    let dmut _reacting: [f32]  = [];
+
+    // The expressions of its lids and of its mouths, as they were read last
+    let mut _lids: [Expression] = [];
+    let mut _says: [Expression] = [];
+
+    let dmut _blinks: &Blinks;
+    let dmut _gaze: &Gaze;
+    let dmut _speech: &Speech;
+
+    // How closed its eyes are, and how much of each mouth there is
+    let mut _shut: f32   = 0.0f;
+    let mut _said: [f32] = [];
+
+    // The node followed, how much its eyes care for it, and the time before it is looked for again
+    let dmut _followed: (&Node3D)? = none;
+    let mut _attention: f32        = 0.0f;
+    let mut _search: f32           = 0.0f;
+
+    // True while what it lays on the mesh changes
+    let mut _moving: bool = true;
+
+    pub self (name: [c8], dmut parent: &Node)
+        with super(name, alias parent)
+        , _blinks = copy Blinks(alias copy Random())
+        , _gaze = copy Gaze(alias copy Random())
+        , _speech = copy Speech(alias copy Random())
+    {
+        self.ticked = true;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          BINDING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * What it looks at is there once the scene is whole
+     * */
+    pub over onEnter(mut self, dmut _: &Scene) {
+        self:.showNow();
+    }
+
+    /**
+     * @returns: what the editor draws it as, to be put between the eyes
+     * */
+    pub over editorIcon(self)-> (NodeIcon)? {
+        NodeIcon::empty()?
+    }
+
+    /**
+     * @returns: the way the face looks, as the eyes look straight ahead
+     * */
+    pub over editorGuides(self, size: f32)-> [NodeGuide] {
+        let here = self.transformation;
+        let from = makeVec3(here.a4, here.b4, here.c4);
+        let way  = JointPose::fromMatrix(here).rotation * makeVec3(0.0f, 0.0f, -1.0f);
+        copy [NodeGuide(from-> from, to-> from + way * size)]
+    }
+
+    /**
+     * Give the face back to the clips
+     * */
+    pub over onExit(mut self, dmut _: &Scene) {
+        if let Ok(dmut m) = alias self._mesh { m:.layOver(copy []); }
+        self._mesh = none;
+        self._followed = none;
+    }
+
+    /**
+     * Show the face as its properties tell, at once: what the editor shows of it
+     * */
+    pub over onPropertiesSet(mut self) {
+        self._lids = read(self.closing);
+        self._says = read(self.mouths);
+        self._worn = copy [Worn(self.expression, e, amount-> 1.0f) for e in read(copy [self.expression])];
+        self._reactions = [];
+        let dmut left: [f32] = [];
+        for c in self.clipFaces {
+            // one for each, a file which is not read giving an expression of nothing: they are followed by their places
+            let found = read(copy [c.expression]);
+            self._reactions ~= [Worn(c.event, if found.len != 0us { found[0] } else { Expression() }, goal-> 0.0f)];
+            left ~= [0.0f];
+        }
+
+        self._reacting = alias left;
+        self:.showNow();
+    }
+
+    /**
+     * Lay the face as it is, its eyes on what they follow
+     * */
+    fn showNow(mut self) {
+        self._mesh = alias NameSource::skinnedAbove(alias self);
+        self._followed = none;
+        self._search = 0.0f;
+        self._attention = 0.0f;
+        if let Ok(at) = self:.aim(0.0f) {
+            self._gaze:.set(at._0, at._1);
+            self._attention = 1.0f;
+        }
+
+        // what it follows may be read after it: the first tick looks for it again
+        self._search = 0.0f;
+        self._moving = true;
+        self:.lay();
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          ASKING          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Go to an expression, in place of all those it wears
+     * @params:
+     *    - path: the path of its file, empty for none
+     * */
+    #[slot]
+    pub fn wear(mut self, path: [c8]) {
+        self.expression = path;
+        self._worn = copy [w.towards(0.0f) for w in self._worn];
+        self:.mix(path, 1.0f);
+    }
+
+    /**
+     * Wear an amount of an expression along with the others
+     * @params:
+     *    - path: the path of its file
+     *    - amount: from 0, to take it away, to 1
+     * */
+    #[slot]
+    pub fn mix(mut self, path: [c8], amount: f32) {
+        self._moving = true;
+        if path.len == 0us { return; }
+
+        let goal = clamp(amount, 0.0f, 1.0f);
+        let mut all: [Worn] = [], mut known = false;
+        for w in self._worn {
+            if w.path == path {
+                known = true;
+                all ~= [w.towards(goal)];
+            } else { all ~= [w]; }
+        }
+
+        if !known { for e in read(copy [path]) { all ~= [Worn(path, e, goal-> goal)]; } }
+        self._worn = all;
+    }
+
+    /**
+     * Move the mouth as if it talked
+     * @params:
+     *    - lasts: for how long, in seconds
+     * */
+    #[slot]
+    pub fn talk(mut self, lasts: f32) {
+        self._speech:.talk(lasts);
+    }
+
+    /**
+     * Stop talking
+     * */
+    #[slot]
+    pub fn hush(mut self) {
+        self._speech:.talk(0.0f);
+    }
+
+    /**
+     * Follow a node with the eyes
+     * @params:
+     *    - node: its id, a nil one to follow nothing
+     * */
+    #[slot]
+    pub fn lookAt(mut self, node: Uuid) {
+        self.watched = node;
+        self._followed = none;
+        self._search = 0.0f;
+    }
+
+    /**
+     * Leave the eyes to the expressions and the clips
+     * */
+    #[slot]
+    pub fn lookAway(mut self) {
+        self:.lookAt(Uuid::nil());
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          LIVING          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    pub over onTick(mut self, delta: Duration) {
+        if !self._mesh.hasValue { return; }
+
+        let seconds = cast!f32(delta.allMicros) / 1_000_000.0f;
+        self:.advanceWorn(seconds);
+        self:.advanceReactions(seconds);
+
+        let shut = self._blinks:.advance(seconds, self.blinkPace());
+        if shut != self._shut { self._moving = true; }
+        self._shut = shut;
+
+        if self._speech.talking { self._moving = true; }
+        self._said = self._speech:.advance(seconds, self._says.len);
+
+        self:.follow(seconds);
+        if self._moving {
+            self._moving = false;
+            self:.lay();
+        }
+    }
+
+    fn advanceWorn(mut self, seconds: f32) {
+        let step = self.stepIn(seconds);
+        let mut all: [Worn] = [], mut moved = false;
+        for w in self._worn {
+            if w.amount != w.goal { moved = true; }
+            let next = w.stepped(step);
+            if next.amount > 0.0f || next.goal > 0.0f { all ~= [next]; }
+        }
+
+        if moved {
+            self._moving = true;
+            self._worn = all;
+        }
+    }
+
+    /**
+     * Take the expressions of the events the clips crossed, and leave those whose time is over
+     * */
+    fn advanceReactions(mut self, seconds: f32) {
+        if self._reactions.len == 0us { return; }
+
+        let step            = self.stepIn(seconds);
+        let mut all: [Worn] = [];
+        for i, r in self._reactions {
+            let here = if let Ok(m) = self._mesh { m.isWithin(r.path) || m.hasCrossed(r.path) } else { false };
+            if here { self._reacting[i] = self.clipFaces[i].lasts; } else { self._reacting[i] -= seconds; }
+
+            let goal = if here || self._reacting[i] > 0.0f {
+                clamp(self.clipFaces[i].amount, 0.0f, 1.0f)
+            } else {
+                0.0f
+            };
+            let next = r.towards(goal).stepped(step);
+            if next.amount != r.amount { self._moving = true; }
+            all ~= [next];
+        }
+
+        self._reactions = all;
+    }
+
+    /**
+     * @returns: the most an expression changes in a time
+     * */
+    fn stepIn(self, seconds: f32)-> f32 {
+        if self.fade <= 0.0f { 1.0f } else { seconds / self.fade }
+    }
+
+    /**
+     * @returns: the mean time between two blinks with the expressions worn, 0 for none
+     * */
+    fn blinkPace(self)-> f32 {
+        let mut often = 0.0f, mut all = 0.0f;
+        for w in self._worn {
+            often += w.expression.blinking * w.amount;
+            all += w.amount;
+        }
+
+        if all <= 0.0f { return self.blinkEvery; }
+        if often <= 0.0f || self._lids.len == 0us { return 0.0f; }
+        self.blinkEvery * all / often
+    }
+
+    /**
+     * Move the eyes to what they follow
+     * */
+    fn follow(mut self, seconds: f32) {
+        let was  = (self._attention, self._gaze.side, self._gaze.up);
+        let step = seconds / ATTENTION;
+        if let Ok(at) = self:.aim(seconds) {
+            self._attention = clamp(self._attention + step, 0.0f, 1.0f);
+            self._gaze:.advance(seconds, at._0, at._1);
+        } else {
+            self._attention = clamp(self._attention - step, 0.0f, 1.0f);
+        }
+
+        if self._attention != was._0 || self._gaze.side != was._1 || self._gaze.up != was._2 { self._moving = true; }
+
+        // the turn of an eye depends on how the head is turned
+        if self._attention > 0.0f && self.eyes.len != 0us { self._moving = true; }
+    }
+
+    /**
+     * @returns: where what it follows is from its eyes, to its left and up, in radians, within what they can turn; none when
+     * it follows nothing, or what is behind it
+     * */
+    fn aim(mut self, seconds: f32)-> ((f32, f32))? {
+        let point = if let Ok(p) = self:.pointFollowed(seconds) { p } else { return none; };
+        let here  = self.transformation;
+        let to    = JointPose::fromMatrix(here).rotation.conjugate() * (point - makeVec3(here.a4, here.b4, here.c4));
+        let flat  = math::sqrt(to.x * to.x + to.z * to.z);
+        if flat < 0.0001f && math::abs(to.y) < 0.0001f { return none; }
+
+        let side = math::atan2(to.x, -to.z);
+        if math::abs(side) > BEHIND { return none; }
+        (
+            clamp(side, -self.sideReach, self.sideReach),
+            clamp(math::atan2(to.y, flat), -self.upReach, self.upReach),
+        )?
+    }
+
+    /**
+     * @returns: the place it looks at, the eyes of what it follows when that has a face, none when it follows nothing in the scene
+     * */
+    fn pointFollowed(mut self, seconds: f32)-> (vec3)? {
+        if self.watched.isNil() { return none; }
+
+        let mut gone = true;
+        if let Ok(n) = self._followed { gone = !n.isUnderRoot; }
+        if gone {
+            self._followed = none;
+            self._search -= seconds;
+            if self._search > 0.0f { return none; }
+
+            self._search = SEARCH;
+            self._followed = alias self:.findFollowed();
+        }
+
+        if let Ok(n) = self._followed {
+            let at = n.transformation;
+            return makeVec3(at.a4, at.b4, at.c4)?;
+        }
+
+        none
+    }
+
+    fn findFollowed(mut self)-> dmut (&Node3D)? {
+        let dmut all: [&Node] = [];
+        self:.getRoot():.getAllNodes(ref all);
+        for dmut n in alias all if let dmut d: &Node3D = alias n {
+            if d.guid.opCmp(self.watched) != 0 { continue; }
+
+            let dmut under: [&Node] = [];
+            d:.getAllNodes(ref under);
+            for dmut u in alias under if let dmut f: &Face = alias u {
+                if !(f is self) { return (alias f)?; }
+            }
+
+            return (alias d)?;
+        }
+
+        none
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          LAYING          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Lay the face on the mesh: the expressions worn, those of the clips over them, then the eyes, the lids and the mouth
+     * */
+    fn lay(mut self) {
+        let dmut mix = copy Mixture();
+        mix:.lay(copy [(w.expression, w.seen) for w in self._worn]);
+        for r in self._reactions { mix:.lay(copy [(r.expression, r.seen)]); }
+
+        self.layGaze(alias mix);
+        mix:.layWay(self._lids, self._shut);
+        for i, a in self._said if i < self._says.len { mix:.lay(copy [(self._says[i], a)]); }
+
+        if let Ok(dmut m) = alias self._mesh { m:.layOver(mix.shapes, joints-> mix.joints); }
+    }
+
+    fn layGaze(self, dmut mix: &Mixture) {
+        if self._attention <= 0.0f { return; }
+
+        let side = self._gaze.side / self.sideReach, up = self._gaze.up / self.upReach;
+        mix:.layShapes(self.leftShapes, clamp(side, 0.0f, 1.0f), self._attention);
+        mix:.layShapes(self.rightShapes, clamp(-side, 0.0f, 1.0f), self._attention);
+        mix:.layShapes(self.upShapes, clamp(up, 0.0f, 1.0f), self._attention);
+        mix:.layShapes(self.downShapes, clamp(-up, 0.0f, 1.0f), self._attention);
+        if self.eyes.len == 0us { return; }
+
+        // the turn of the eyes in the world, from looking straight ahead
+        let ahead = JointPose::fromMatrix(self.transformation).rotation;
+        let turn = Quaternion::fromAxisAngle(-self._gaze.side, makeVec3(0.0f, 1.0f, 0.0f))
+                   * Quaternion::fromAxisAngle(self._gaze.up, makeVec3(1.0f, 0.0f, 0.0f));
+        let world = ahead * turn * ahead.conjugate();
+        for name in self.eyes {
+            if let Ok(frame) = self.frameOf(name) {
+                let delta = JointPose(rotation-> frame.conjugate() * world * frame);
+                mix:.layJoint(LaidJoint(name-> name, delta-> delta, share-> self._attention));
+            }
+        }
+    }
+
+    /**
+     * @returns: how a joint is turned in the world, at rest under the joint holding it as that one is now, none for a name the mesh
+     * does not have
+     * */
+    fn frameOf(self, name: [c8])-> (Quaternion)? {
+        if let Ok(m) = self._mesh {
+            if let Ok(s) = m.skeleton() {
+                if let Ok(i) = s.find(name) {
+                    let above = if let Ok(p) = s.parents[i] { m.joint(s.names[p]) ?? mat4() } else { s.placement };
+                    return (JointPose::fromMatrix(m.transformation * above).rotation * s.rest[i].rotation)?;
+                }
+            }
+        }
+
+        none
+    }
+}
+
+/**
+ * @returns: the expressions of files, those which cannot be read being left out, logged
+ * */
+fn read(paths: [[c8]])-> [Expression] {
+    let mut res: [Expression] = [];
+    for p in paths if p.len != 0us {
+        {
+            res ~= [Assets::data(p).to!{Expression} ()];
+        } catch {
+            err: &BalderError => { log::error #("Face", f"The expression ${p} is not read: ${err.msg}"); }
+        }
+    }
+
+    res
+}
+
+fn clamp(v: f32, low: f32, high: f32)-> f32 {
+    if v < low { low } else if v > high { high } else { v }
+}
