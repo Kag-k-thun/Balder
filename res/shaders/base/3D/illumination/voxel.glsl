@@ -1,4 +1,4 @@
-// The voxels the triangles cross, compiled by voxel.frag and, the maps of the materials not being in one array, by voxel_bound.frag
+// The voxels the triangles cross, compiled by voxel.frag and, the maps of the materials not being in one array, by pbr_bound_voxel.frag
 // (BALDER_BOUND_MAPS), which takes their base colour for the one of their maps
 // @info: the pass has no colour; its depth hides nothing, a shader storing in a buffer being run before the depth is tested
 
@@ -19,9 +19,26 @@ layout (set = 1, binding = 0) uniform Camera {
     float size;
     mat4 prevViewProj;
     uint side;
+
+#ifdef BALDER_GRAPH
+    // The time, always the start: the voxels are those of the things staying still
+    float time;
+#endif
 } camera;
 
 #include "../pbr/material.glsl"
+
+#ifdef BALDER_GRAPH
+// The surface of the graph, seen from in front of it, without a tangent: its colour and its light alone are kept
+#define inNormals inNormal
+#define inFromEye (-inNormal)
+const vec4 inTangents = vec4 (0.0);
+vec3 inPosition = inWorld;
+
+#include "../pbr/maps.glsl"
+#include "../pbr/bent.glsl"
+#include "../pbr/graph.glsl"
+#endif
 
 #ifndef BALDER_BOUND_MAPS
 // The images of the materials of the scene (see ImageTable), the index 0 being no image
@@ -50,6 +67,20 @@ void main () {
     Material m = materials [inMaterial & ~OBJECT_FLAGS];
     vec3 color = m.baseColor, emitted = m.emissive * m.emissiveStrength;
 #ifndef BALDER_BOUND_MAPS
+#ifdef BALDER_GRAPH
+    Surface s;
+    s.baseColor = texture (baseColorMap, uv).rgb;
+    s.opacity = 1.0;
+    s.occlusion = 1.0;
+    s.metallic = 1.0;
+    s.roughness = 1.0;
+    s.emissive = texture (emissiveMap, uv).rgb;
+    s.translucency = 1.0;
+    s.normal = inNormal;
+    applyGraph (m, uv, s);
+    color *= clamp (s.baseColor, 0.0, 1.0);
+    emitted *= s.emissive;
+#elif !defined (BALDER_BOUND_MAPS)
     vec2 uv = inUV * m.tiling + m.offset;
     if (m.baseColorImage != 0u) color *= texture (images [nonuniformEXT (m.baseColorImage)], uv).rgb;
     if (m.emissiveImage != 0u) emitted *= texture (images [nonuniformEXT (m.emissiveImage)], uv).rgb;
