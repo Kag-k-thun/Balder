@@ -1,0 +1,175 @@
+in global_illumination;
+
+use balder::math::_;
+use balder::core::driver::graph;
+use balder::scene::utils::illumination;
+use balder::scene::utils::illumination::{clipmap, mode, sources, step, voxel_scene};
+
+/**
+ * What the illumination of a scene 1281 by 720 reads
+ * */
+fn aScene()-> IlluminationSources {
+    IlluminationSources(
+        scene-> "s",
+        depth-> "depth",
+        normals-> "normals",
+        surface-> "surface",
+        materialID-> "material",
+        velocity-> "velocity",
+        radiance-> "radiance",
+        submission-> "compose_s",
+        width-> 1281u32,
+        height-> 720u32,
+    )
+}
+
+/**
+ * The cascades are drawn one at a time, from the smallest to the largest, then none while the camera stays
+ * */
+__test the_cascades_are_drawn_one_at_a_time {
+    let dmut map = copy VoxelClipmap(0.125f);
+    for c in 0us .. VOXEL_CASCADES {
+        assert(map.isWaiting);
+        assert(map:.choose(vec3()) == (c)?);
+
+        // the one chosen is not submitted yet
+        assert(!map:.choose(vec3()).hasValue);
+        assert(map:.take() == (c)?);
+    }
+
+    assert(!map.isWaiting);
+    assert(!map:.choose(vec3()).hasValue && !map:.take().hasValue);
+}
+
+/**
+ * Each cascade has voxels twice as large as the one before it, and starts at a probe, around the camera
+ * */
+__test the_cascades_are_around_the_camera {
+    let eye      = makeVec3(13.7f, -2.1f, 101.3f);
+    let dmut map = copy VoxelClipmap(0.125f);
+    for c in 0us .. VOXEL_CASCADES {
+        map:.choose(eye);
+        map:.take();
+        assert(map.sizeOf(c) == 0.125f * cast!f32(1u32 << cast!u32(c)));
+
+        let origin = map.originOf(c);
+        for i, e in [eye.x, eye.y, eye.z] {
+            assert(origin[i] % 4i32 == 0i32);
+            let middle = (cast!f32(origin[i]) + 32.0f) * map.sizeOf(c);
+            assert(middle - e <= 2.0f * map.sizeOf(c) && e - middle <= 2.0f * map.sizeOf(c));
+        }
+    }
+}
+
+/**
+ * A small step leaves the cascades where they are, a longer one draws the smallest again, the others later
+ * */
+__test a_cascade_follows_the_camera_by_steps {
+    let dmut map = copy VoxelClipmap(1.0f);
+    for _ in 0us .. VOXEL_CASCADES {
+        map:.choose(vec3());
+        map:.take();
+    }
+
+    assert(!map:.choose(makeVec3(3.0f, 0.0f, 0.0f)).hasValue);
+    assert(map:.choose(makeVec3(9.0f, 0.0f, 0.0f)) == (0us)?);
+    assert(map.originOf(0us)[0] == -24i32);
+}
+
+/**
+ * What changes in a cascade is drawn again, but not at each tick
+ * */
+__test a_change_waits_for_the_cascade_to_rest {
+    let dmut map = copy VoxelClipmap(1.0f);
+    for _ in 0us .. VOXEL_CASCADES {
+        map:.choose(vec3());
+        map:.take();
+    }
+
+    map:.change(3us);
+    assert(map.isWaiting);
+    let mut ticks = 0u32;
+    while ticks < 100u32 {
+        ticks += 1u32;
+        if map:.choose(vec3()) == (3us)? { break; }
+    }
+
+    assert(ticks > 1u32 && ticks < 100u32);
+    map:.take();
+    assert(!map.isWaiting);
+}
+
+/**
+ * The three sides of a cascade show the whole of it, the middle in the middle of the image and the corners in its corners
+ * */
+__test a_side_shows_the_whole_cascade {
+    for side in 0us .. VOXEL_SIDES {
+        let view   = sideView([-32i32, 0i32, 32i32], 0.5f, side);
+        let middle = view * makeVec4(0.0f, 16.0f, 32.0f, 1.0f);
+        assert(nearZero(middle.x) && nearZero(middle.y) && nearZero(middle.z - 0.5f));
+
+        for corner in [makeVec4(-16.0f, 0.0f, 16.0f, 1.0f), makeVec4(16.0f, 32.0f, 48.0f, 1.0f)] {
+            let p = view * corner;
+            assert(nearZero(p.x * p.x - 1.0f) && nearZero(p.y * p.y - 1.0f));
+            assert(p.z > -0.001f && p.z < 1.001f);
+        }
+    }
+}
+
+/**
+ * The passes read and write the buffers and the images of their mode only, the composition reading what the last one wrote
+ * */
+__test the_passes_of_a_mode_use_its_resources {
+    let g = copy GlobalIllumination(), s = aScene();
+    for m in [IlluminationMode::PROBES, IlluminationMode::SCREEN] {
+        let buffers             = copy [b._0 for b in g.buffers(m, s)];
+        let given               = ["depth", "normals", "surface", "material", "velocity", "radiance"];
+        let images              = copy [i._0 for i in g.images(m, s)];
+        let mut written: [[c8]] = [];
+        for p in g.steps(m, s) {
+            for b in p.buffers { assert(b._1 in buffers, b._1); }
+            for i in p.samples { assert(i._1 in images || i._1 in given, i._1); }
+            for i in p.stores {
+                assert(i._1 in images, i._1);
+                written ~= [i._1];
+            }
+        }
+
+        let (light, reflected) = gatheredImages("s");
+        assert(light in written && reflected in written);
+        for i in images { assert(i in written, i); }
+    }
+}
+
+/**
+ * The light is gathered at half the size of the image, rounded up, and the fast way needs neither the images nor the buffers of the
+ * fine one
+ * */
+__test the_light_is_gathered_at_half_the_size {
+    let g = copy GlobalIllumination(), s = aScene();
+    for i in g.images(IlluminationMode::PROBES, s) {
+        let (name, image) = i;
+        assert(image.width == 641u32 && image.height == 360u32, name);
+        assert(!image.persistent, name);
+    }
+
+    assert(g.images(IlluminationMode::PROBES, s).len < g.images(IlluminationMode::SCREEN, s).len);
+    assert(g.buffers(IlluminationMode::PROBES, s).len < g.buffers(IlluminationMode::SCREEN, s).len);
+    assert(g.steps(IlluminationMode::PROBES, s).len == 4us);
+}
+
+/**
+ * An illumination that is not configured lights nothing, whatever its mode
+ * */
+__test an_illumination_waits_for_a_device {
+    let dmut g = copy GlobalIllumination();
+    assert(g.mode == IlluminationMode::OFF && !g.isRunning);
+    g.mode = IlluminationMode::PROBES;
+    assert(g.mode == IlluminationMode::PROBES && !g.isRunning);
+    assert(g.outputs == ("", ""));
+    g:.advanceFrame(true);
+}
+
+fn nearZero(v: f32)-> bool {
+    v < 0.001f && v > -0.001f
+}
