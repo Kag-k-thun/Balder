@@ -289,7 +289,7 @@ these fields in a `FieldScene`, each a `FieldDraws`.
 - **The chunks.** `PlaceChunks` orders the places along a Morton curve and cuts them in chunks of 64, each with its box. At
   each tick the CPU finds the chunks the camera and each cascade may see (their box, the distance), and that is all it does.
 - **Finding the instances.** `find_fields` (`instances/scatter.comp`, a group for each chunk) goes through the instances of these chunks:
-  those in the view and within their distance, thinned out by a value of their own, are added to the commands of their level of
+  those in the view, within their distance and not hidden in the depth pyramid of the frame, thinned out by a value of their own, are added to the commands of their level of
   detail, chosen by its error on screen as the other meshes do. `shadow_fields` does the same for the cascades, in the subpass of the shadow map, one
   level for each, the coarsest whose error is under a texel.
 - **Drawing them.** `field_gbuffer` draws each level of each part of the mesh by one indirect command, with the fragment shader
@@ -428,7 +428,9 @@ FBX file) is skinned on the GPU, once per frame, before anything draws it:
   blended by the joint matrices and the weights, the position of the frame before by the matrices of the frame before,
   the other floats copied. The g-buffers and the shadow maps read `skinned` at their vertex input (`VERTEX_INPUT`,
   optional), so they wait for it by a semaphore; each draw of a skinned instance binds the vertices of its frame and
-  places itself at its own vertex offset, the indices those of its geometry.
+  places itself at its own vertex offset, the indices those of its geometry. The dispatches are indirect: as a frame is submitted,
+  `GroupSkinning.writeFrame` leaves no group to an instance whose pose is the one its vertices of this frame slot were written at
+  (`MotionTracker.changesOf`), so that a character standing still costs nothing, and the recording is kept.
 - **Bounds.** Each joint of a skin keeps the box of the vertices it moves, in its own space; the box of a pose is the
   union of those boxes moved with their joints (`Skin.poseBounds`), which encloses every vertex since a skinned vertex is
   a convex blend of its positions moved by each joint. A skinned instance has its own clusters, culled with the box of
@@ -611,24 +613,28 @@ precomputed. There are two ways (`IlluminationMode`, `./bounce` shows both, `1`,
 | `PROBES` | the 4 probes of the world around each pixel, 8 where walls hide them | the fast one: no noise, a cost which hardly depends on the scene; the reflections are those of the sky, as far as it is seen, and a blurry light |
 | `SCREEN` | probes on the surfaces the camera sees, as Lumen does | the fine one: the light of small things, the contacts, the reflections of smooth surfaces |
 
-`illuminationIntensity` scales the light bounced, `illuminationVoxel` is the side of the smallest voxels (0.125 by default). A wall thinner
+`illuminationIntensity` scales the light bounced, `illuminationVoxel` is the side of the smallest voxels (0.25 by default), which reach 512 times it
+around the camera. A wall thinner
 than a voxel may let some light through.
 
 Both share the same world (`GlobalIllumination`, `scene/utils/illumination`, the shaders in `base/3D/illumination`):
 
-- **The voxels.** Four cascades of 64 voxels on a side around the camera, each twice as large as the one before (`VoxelClipmap`), hold what
+- **The voxels.** Five cascades of 64 voxels on a side around the camera, each twice as large as the one before (`VoxelClipmap`), hold what
   the casters *staying still* look like: a bit by voxel, its colour, the light it emits, and the sides it is seen from. They are drawn by
   the triangles themselves (`VoxelScene`, the `[voxel.*]` passes of a raster shader, `PipelineKind::VOXELS`), from three sides, the
   fragments storing in buffers, one cascade a frame at most: when the camera went 8 voxels away, or when a caster of it came, left
-  or stopped. What moves is lit, but neither hides nor reflects light, except on the screen in `SCREEN`. A shader without a voxel pass draws nothing there.
+  or stopped. What moves is lit, but neither hides nor reflects light, except on the screen in `SCREEN`. A shader without a voxel pass draws nothing there. A material made as
+  a graph gives the colour of its graph (`pbr_bound_voxel.frag`, compiled with it). `DebugView::VOXELS` shows them while `PROBES` runs.
 - **Their light** (`light.comp`). A sixteenth of the bricks is lit again at each frame, and the whole cascade just drawn: the lights of the scene,
   their shadows traced among the voxels, and the light of the probes, which makes the light bounce again and again.
-- **The probes** (`probes.comp`). 16 by 16 by 16 in each cascade, 512 traced by a frame, of 64 rays. A probe holds the light around it (two
+- **The probes** (`probes.comp`). 16 by 16 by 16 in each cascade, 512 traced by a frame, half of them in the first cascade, of 64 rays. What is read goes from a cascade to the next by the distance
+  to the camera, not to their sides, which jump after it. A probe holds the light around it (two
   bands of spherical harmonics, and the share of the sky), and the distances it sees, which tell whether it sees a point (DDGI): without them
   the light would go through the walls. Those seeing the back of the surfaces are inside a solid, and dropped. A distance which changes a lot
   is taken at once, a wall just loaded letting the light through otherwise.
 
-`PROBES` then gathers at half the size of the image (`gather.comp`). `SCREEN` has a probe each 16 pixels (`screen_trace.comp`), whose 64 rays
+`PROBES` then gathers at half the size of the image (`gather.comp`). `SCREEN` has a probe each 16 pixels (`screen_trace.comp`), half of them traced again
+at each frame as a checkerboard, whose 64 rays
 follow the screen first, in the light of the frame before (`seen_light`), then the voxels, then the sky; they are smoothed with their
 neighbours, read by each pixel with a ray of its own for the reflection (`screen_gather.comp`), and blended with the frames before
 (`temporal.comp`). The composition upsamples the result itself (`readGathered`), as it does for the ambient occlusion, which still shades it:
@@ -636,9 +642,9 @@ writing it at the size of the image first cost more than gathering it.
 
 | Resource | Written by | Read by |
 |---|---|---|
-| `voxel_bits`, `voxel_surfaces` (buffers, 128 KiB and 8 MiB) | the emptying of a cascade, then the triangles (`FRAGMENT_WRITE`) | the light of the voxels, every ray |
-| `voxel_lights` (24 MiB) | the light of the voxels | every ray |
-| `world_probes` (4.6 MiB) | the probes of the world | the light of the voxels, the gathering |
+| `voxel_bits`, `voxel_surfaces` (buffers, 160 KiB and 10 MiB) | the emptying of a cascade, then the triangles (`FRAGMENT_WRITE`) | the light of the voxels, every ray |
+| `voxel_lights` (30 MiB) | the light of the voxels | every ray |
+| `world_probes` (5.7 MiB) | the probes of the world | the light of the voxels, the gathering |
 | `screen_probes`, `smooth_probes` | the probes of the screen, their smoothing | the smoothing, the gathering of `SCREEN` |
 | `gathered_diffuse`, `gathered_specular` (half the size, the depth and the share of the sky in alpha) | the gathering, or the blend of the frames | the composition |
 
