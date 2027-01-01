@@ -249,8 +249,35 @@ is drawn by a pass of its own, `forward`, a subpass between the g-buffer and the
   weight of the history where `blended` hides something is the remedy if one shows up).
 
 What it does not do: a blended surface casts no shadow; the ambient occlusion does not darken it; the triangles of one mesh are
-not sorted, nor two meshes going through each other; its back faces are not drawn; what is behind it is not bent
+not sorted, nor two meshes going through each other; its back faces are not drawn unless light goes through it; what is behind it is not bent
 (no refraction); the outline of the editor does not surround it.
+
+## The light through thin surfaces
+
+A material with a `translucency` (`MaterialConfig`) lets the light behind it through: a leaf between the eye and the sun glows. It is
+for sheets, which light crosses without spreading; the scattering inside thick things (skin, wax) is not done.
+
+- **The light** (`goneThrough` in `lighting.glsl`). The share `translucency` of what the surface scatters goes through it rather than
+  back, so it makes no light: the lit side is darker by as much. It lights the other side by a diffuse wrapped around its edge,
+  stronger as the eye faces the light. An eye facing the light sees the side it does not reach whatever the normal tells, the grass
+  having the one of its ground, and no glare on it. The environment gives its light from behind too.
+- **The shadows.** The point looked up is moved off the side the light reaches, toward the light (`offReached`), so a sheet does not
+  shade what goes through it; what is between it and the light does.
+- **Its place.** The factor and its colour are read from the material by the composition, as the others are; the alpha of the emissive
+  image of the g-buffer, free until then, holds what its map gives at each pixel (`translucency-map`), or its graph, 1 without one.
+  No image was added. The thickness is not measured: the map tells it, dark on the veins of a leaf. The base colour multiplies this
+  light too.
+- **Both sides.** Such a material is drawn by a variant of its shader without the culling of the back faces
+  (`RasterShaderConfig.bothSides`, `…#sides`), a `ShaderGroup` of its own, whose clusters are not culled by the cone of their normals.
+  The normal is turned on the side seen, but for those which are not the one of the face (grass lit as its ground). The
+  height map is read on the front side only.
+- **Its cost.** The lights going through are summed by loops of their own (`throughDirections`…), after those of the lights reflected
+  and for the thin surfaces only. The loops over the lights hold the colours of the surface packed (`hold`): the GPUs of Intel run
+  the composition 32 pixels at a time only while it fits in their registers, 16 otherwise, which cost 1.3 million cycles a frame to
+  a scene without a leaf. After a change to `lighting.glsl` or `compose.comp`, look at its width:
+  `INTEL_DEBUG=cs MESA_SHADER_CACHE_DISABLE=true ./demo 2>&1 | grep -a "SIMD.. shader"`, the composition being the longest one.
+
+The meshes of the particles are lit this way too, but only the front of their triangles is drawn.
 
 ## The instances without a node
 
@@ -270,7 +297,8 @@ these fields in a `FieldScene`, each a `FieldDraws`.
 - **Distances** (`InstanceLook`). They fade out before `distance` by the pattern of the cross-fades of the levels. A field whose `from` is the `distance` of
   another takes its place there, a stand-in of a few triangles for instance, its pixels being those the other gives up.
 - **Holes.** With `cutout`, the texels whose alpha is under it are left out in the g-buffer and in the shadows, and both faces are
-  drawn (`instances_cut.toml`): leaves on cards. The other materials of the scene have no hole.
+  drawn (`instances_cut.toml`): leaves on cards. The other materials of the scene have no hole. A mesh without holes that light goes
+  through is drawn on both sides by the variant of `instances.toml`, its shadows reading the positions only.
 - **The fall** (`InstanceLook.fall`, `InstancedMesh3D.clock`). An instance may come at a time and leave at another (`InstancePlace.comes`, `leaves`): thrown or pushed out of
   the ground, it lands on an edge, tips over, knocks and stops dead. `placeAt` of `instances.glsl` works its pose out from the clock of the field alone, the same for the camera, the
   shadows, the culling and the motion vectors: the CPU writes the clock, never the places.
@@ -319,7 +347,7 @@ one for the skinned ones, and those of the graphs (see `doc/assets.md`), each sh
   all, with `anisotropy`, up to 16 samples along the slope of a surface (`anisotropy = false` in the `[vulkan]` table of the
   configuration for none).
 - **The materials.** A slot of `MaterialArray` holds the factors of a material and the indices of its maps, two materials
-  sharing a slot when both are the same. Its layout, `Material`, is declared in `pbr.glsl` and `compose.comp` and written
+  sharing a slot when both are the same. Its layout, `Material`, is declared in `pbr/material.glsl` and `compose.comp` and written
   by `MaterialArray.write`: the three change together.
 - **The frames.** The array of a frame is written when the frame is recorded (`ShaderGroup::layout`), only where the table
   changed since. An image leaves the table before it is retired, and the window disposes it once every frame was

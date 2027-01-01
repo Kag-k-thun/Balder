@@ -91,9 +91,12 @@ normal-map = "res:/textures/brick_normal.png"
 | `blend` | what is seen through the surface: `"opaque"` nothing, the default; `"blended"` it fades whole, its reflections too (a ghost, smoke); `"glass"` its reflections stay whole (glass, water) |
 | `opacity` | how much a blended surface hides what is behind it, from 0 to 1; read by no opaque one |
 | `softness` | the distance a blended surface fades over in front of an opaque one, in metres, 0.05 by default, 0 for a sharp edge |
+| `translucency` | how much of the light reaching the other side of the surface goes through it, from 0, the default, to 1: a leaf, cloth, paper (see *The light through thin surfaces* in `doc/render-graph.md`) |
+| `translucency-color` | the linear colour this light takes, multiplying the one of the surface, white by default |
 | `emissive-strength` | the factor of the emissive colour, above 1 for an HDR glow |
 | `tiling-u`, `tiling-v`, `offset-u`, `offset-v` | the texture coordinates of every map: those of the vertices times the tiling plus the offset |
 | `base-color-map`, `metallic-roughness-map`, `normal-map`, `occlusion-map`, `emissive-map`, `height-map` | the path of a texture, the maps as `MaterialMaps` has them |
+| `translucency-map` | the path of how much light goes through each point (red), multiplying `translucency`, in a linear space: dark on the veins of a leaf and where a sheet is thick |
 | `graph` | the path of a blueprint of the kind `material`, giving the surface (see *The graph of a material*) |
 | `parameters` | the values given to the parameters of the graph, `"heat = 2; tint = 1, 0.4, 0.1"`, the others having those of the graph |
 
@@ -106,7 +109,7 @@ A material changes an entry at a time (`setValue`) or all of them (`setValues`, 
 `revision` counting the changes; `duplicate` copies it under another path. The mesh nodes drawing it follow it once
 told (`MeshInstance3D.refresh`, `MeshInstance3D::refreshUnder` for the nodes under a root): a part whose maps are the
 same takes the new factors in place (`IndexedMesh3D.setMaterialConfig`, its material word written again), a part whose
-maps changed, or which became blended or opaque, is drawn again by a new mesh, where the old one was among the children of the node.
+maps changed, or which became blended or opaque, or began or stopped letting light through, is drawn again by a new mesh, where the old one was among the children of the node.
 
 The built-in cube, sphere and plane have texture coordinates and tangents: an image is whole on each face of the cube and on
 the plane, and wraps the sphere once.
@@ -118,11 +121,13 @@ colour for opacity and no `softness`, brows or a decal lying on a surface, and s
 The height map gives a surface a depth without a triangle more (see *The heights of the materials* in
 `doc/render-graph.md`): red, its white is the surface of the mesh and its black `height-depth` under it. glTF has no such
 map: a `.gltf` or a `.glb` names it in the `extras` of the material, where Blender writes the custom properties, under the
-names of the entries of a `.material` file (`GltfHeights`); the path is relative to the file, or qualified:
+names of the entries of a `.material` file (`GltfExtras`); the path is relative to the file, or qualified:
 
 ```
 { "name": "wall", "extras": { "height-map": "wall_height.png", "height-depth": 0.05 } }
 ```
+
+`translucency`, `translucency-color` (an array of three numbers) and `translucency-map` are read there too.
 
 ### The graph of a material
 
@@ -132,10 +137,12 @@ position, time, noise and maths, linked to its *Surface* node. Nothing of it is 
 meshes, the depth prepass, the shadows and the debug views stay those of this shader.
 
 - **What it gives.** An input of *Surface* neither linked nor typed keeps what the maps of the material give. The factors of the
-  material still multiply the graph, but the metalness and the emissive colour, 0 by default, whose place it takes when it gives
+  material still multiply the graph, but the metalness, the emissive colour and the translucency, 0 by default, whose place it takes when it gives
   them (`emissive-strength` still multiplies it).
 - **Its opacity.** The pin *Opacity* is read by the materials blended only, multiplied by their `opacity`: the graph says where the
   surface hides what is behind it, the material whether it is blended.
+- **Its translucency.** The pin *Translucency* is how much light goes through the surface at each point: the veins of a leaf. Linked or
+  typed, it makes the materials of the graph thin, both their sides being drawn; `translucency-color` still colours this light.
 - **One shader by graph.** The materials naming the same graph share its shader; each graph adds one multi-draw to a scene for each
   set of maps of its materials, which are bound and not read in the images of the scene. What
   differs between those materials are their factors, their maps (read by the node *Map of the material*) and the **parameters**

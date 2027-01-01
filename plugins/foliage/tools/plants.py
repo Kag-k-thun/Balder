@@ -16,11 +16,20 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 
-class Part:
-    """The triangles of a material."""
+# how much light goes through a vein, out of 255
+VEIN = 70
 
-    def __init__(self, name, colour=(1.0, 1.0, 1.0), image=None, roughness=0.9, file=None):
+# the colour the light takes as it goes through a leaf, which stops the blue more than it reflects it
+THROUGH = [1.0, 0.95, 0.45]
+
+
+class Part:
+    """The triangles of a material, how much of the light goes through it (the translucency of Balder) and the map of
+    it, dark on its veins."""
+
+    def __init__(self, name, colour=(1.0, 1.0, 1.0), image=None, roughness=0.9, file=None, through=0.0, veins=None):
         self.name, self.colour, self.image, self.roughness, self.file = name, colour, image, roughness, file
+        self.through, self.veins = through, veins
         self.positions, self.normals, self.uvs, self.indices = [], [], [], []
 
     def add(self, points, normals, uvs, faces):
@@ -66,6 +75,13 @@ def write(path, parts):
             if part.image.mode == "RGBA":
                 material |= {"alphaMode": "MASK", "alphaCutoff": 0.5}
 
+        if part.through > 0:
+            material |= {"extras": {"translucency": part.through, "translucency-color": THROUGH}}
+            if part.veins is not None:
+                name = f"{Path(part.file).stem if part.file else Path(path).stem + '_' + part.name}_veins.png"
+                part.veins.save(Path(path).with_name(name), "PNG", optimize=True)
+                material["extras"] |= {"translucency-map": name}
+
         materials.append(material)
         primitives.append({"attributes": attributes, "indices": len(accessors) - 1, "material": len(materials) - 1})
 
@@ -107,10 +123,12 @@ def spread(image):
 
 
 def leaves(seed, light, dark, count, length, width, needles=False, size=256):
-    """An image of a spray of leaves around its middle."""
+    """An image of a spray of leaves around its middle, and how much light goes through it: less where the veins are."""
     rng, scale = np.random.default_rng(seed), 4
     image = Image.new("RGBA", (size * scale,) * 2, (0, 0, 0, 0))
-    draw, half = ImageDraw.Draw(image), size * scale / 2
+    thin = Image.new("L", image.size, 255)
+    draw, veins, half = ImageDraw.Draw(image), ImageDraw.Draw(thin), size * scale / 2
+    rng_veins = np.random.default_rng(seed + 1000)
     for i in range(count):
         turn, far = rng.uniform(0, 2 * math.pi), math.sqrt(rng.uniform(0, 1)) * (0.72 if not needles else 0.62)
         middle = np.array([math.cos(turn), math.sin(turn)]) * far * half + half
@@ -123,13 +141,34 @@ def leaves(seed, light, dark, count, length, width, needles=False, size=256):
         draw.polygon([tuple(p) for p in shape], fill=(*(int(c) for c in tone), 255))
         draw.line([tuple(middle - along * long * 0.45), tuple(middle + along * long * 0.45)], fill=(*(int(c * 0.82) for c in tone), 255), width=scale)
 
-    return spread(image.resize((size, size), Image.LANCZOS))
+        # a leaf hides the veins of those under it; each of its own goes from the one in its middle to its edge
+        veins.polygon([tuple(p) for p in shape], fill=int(rng_veins.uniform(205, 255)))
+        veins.line([tuple(middle - along * long * 0.48), tuple(middle + along * long * 0.45)], fill=VEIN, width=2 * scale)
+        if not needles:
+            for t in (-0.28, -0.1, 0.08, 0.25):
+                for w in (-1, 1):
+                    foot = middle + along * long * t
+                    veins.line([tuple(foot), tuple(foot + along * long * 0.14 + side * wide * w * (0.34 - abs(t) * 0.5))], fill=VEIN, width=scale)
+
+    return spread(image.resize((size, size), Image.LANCZOS)), thin.resize((size, size), Image.LANCZOS)
+
+
+def veined(images):
+    """What leaves gives, as a part takes it."""
+    return dict(zip(("image", "veins"), images))
 
 
 def gradient(foot, top, size=64):
     """An image from the colour of the foot of a blade, at the bottom, to the one of its top."""
     t = np.linspace(1, 0, size)[:, None, None]
     return Image.fromarray(np.broadcast_to(np.array(foot) * (1 - t) + np.array(top) * t, (size, 8, 3)).astype(np.uint8), "RGB")
+
+
+def ribs(size=64):
+    """How much light goes through a blade of grass: less along its middle, and at its foot where it is thick."""
+    across, up = np.meshgrid(np.linspace(-1, 1, size), np.linspace(1, 0, size))
+    thin = 1 - 0.7 * np.exp(-(across / 0.12) ** 2) - 0.18 * (0.5 + 0.5 * np.cos(across * 6 * math.pi)) * (abs(across) > 0.2)
+    return Image.fromarray((255 * thin * (0.45 + 0.55 * np.clip(up / 0.5, 0, 1))).astype(np.uint8), "L")
 
 
 def blades(part, rng, count, radius, height, width):
@@ -200,16 +239,16 @@ BARK = (0.23, 0.16, 0.11)
 
 
 def grass():
-    part = Part("blades", image=gradient((44, 62, 20), (138, 164, 62)))
+    part = Part("blades", image=gradient((44, 62, 20), (138, 164, 62)), veins=ribs(), through=0.5)
     blades(part, np.random.default_rng(3), 14, 0.42, 1.0, 0.085)
     return [part]
 
 
 def flowers():
     rng = np.random.default_rng(8)
-    stems = Part("stems", image=gradient((44, 66, 22), (112, 148, 58)))
+    stems = Part("stems", image=gradient((44, 66, 22), (112, 148, 58)), veins=ribs(), through=0.5)
     blades(stems, rng, 9, 0.3, 0.72, 0.07)
-    petals = Part("petals", image=leaves(12, (250, 236, 160), (236, 190, 60), 26, 0.5, 0.3, size=64))
+    petals = Part("petals", **veined(leaves(12, (250, 236, 160), (236, 190, 60), 26, 0.5, 0.3, size=64)), through=0.5)
     for i in range(4):
         turn = i * 1.7 + 0.4
         at = np.array([math.cos(turn) * 0.24, rng.uniform(0.78, 0.96), math.sin(turn) * 0.24])
@@ -220,7 +259,7 @@ def flowers():
 
 def bush():
     rng = np.random.default_rng(5)
-    part = Part("leaves", image=leaves(5, (112, 142, 62), (34, 58, 26), 150, 0.3, 0.17))
+    part = Part("leaves", **veined(leaves(5, (112, 142, 62), (34, 58, 26), 150, 0.3, 0.17)), through=0.5)
     crown(part, rng, 34, (0, 0.42, 0), np.array([0.5, 0.46, 0.5]), 0.5, low=-0.6)
     return [part]
 
@@ -234,7 +273,7 @@ def broadleaf():
         out = np.array([math.cos(turn), 0.75, math.sin(turn)])
         tube(wood, [(0, y, 0), out * [0.11, 0.11, 0.11] + [0, y, 0], out * [0.23, 0.24, 0.23] + [0, y, 0]], [0.012, 0.008, 0.003], sides=5)
 
-    part = Part("leaves", image=leaves(7, (124, 150, 62), (40, 66, 28), 190, 0.24, 0.14))
+    part = Part("leaves", **veined(leaves(7, (124, 150, 62), (40, 66, 28), 190, 0.24, 0.14)), through=0.5)
     crown(part, rng, 74, (0.01, 0.66, 0.01), np.array([0.3, 0.32, 0.3]), 0.27, low=-0.85)
     return [wood, part]
 
@@ -243,7 +282,7 @@ def conifer():
     rng = np.random.default_rng(13)
     wood = Part("bark", BARK)
     tube(wood, [(0, -0.02, 0), (0, 0.5, 0), (0, 0.97, 0)], [0.024, 0.013, 0.002])
-    part = Part("needles", image=leaves(17, (74, 104, 64), (22, 44, 32), 420, 0.26, 0.05, needles=True))
+    part = Part("needles", **veined(leaves(17, (74, 104, 64), (22, 44, 32), 420, 0.26, 0.05, needles=True)), through=0.25)
     for level in range(11):
         t = level / 10
         y, radius, count = 0.14 + 0.8 * t, 0.2 * (1 - t) ** 0.85 + 0.018, max(8 - level // 2, 3)
@@ -260,7 +299,7 @@ def far_broadleaf():
     rng = np.random.default_rng(23)
     wood = Part("bark", BARK)
     tube(wood, [(0, -0.02, 0), (0, 0.5, 0)], [0.034, 0.016], sides=3)
-    part = Part("leaves", image=leaves(7, (124, 150, 62), (40, 66, 28), 190, 0.24, 0.14), file="broadleaf_leaves.png")
+    part = Part("leaves", **veined(leaves(7, (124, 150, 62), (40, 66, 28), 190, 0.24, 0.14)), file="broadleaf_leaves.png", through=0.5)
     crown(part, rng, 13, (0.01, 0.66, 0.01), np.array([0.24, 0.26, 0.24]), 0.5, low=-0.85)
     return [wood, part]
 
@@ -269,7 +308,7 @@ def far_conifer():
     rng = np.random.default_rng(29)
     wood = Part("bark", BARK)
     tube(wood, [(0, -0.02, 0), (0, 0.5, 0)], [0.024, 0.013], sides=3)
-    part = Part("needles", image=leaves(17, (74, 104, 64), (22, 44, 32), 420, 0.26, 0.05, needles=True), file="conifer_needles.png")
+    part = Part("needles", **veined(leaves(17, (74, 104, 64), (22, 44, 32), 420, 0.26, 0.05, needles=True)), file="conifer_needles.png", through=0.25)
     for level in range(5):
         t = level / 4
         y, radius = 0.17 + 0.72 * t, 0.21 * (1 - t) ** 0.85 + 0.03

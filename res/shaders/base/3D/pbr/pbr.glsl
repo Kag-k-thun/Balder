@@ -49,7 +49,7 @@ layout (location = 2) out uint materialID;
 // The metalness and the roughness, multiplying the factors of the material
 layout (location = 3) out vec2 surface;
 
-// The emissive colour, multiplying the emissive colour of the material
+// The emissive colour, multiplying the emissive colour of the material, and the translucency in alpha, multiplying its own
 layout (location = 4) out vec4 emissive;
 
 // The motion of the fragment since the frame before, in texture coordinates, the jitter of the projection left out
@@ -66,6 +66,9 @@ layout (set = 0, binding = 4) uniform sampler2D normalMap;
 layout (set = 0, binding = 5) uniform sampler2D occlusionMap;
 layout (set = 0, binding = 6) uniform sampler2D emissiveMap;
 layout (set = 0, binding = 8) uniform sampler2D heightMap;
+
+// How much light goes through, in red
+layout (set = 0, binding = 9) uniform sampler2D translucencyMap;
 #else
 // The images of the materials of the scene (see ImageTable), the index 0 being no image
 layout (set = 2, binding = 0) uniform sampler2D images [4096];
@@ -188,6 +191,9 @@ struct Surface {
     float roughness;
     vec3 emissive;
 
+    // How much of the light behind the surface goes through it, multiplying the factor of the material
+    float translucency;
+
     // In world space
     vec3 normal;
 };
@@ -241,6 +247,7 @@ Surface mappedSurface (Material mat, vec2 uv) {
     s.metallic = metallicRoughness.b;
     s.roughness = metallicRoughness.g;
     s.emissive = texel (emissiveMap, uv).rgb;
+    s.translucency = mat.translucency > 0.0 ? texel (translucencyMap, uv).r : 1.0;
     s.normal = bentNormal (texel (normalMap, uv).xyz, mat.normalStrength);
     return s;
 }
@@ -294,6 +301,7 @@ Surface mappedSurface (Material mat, vec2 uv) {
     s.metallic = metallicRoughness.b;
     s.roughness = metallicRoughness.g;
     s.emissive = texel (mat.emissiveImage, uv, vec4 (1.0)).rgb;
+    s.translucency = mat.translucency > 0.0 ? texel (mat.translucencyImage, uv, vec4 (1.0)).r : 1.0;
     s.normal = bentNormal (texel (mat.normalImage, uv, vec4 (0.5, 0.5, 1.0, 1.0)).xyz, mat.normalStrength);
     return s;
 }
@@ -386,7 +394,7 @@ float noise (vec3 p) {
  */
 float fresnel (float power) {
     float facing = dot (normalize (inNormals), normalize (-inFromEye));
-    return pow (1.0 - clamp (facing, 0.0, 1.0), max (power, 1e-3));
+    return pow (1.0 - clamp (gl_FrontFacing ? facing : -facing, 0.0, 1.0), max (power, 1e-3));
 }
 
 // The textures of the graph, and applyGraph (Material mat, vec2 uv, inout Surface s) giving the surface what the graph does,
@@ -491,11 +499,12 @@ vec4 blended (Material mat, Surface s) {
 #endif
 
     LitSurface lit;
-    lit.N = s.normal;
+    lit.N = normalize (s.normal);
     lit.V = V;
     lit.roughness = roughness;
     lit.diffuse = baseColor * (1.0 - metallic);
     lit.F0 = mix (vec3 (0.08 * mat.specular), baseColor, metallic);
+    letThrough (lit, s.translucency * mat.translucency, mat.translucencyColor);
 
     // the light glass does not reflect goes through it but for what its colour stops: only what it scatters follows its opacity,
     // and what it reflects is hidden from behind it
@@ -503,15 +512,25 @@ vec4 blended (Material mat, Surface s) {
     float hidden = opacity;
     if (isGlass) {
         lit.diffuse *= opacity;
+        lit.through = packColor (unpackColor (lit.through) * opacity);
         vec3 F = lit.F0 + (1.0 - lit.F0) * pow (1.0 - max (dot (lit.N, V), 0.0), 5.0) * (1.0 - roughness);
         hidden = mix (opacity, 1.0, max (max (F.r, F.g), F.b));
     }
 
     // the depth of the screen is not the one of the surface: no screen-space occlusion shades it
     vec3 position = inFromEye + camera.eyePos;
-    vec3 color = shadeIndirect (lit, occlusion) + emitted + shadeDirections (lit, position);
+    vec3 color = shadeIndirect (lit, occlusion) + emitted;
+
+    hold (lit);
+    color = shadeDirections (lit, position, color);
     for (uint i = 0u ; i < pointLights.nbLights ; i++) color += shadePoint (lit, position, i);
     for (uint i = 0u ; i < spotLights.nbLights ; i++) color += shadeSpot (lit, position, i);
+
+    if (isThin (lit)) {
+        color += throughDirections (lit, position);
+        for (uint i = 0u ; i < pointLights.nbLights ; i++) color += throughPoint (lit, position, i);
+        for (uint i = 0u ; i < spotLights.nbLights ; i++) color += throughSpot (lit, position, i);
+    }
 
 #ifdef BALDER_DEBUG
     if ((inMaterial & DIMMED) != 0u) color = dimmed (color);
@@ -529,7 +548,7 @@ void main() {
 
     uvAcross = dFdx (uv);
     uvDown = dFdy (uv);
-    raised = hasHeights (mat);
+    raised = gl_FrontFacing && hasHeights (mat);
     if (raised) {
         uv = seenThrough (mat, uv);
     }
@@ -541,18 +560,20 @@ void main() {
         && isHole (s.opacity, textureQueryLod (images [nonuniformEXT (mat.baseColorImage)], uv).x)) {
         discard;
     }
-
-    // both faces are drawn, each lit on its own side, but for the normals that are not those of the face: a blade of grass lit as the
-    // ground it stands on is the same from both sides
-    vec3 face = normalize (cross (dFdx (inFromEye), dFdy (inFromEye)));
-    if (!gl_FrontFacing && abs (dot (face, s.normal)) > 0.6) {
-        s.normal = -s.normal;
-    }
 #endif
 
 #ifdef BALDER_GRAPH
     applyGraph (mat, uv, s);
 #endif
+
+    // the other side of a sheet, drawn for the materials cut out and those light goes through only: it is lit on its own side, but
+    // for the normals that are not those of the face, a blade of grass lit as the ground it stands on being the same from both
+    if (!gl_FrontFacing) {
+        vec3 face = normalize (cross (dFdx (inFromEye), dFdy (inFromEye)));
+        if (abs (dot (face, s.normal)) > 0.6) {
+            s.normal = -s.normal;
+        }
+    }
 
 #ifdef BALDER_FORWARD
     radiance = blended (mat, s);
@@ -560,7 +581,7 @@ void main() {
     normals = octEncode (s.normal);
     albedo = vec4 (s.baseColor, s.occlusion);
     surface = vec2 (s.metallic, s.roughness);
-    emissive = vec4 (s.emissive, 1.0);
+    emissive = vec4 (s.emissive, s.translucency);
 
 #ifdef BALDER_DEBUG
     // the debug views of the geometry show a flat colour, the composition lighting it from the eye
