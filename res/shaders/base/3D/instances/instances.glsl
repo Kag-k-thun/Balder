@@ -9,6 +9,11 @@ struct Place {
 
     // A unit quaternion
     vec4 turn;
+
+    // When it comes to its place and when it leaves it, in seconds of the clock of the field, 0 for one which never leaves. Read
+    // by the fields whose instances fall alone
+    vec2 span;
+    vec2 pad;
 };
 
 layout (std430, set = INSTANCES_SET, binding = 0) readonly buffer Places {
@@ -45,6 +50,13 @@ layout (std430, set = INSTANCES_SET, binding = 1) readonly buffer Field {
     // The wind in metres a second and the seconds of the scene, for this frame then for the one before
     vec4 wind;
     vec4 windBefore;
+
+    // How the instances come to their place (see InstanceFall): how far along they are thrown, and how high in w; then the seconds
+    // of the flight, those of the tip over, its angle, and the share of them coming out of the ground; then the clock for this
+    // frame and for the one before, the turns made in the air, and 1 for a field whose instances fall, 0 for one where they stay
+    vec4 thrown;
+    vec4 tip;
+    vec4 clock;
 
     // The number of instances, of chunks of them, of parts of the mesh, and of levels of detail
     uvec4 counts;
@@ -111,12 +123,94 @@ vec3 swayOf (uint index, vec3 foot, float height, float top, vec4 wind) {
 }
 
 /**
+ * @returns: the turn by an angle around a unit axis
+ */
+vec4 turnBy (vec3 axis, float angle) {
+    return vec4 (axis * sin (angle * 0.5), cos (angle * 0.5));
+}
+
+/**
+ * @returns: the turn by q then by p
+ */
+vec4 turnedBy (vec4 p, vec4 q) {
+    return vec4 (p.w * q.xyz + q.w * p.xyz + cross (p.xyz, q.xyz), p.w * q.w - dot (p.xyz, q.xyz));
+}
+
+/**
+ * @returns: an instance at a time of the clock of its field, its scale 0 when it is not there: it is thrown from behind, turning
+ * over, or comes out of the ground, lands on an edge, tips over onto its face, knocks and stops dead. Nothing slides
+ * @params:
+ *    - clock: the seconds of the clock
+ *    - before: true for where the frame before drew it, one which was not there being where it came from
+ */
+Place placeAt (uint index, float clock, bool before) {
+    Place p = places [index];
+    if (field.clock.w == 0.0) {
+        return p;
+    }
+
+    float t = clock - p.span.x;
+    if (!before && (t <= 0.0 || (p.span.y > 0.0 && clock >= p.span.y))) {
+        p.scale = 0.0;
+        return p;
+    }
+
+    // a big one is slower
+    t = max (t, 0.0) / (0.7 + 0.3 * sqrt (p.scale));
+    float knock = field.tip.y * 0.6;
+    if (t >= field.tip.x + field.tip.y + knock) {
+        return p;
+    }
+
+    float own = valueOf (index), other = valueOf (index + 7919u);
+    vec3 along = field.thrown.xyz;
+    float far = max (length (along), 1e-4);
+    vec3 way = along / far;
+    vec3 axis = normalize (cross (vec3 (0.0, 1.0, 0.0), way) + way * (other - 0.5) * 0.7);
+
+    // the edge it lands on, behind it: it tips over forward onto its face
+    float half_ = field.sphere.w * p.scale * 0.577;
+    vec3 centre = p.position + turned (p.turn, field.sphere.xyz) * p.scale;
+    vec3 edge = centre - (way + vec3 (0.0, 1.0, 0.0)) * half_;
+    float most = field.tip.z * (0.6 + 0.8 * own);
+    float angle, lift = 0.0;
+    vec3 off = vec3 (0.0);
+    float landed = t - field.tip.x;
+    if (landed >= field.tip.y) {
+        // the knock: it lifts a little, once, and stops
+        float k = (landed - field.tip.y) / knock;
+        angle = most * 0.28 * k * (1.0 - k);
+    } else if (landed >= 0.0) {
+        float k = landed / field.tip.y;
+        angle = most * (1.0 - k * k);
+    } else {
+        float k = t / field.tip.x;
+        angle = most;
+        if (other < field.tip.w) {
+            // out of the ground, pushed at once, a little too high
+            float up = 1.0 - exp (-k * 6.0) * cos (k * 7.0) * (1.0 - k);
+            off = vec3 (0.0, -2.4 * half_ * (1.0 - up), 0.0);
+        } else {
+            off = -along * (0.35 + 0.9 * own) * (1.0 - k);
+            lift = field.thrown.w * (0.5 + 0.8 * own) * ((1.0 - k) * 0.6 + 3.2 * k * (1.0 - k));
+            angle += field.clock.z * 6.2831853 * (0.4 + own) * (1.0 - k);
+        }
+    }
+
+    vec4 back = turnBy (axis, -angle);
+    vec3 at = edge + turned (back, centre - edge) + off + vec3 (0.0, lift, 0.0);
+    p.turn = turnedBy (back, p.turn);
+    p.position = at - turned (p.turn, field.sphere.xyz) * p.scale;
+    return p;
+}
+
+/**
  * @returns: where a point of the mesh is in the world for an instance
  * @params:
  *    - before: true for where the frame before drew it
  */
 vec3 pointOf (uint index, vec3 point, bool before) {
-    Place p = places [index];
+    Place p = placeAt (index, before ? field.clock.y : field.clock.x, before);
     mat4 world = before ? field.worldBefore : field.world;
     float scale = p.scale * field.eye.w;
     vec3 foot = (world * vec4 (p.position, 1.0)).xyz;
