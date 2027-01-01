@@ -303,7 +303,8 @@ these fields in a `FieldScene`, each a `FieldDraws`.
 - **The fall** (`InstanceLook.fall`, `InstancedMesh3D.clock`). An instance may come at a time and leave at another (`InstancePlace.comes`, `leaves`): thrown or pushed out of
   the ground, it lands on an edge, tips over, knocks and stops dead. `placeAt` of `instances.glsl` works its pose out from the clock of the field alone, the same for the camera, the
   shadows, the culling and the motion vectors: the CPU writes the clock, never the places.
-- **The wind** (`Scene.wind`, `InstanceLook.sway`) bends them in the vertex shader, which finds the place of the frame before too, for the motion
+- **The wind** (`Scene.wind`, `InstanceLook.sway`, `InstanceLook.flutter`) bends them in the vertex shader: gusts crossing the field, a spring at the
+  pace of their height, and waves through the mesh shaking what is far from its stem. Their normals lean too. It finds the place of the frame before too, for the motion
   vectors. A frame is requested while the camera sees one swaying. The shadows sway in the two first cascades, drawn again at each tick for it;
   the others keep those they were drawn with.
 - **Shadows** are those of a direction light, up to `shadowDistance`. The point and spot lights draw none.

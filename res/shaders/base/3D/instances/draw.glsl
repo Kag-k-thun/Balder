@@ -56,14 +56,15 @@ void main () {
     uint index = word & PLACE_MASK, fade = word >> FADE_SHIFT;
     Place p = placeAt (index, field.clock.x, false);
 
-    vec3 position = pointOf (index, inPosition, false);
+    Sway sway;
+    vec3 position = pointOf (index, inPosition, false, sway);
     vec3 previous = pointOf (index, inPosition, true);
 
     float role = fade == 0u ? 0.0 : (fade & COMPLEMENT) != 0u ? OUTGOING : INCOMING;
     outFade = vec2 (float (fade & (FADE_STEPS - 1u)) / float (FADE_STEPS), role);
     outUV = inUV;
     outMaterial = part.material;
-    outNormals = transpose (inverse (mat3 (field.world))) * turned (p.turn, inNormals);
+    outNormals = swayed (normalize (transpose (inverse (mat3 (field.world))) * turned (p.turn, inNormals)), sway);
     outTangents = vec4 (mat3 (field.world) * turned (p.turn, inTangents.xyz), inTangents.w);
     outCurrent = camera.viewProj * vec4 (position, 1.0);
     outPrevious = camera.prevViewProj * vec4 (previous, 1.0);
