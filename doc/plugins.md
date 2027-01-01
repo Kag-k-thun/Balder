@@ -3,8 +3,8 @@
 A plugin is a set of actor classes and of files several games use: a terrain, a vegetation, a water. The engine keeps the
 basics every game needs; what only some games do comes as a plugin. It is a gyllir package of its own, whose shared library the editor and the games load before the one of the game (`Plugins`, `balder::game`).
 
-The plugins of Balder itself are in its directory `plugins/`: `terrain`, the example of this page, and `foliage` (see *The
-foliage*). Others are in a repository of their own.
+The plugins of Balder itself are in its directory `plugins/`: `terrain`, the example of this page, `foliage` (see *The
+foliage*) and `face` (see *The face*). Others are in a repository of their own.
 
 ## Using one
 
@@ -123,3 +123,35 @@ hidden behind a hill are still drawn. They do not follow a ground that is moved 
 them and paint them again.
 
 `tools/plants.py` makes the meshes and the images of the plants of the plugin.
+
+## The face
+
+`plugins/face` gives life to the face of a character: expressions, blinks, eyes following someone, a mouth moving as it talks. It
+moves the shapes and the joints of a skinned mesh, over what its clips play.
+
+1. *Add → Characters → Face* adds a `face` node, put under the mesh, between its eyes, its -Z axis the way it looks, as a camera does. When
+   the mesh has a joint for the head, put the face under a marker right under the mesh, a socket following that joint (`Marker3D`).
+2. Its *Expression* is a data asset `face-expression`: the weights of shapes of the model, and the turns of joints for a face made of them. The
+   ones of `plugin:/face/expressions` (`happy`, `sad`, `angry`, `surprised`, `asleep`, and those of the eyes and of the mouth) are for the models having the
+   52 shapes of ARKit, by their usual names (`mouthSmileLeft`…). For others, make your own in `res/`. The face of the scene edited
+   shows its expression, and follows its file as it is saved.
+3. *Closed eyes* makes it blink, with the expressions its lids go through: `closed-eyes`, or several drawn steps, the last one closed. *Blinks
+   every* is the mean time between two blinks, and *Blinking* of an expression makes them more or less frequent while it is worn, 0 for none.
+4. *Looks at* is the node its eyes follow, by small jumps, within the most they turn: the eyes of that node when it has a face under it. The
+   eyes are joints (*Joints of the eyes*), or shapes (*Shapes to its left*…, the left being the one of the character).
+5. *Mouths* are the expressions its mouth goes through as it talks.
+
+The game drives it by its slots, from the code or from a blueprint:
+
+| Slot | |
+|---|---|
+| `wear(path)` | goes to an expression in the time of *Fade*, in place of those it wears; an empty path for none |
+| `mix(path, amount)` | wears an amount of another one along with them, 0 to take it away |
+| `talk(seconds)`, `hush()` | moves the mouth for the length of a line, stops it |
+| `lookAt(id)`, `lookAway()` | follows a node, or nothing; `lookAt` is for the code, a blueprint changes *Looks at* |
+
+*At the events of the clips* takes an expression by itself as the clip of the mesh crosses an event (see `doc/assets.md`), over the one it wears.
+
+The expressions worn together share the shapes they both have; those of the clips, the eyes, the lids and the mouth come over them in this order. A weight of
+0 in an expression takes away what the clips give of a shape. The shapes held in the inspector of the mesh stay above all, and nothing the face
+does is written in the scene. It rests on `MeshInstance3D.layOver`, which one actor at a time uses on a mesh.

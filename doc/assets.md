@@ -294,6 +294,10 @@ pool of each shader. A slot of `materials` gives a part another material, none (
 detail (`forcedLod`), poses a skinned mesh (`pose`, `fitClip`) and copies another (`copyOf`, the same mesh and
 materials). A click on one of its draws selects it (`selectedOnClick`).
 
+An actor moves the face or the limbs of a mesh over what its clips play with `layOver(shapes, joints-> joints)`: each `LaidShape` takes a share
+of the weight the clips give a shape, each `LaidJoint` adds to the pose of a joint. It stays until it is called again, goes under the shapes held by
+the game or the inspector, and is not saved. One actor at a time lays on a mesh (see *The face* in `doc/plugins.md`).
+
 Its schema (`MeshInstance3D::schema`, group *Mesh*) gives the scene files and the inspector its `mesh` (an asset of the
 kind `mesh`, required), its `materials` (`PropertyKind::ASSETS`, assets of the kind `material`), `lods` and `shadows`,
 every one changed on a node built.
