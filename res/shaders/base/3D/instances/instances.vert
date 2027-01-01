@@ -47,7 +47,7 @@ const float INCOMING = 2.0;
 void main () {
     uint word = visible [gl_InstanceIndex];
     uint index = word & PLACE_MASK, fade = word >> FADE_SHIFT;
-    Place p = places [index];
+    Place p = placeAt (index, field.clock.x, false);
 
     vec3 position = pointOf (index, inPosition, false);
     vec3 previous = pointOf (index, inPosition, true);
