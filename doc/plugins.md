@@ -113,7 +113,7 @@ export/my_game/
 
 A **plant** tells its meshes, each with how often it is chosen and the mesh of a few triangles taking its place far away (*Far mesh*),
 how many grow by square metre, their sizes and how they lean, how far they are drawn and how they thin out before, how much
-they bend, how far they cast shadows, and the radius and the height of its trunk. Copy a file of the plugin in `res/` to make
+they bend and shake in the wind, how far they cast shadows, and the radius and the height of its trunk. Copy a file of the plugin in `res/` to make
 another. The look of the plants painted follows the plant as it is saved; where they are, their sizes and their turns stay.
 
 The plants of a node are instances found and drawn by the GPU (`InstancedMesh3D`, see `doc/render-graph.md`), written in the scene
