@@ -254,7 +254,7 @@ not sorted, nor two meshes going through each other; its back faces are not draw
 
 ## The instances without a node
 
-An `InstancedMesh3D` holds thousands of instances of one mesh (grass, trees, stones), a place of 32 bytes for each
+An `InstancedMesh3D` holds thousands of instances of one mesh (grass, trees, stones), a place of 48 bytes for each
 (`InstancePlace`) rather than a node: nothing on the CPU goes through them one by one once they are given. The scene holds
 these fields in a `FieldScene`, each a `FieldDraws`.
 
@@ -271,6 +271,9 @@ these fields in a `FieldScene`, each a `FieldDraws`.
   another takes its place there, a stand-in of a few triangles for instance, its pixels being those the other gives up.
 - **Holes.** With `cutout`, the texels whose alpha is under it are left out in the g-buffer and in the shadows, and both faces are
   drawn (`instances_cut.toml`): leaves on cards. The other materials of the scene have no hole.
+- **The fall** (`InstanceLook.fall`, `InstancedMesh3D.clock`). An instance may come at a time and leave at another (`InstancePlace.comes`, `leaves`): thrown or pushed out of
+  the ground, it lands on an edge, tips over, knocks and stops dead. `placeAt` of `instances.glsl` works its pose out from the clock of the field alone, the same for the camera, the
+  shadows, the culling and the motion vectors: the CPU writes the clock, never the places.
 - **The wind** (`Scene.wind`, `InstanceLook.sway`) bends them in the vertex shader, which finds the place of the frame before too, for the motion
   vectors. A frame is requested while the camera sees one swaying. The shadows sway in the two first cascades, drawn again at each tick for it;
   the others keep those they were drawn with.
