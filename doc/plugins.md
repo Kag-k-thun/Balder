@@ -107,7 +107,9 @@ export/my_game/
    kind of plant.
 2. The node selected, *Paint* (B) paints its plants (see `doc/editor.md`). A plant grows at one place of each square of a grid,
    always the same: painting twice at the same place adds nothing. The slopes steeper than *Steepest ground* stay bare.
-3. A `foliage-wind` node gives the wind they bend in, one by scene.
+3. Their leaves and their blades let the light through (`translucency` in the `extras` of the materials of their glTF files, see `doc/assets.md`): they glow
+   against the sun. A plant of your own says it in its materials.
+4. A `foliage-wind` node gives the wind they bend in, one by scene.
 
 A **plant** tells its meshes, each with how often it is chosen and the mesh of a few triangles taking its place far away (*Far mesh*),
 how many grow by square metre, their sizes and how they lean, how far they are drawn and how they thin out before, how much
