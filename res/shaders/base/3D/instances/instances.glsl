@@ -52,6 +52,9 @@ layout (std430, set = INSTANCES_SET, binding = 1) readonly buffer Field {
     vec4 wind;
     vec4 windBefore;
 
+    // How far the wind shakes the ends of the boughs and the leaves, as a part of the height of the mesh
+    vec4 flutter;
+
     // How the instances come to their place (see InstanceFall): how far along they are thrown, and how high in w; then the seconds
     // of the flight, those of the tip over, its angle, and the share of them coming out of the ground; then the clock for this
     // frame and for the one before, the turns made in the air, and 1 for a field whose instances fall, 0 for one where they stay
@@ -99,28 +102,83 @@ vec3 turned (vec4 q, vec3 v) {
 }
 
 /**
- * @returns: how far the wind moves a point of an instance, in the world: its foot stays, its top goes the farthest, by gusts
- * crossing the field, each instance trembling by itself
+ * @returns: a smooth noise in [0, 1] over a plane, its hills a unit wide
+ */
+float hillsOf (vec2 at) {
+    ivec2 cell = ivec2 (floor (at));
+    vec2 in_ = at - vec2 (cell);
+    in_ = in_ * in_ * (3.0 - 2.0 * in_);
+    uvec2 c = uvec2 (cell);
+    uint down = c.y * 0x9e3779b1u, next = down + 0x9e3779b1u;
+    return mix (mix (valueOf (c.x + down), valueOf (c.x + 1u + down), in_.x), mix (valueOf (c.x + next), valueOf (c.x + 1u + next), in_.x), in_.y);
+}
+
+// The most a gust and the spring of a plant add up to, as a part of the bend the field is told (see FieldDraws::MOST_BEND)
+const float MOST_BEND = 1.55;
+
+// How a point moves in the wind, in the world: how far it goes, and how the surface there leans, as the sideways part of its tilt
+struct Sway {
+    vec3 off;
+    vec3 lean;
+};
+
+/**
+ * @returns: how the wind moves a point of an instance: its foot stays, its top goes the farthest. Gusts cross the field, each
+ * instance springs back at the pace of its height, and its boughs and its leaves shake, the farther from its stem the more
  * @params:
  *    - foot: where the instance stands, in the world
- *    - height: the height of the point over the foot, and the one of the top, in metres
+ *    - point: the point, in the space of the mesh
+ *    - scale: the size of the instance in the world
  *    - wind: the wind and the time
  */
-vec3 swayOf (uint index, vec3 foot, float height, float top, vec4 wind) {
-    float speed = length (wind.xyz);
-    if (field.detail.z <= 0.0 || speed < 1e-3 || top <= 0.0 || height <= 0.0) {
-        return vec3 (0.0);
+Sway swayOf (uint index, vec3 foot, vec3 point, float scale, vec4 wind) {
+    Sway sway = Sway (vec3 (0.0), vec3 (0.0));
+    float speed = length (wind.xyz), top = field.detail.w * scale;
+    if (field.detail.z + field.flutter.x <= 0.0 || speed < 1e-3 || top <= 0.0 || point.y <= 0.0) {
+        return sway;
     }
 
-    vec3 along = wind.xyz / speed;
-    float own = valueOf (index) * 6.2831853;
-    float gust = dot (foot, along) * 0.35 - wind.w * (0.8 + 0.12 * speed);
-    float strength = 0.6 + 0.3 * sin (gust) + 0.15 * sin (gust * 2.7 + own * 0.3) + 0.08 * sin (wind.w * 6.0 + own);
+    vec3 along = wind.xyz / speed, across = vec3 (-along.z, 0.0, along.x);
+    float own = valueOf (index) * 6.2831853, time = wind.w;
+
+    // large gusts, and smaller ones in them, going with the wind. Their pace does not follow its speed: the time it would multiply
+    // grows without an end, and a change of the speed would make them jump
+    vec2 ground = foot.xz - along.xz * time * 3.5;
+    float gust = 0.7 * hillsOf (ground * 0.11) + 0.3 * hillsOf (ground * 0.43 + 17.0);
+    gust = smoothstep (0.2, 0.8, gust);
+
+    // a small plant springs back faster than a tall one
+    float pace = time * 3.6 / sqrt (max (top, 0.15)) + own;
+    float push = 0.3 + 0.95 * gust + (0.08 + 0.17 * gust) * sin (pace);
+    float aside = (0.06 + 0.2 * gust) * sin (pace * 0.73 + own * 2.0);
 
     // the field is told how its top goes in a wind of 10 metres a second
-    float part = clamp (height / top, 0.0, 1.0);
-    float bend = min (field.detail.z * speed * 0.1 * strength, 0.9) * top * part * part;
-    return along * bend - vec3 (0.0, bend * bend / (2.0 * top), 0.0);
+    float part = clamp (point.y / field.detail.w, 0.0, 1.0);
+    vec3 tilt = (along * push + across * aside) * min (field.detail.z * speed * 0.1, 0.6);
+    float bend = length (tilt) * part * part;
+    sway.off = (tilt * part * part - vec3 (0.0, bend * bend * 0.5, 0.0)) * top;
+    sway.lean = tilt * 2.0 * part;
+
+    // the boughs slowly, their leaves faster: waves running through the mesh, for what touches to stay together
+    float reach = min (length (point.xz) / (0.6 * field.sphere.w), 1.0) * smoothstep (0.0, 0.35, part);
+    float shaken = min (field.flutter.x * speed * 0.1, 0.25) * (0.35 + 0.65 * gust) * reach;
+    if (shaken > 0.0) {
+        vec3 q = point / field.sphere.w;
+        vec3 boughs = sin (time * vec3 (1.9, 2.6, 2.2) + vec3 (dot (q, vec3 (4.0, 2.0, 3.0)), dot (q, vec3 (-3.0, 3.0, 4.0)), dot (q, vec3 (3.0, -2.0, 5.0))) + own);
+        vec3 leaves = sin (time * vec3 (8.3, 10.7, 9.4) + vec3 (dot (q, vec3 (19.0, 11.0, 23.0)), dot (q, vec3 (-21.0, 17.0, 13.0)), dot (q, vec3 (13.0, -23.0, 17.0))) + own * 3.0);
+        vec3 shake = boughs * 0.65 + leaves * 0.35;
+        sway.off += shake * shaken * top;
+        sway.lean += (boughs * 0.5 + leaves).xzy * vec3 (1.0, 0.0, 1.0) * min (shaken * 6.0, 0.35);
+    }
+
+    return sway;
+}
+
+/**
+ * @returns: a normal in the world, leaning as the wind makes its surface do: the light runs over a field with the gusts
+ */
+vec3 swayed (vec3 normal, Sway sway) {
+    return normal + sway.lean * normal.y - vec3 (0.0, dot (normal, sway.lean), 0.0);
 }
 
 /**
@@ -209,14 +267,21 @@ Place placeAt (uint index, float clock, bool before) {
  * @returns: where a point of the mesh is in the world for an instance
  * @params:
  *    - before: true for where the frame before drew it
+ *    - sway: set to how the wind moves it there
  */
-vec3 pointOf (uint index, vec3 point, bool before) {
+vec3 pointOf (uint index, vec3 point, bool before, out Sway sway) {
     Place p = placeAt (index, before ? field.clock.y : field.clock.x, before);
     mat4 world = before ? field.worldBefore : field.world;
     float scale = p.scale * field.eye.w;
     vec3 foot = (world * vec4 (p.position, 1.0)).xyz;
     vec3 at = (world * vec4 (p.position + turned (p.turn, point) * p.scale, 1.0)).xyz;
-    return at + swayOf (index, foot, point.y * scale, field.detail.w * scale, before ? field.windBefore : field.wind);
+    sway = swayOf (index, foot, point, scale, before ? field.windBefore : field.wind);
+    return at + sway.off;
+}
+
+vec3 pointOf (uint index, vec3 point, bool before) {
+    Sway sway;
+    return pointOf (index, point, before, sway);
 }
 
 #ifdef BALDER_TESSEL
