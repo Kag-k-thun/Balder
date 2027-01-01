@@ -1,0 +1,291 @@
+in activity;
+
+use balder::math::_;
+use balder::core::{_, application::_};
+use balder::interface;
+use balder::interface::widget::layout::_;
+use balder::scene::{asset::_, asset::assets, asset::material_asset, asset::mesh_asset};
+use balder::scene::instances::instance_place;
+use balder::scene::node::node3D::{_, camera, instanced_mesh, light, mesh_instance};
+use balder::scene::node::node3D::visual::material::{_, blend_mode, maps};
+use balder::utils::log;
+
+use sdl3::mouse;
+
+use std::{math, time};
+use std::algorithm::comparison;
+
+/**
+ * The speed the camera turns at, in degrees a second, the angle it starts at, its distance, what the pixels show, and whether the
+ * surfaces are left as their meshes are, set by '--turn', '--yaw', '--distance', '--view' and '--flat'
+ * */
+pub lazy dmut __TURN__     = copy [4.0f];
+pub lazy dmut __YAW__      = copy [20.0f];
+pub lazy dmut __DISTANCE__ = copy [4.0f];
+pub lazy dmut __VIEW__     = copy [DebugView::NONE];
+pub lazy dmut __FLAT__     = copy [false];
+
+/**
+ * The point the camera turns about
+ * */
+def CENTRE = makeVec3(0.0f, 0.75f, 0.0f);
+
+/**
+ * The model of a block of chalk, whose material is tessellated
+ * */
+def BLOCK = "res:/models/chalk/chalk.gltf";
+
+/**
+ * The materials tessellated to look at: blocks of chalk which crack as the camera comes closer, a wall of slabs from a height map, a fox
+ * running out of the same chalk, a block of ice, and a field of stones without a node, in the shadows of the sun; the camera
+ * turns by itself, the right button turns it, the wheel zooms
+ * */
+pub class ChalkActivity over Activity {
+
+    let dmut _scene: (&Scene)?           = none;
+    let dmut _cam: (&PerspectiveCamera)? = none;
+
+    // The camera turning about the centre: its yaw and its pitch, in degrees, and its distance
+    let mut _yaw: f32              = __YAW__[0];
+    let mut _pitch: f32            = -14.0f;
+    let mut _distance: f32         = __DISTANCE__[0];
+    let mut _turning: bool         = false;
+    let mut _turnStart: (i32, i32) = (0, 0);
+
+    pub self (uid: usize, dmut app: &Application, dmut window: &Window)
+        with super(uid, alias app, alias window)
+    {}
+
+    over onStart(mut self) {
+        self.input:.quit():.connect(self.box, &self:.onQuit);
+        self.input:.mouse(MouseInfo(SDL_BUTTON_RIGHT, KeyEvent::DOWN)):.connect(self.box, &self:.onTurnStart);
+        self.input:.mouse(MouseInfo(SDL_BUTTON_RIGHT, KeyEvent::RELEASE)):.connect(self.box, &self:.onTurnEnd);
+        self.input:.mouseMotion():.connect(self.box, &self:.onMouseMove);
+        self.input:.mouseWheel():.connect(self.box, &self:.onWheel);
+
+        {
+            self.gui:.loadStyleFile("res:/config/chalk.style");
+            self.gui:.loadGUIFile("res:/config/chalk.gui");
+            if let Ok(dmut w: &Scene3DLayout) = self.gui:.find("scene") {
+                self._scene = w:.getScene();
+            }
+
+            if let Ok(dmut s: &Scene) = alias self._scene {
+                s.ambientOcclusion = true;
+                s:.setEnvironment("res:/environments/kloofendal_48d_partly_cloudy_1k.hdr");
+                self:.createLights(alias s);
+                self:.createBlocks(alias s);
+                self:.createOthers(alias s);
+                self:.createField(alias s);
+                self:.createCamera(alias s);
+            }
+        } catch {
+            err => {
+                log::error #("Chalk", "Failed to create the scene", err);
+            }
+        }
+    }
+
+    over onUpdate(mut self, delta: Duration) {
+        if !self._turning { self._yaw += __TURN__[0] * cast!f32(delta.allMicros) / 1_000_000.0f; }
+
+        // the camera moved between two frames, never in the middle of one
+        self.window:.lockFrame();
+        self:.followCentre();
+        self.window:.unlockFrame();
+    }
+
+    pub fn onQuit(mut self) {
+        self.app:.close(alias self);
+    }
+
+    pub fn onTurnStart(mut self, x: i32, y: i32, _: MouseInfo) {
+        self._turning = true;
+        self._turnStart = (x, y);
+    }
+
+    pub fn onTurnEnd(mut self, _: i32, _: i32, _: MouseInfo) {
+        self._turning = false;
+    }
+
+    pub fn onMouseMove(mut self, x: i32, y: i32, _: f32, _: f32) {
+        if !self._turning { return; }
+
+        self._yaw -= cast!f32(x - self._turnStart._0) * 0.3f;
+        self._pitch = clamp(self._pitch - cast!f32(y - self._turnStart._1) * 0.3f, -85.0f, -2.0f);
+        self._turnStart = (x, y);
+    }
+
+    pub fn onWheel(mut self, _: i32, _: i32, _: i32, y: i32) {
+        self._distance = clamp(self._distance * (1.0f - cast!f32(y) * 0.1f), 0.8f, 60.0f);
+    }
+
+    /**
+     * @returns: the factors of the chalk, tessellated unless '--flat' is given
+     * */
+    fn chalk(self)-> MaterialConfig {
+        let mut c = MaterialConfig();
+        c.baseColor = makeVec3(0.42f, 0.4f, 0.35f);
+        c.roughness = 0.92f;
+        c.noiseDepth = 0.06f;
+        c.noiseSize = 0.55f;
+        if !__FLAT__[0] { c.tessellation = 32.0f; }
+        c
+    }
+
+    /**
+     * Place a mesh drawn with a material
+     * */
+    fn place(
+        mut self,
+        dmut s: &Scene,
+        name: [c8],
+        mesh: [c8],
+        c: MaterialConfig,
+        at: vec3,
+        size: vec3,
+        maps: MaterialMaps = MaterialMaps(),
+    )-> dmut &MeshInstance3D
+        throws BalderError
+    {
+        let m: &MaterialAsset = copy MaterialAsset(name, name, config-> c, maps-> maps);
+        let dmut n = copy MeshInstance3D(
+            name,
+            alias s:.getRootNode(),
+            alias Assets::mesh(mesh),
+            materials-> copy [(m)?],
+        );
+        n.position = at;
+        n.scale = size;
+        alias n
+    }
+
+    fn createLights(mut self, dmut s: &Scene) {
+        let dmut sun = copy Light("sun", s:.getRootNode(), castShadow-> true);
+        sun.direction = makeVec3(-0.5f, -0.8f, -0.7f);
+        sun.intensity = 1.6f;
+        sun.color = makeVec3(1.0f, 0.95f, 0.85f);
+
+        let dmut lamp = copy Light("lamp", s:.getRootNode(), castShadow-> true);
+        lamp.type = LightType::POINT;
+        lamp.position = makeVec3(-1.9f, 1.6f, 1.6f);
+        lamp.range = 6.0f;
+        lamp.intensity = 5.0f;
+        lamp.color = makeVec3(1.0f, 0.6f, 0.3f);
+    }
+
+    /**
+     * The ground, which is not tessellated, and the blocks thrown one on another
+     * */
+    fn createBlocks(mut self, dmut s: &Scene)
+        throws BalderError
+    {
+        let mut ground = self.chalk();
+        ground.tessellation = 0.0f;
+        ground.baseColor = makeVec3(0.12f, 0.11f, 0.1f);
+        self:.place(alias s, "floor", MeshAsset::PLANE, ground, vec3(), makeVec3(60.0f, 1.0f, 60.0f));
+        for i, b in [
+            (makeVec3(0.0f, 0.0f, 0.0f), 1.0f, 10.0f),
+            (makeVec3(1.15f, 0.0f, -0.3f), 0.8f, 40.0f),
+            (makeVec3(0.25f, 0.95f, -0.1f), 0.6f, 65.0f),
+            (makeVec3(-0.5f, 0.0f, -1.4f), 1.3f, -15.0f),
+        ] {
+            let dmut n = self:.place(alias s, f"block ${i}", BLOCK, self.chalk(), b._0, makeVec3(b._1, b._1, b._1));
+            n.rotation = makeVec3(0.0f, math::utils::radian(b._2), 0.0f);
+        }
+    }
+
+    /**
+     * What the other shaders draw: a height map, its cubes having one image on each side, a skinned mesh, and a blended material
+     * */
+    fn createOthers(mut self, dmut s: &Scene)
+        throws BalderError
+    {
+        let mut slabs = self.chalk();
+        slabs.baseColor = makeVec3(0.55f, 0.35f, 0.25f);
+        slabs.heightDepth = 0.05f;
+        slabs.noiseDepth = 0.008f;
+        slabs.noiseSize = 0.15f;
+        self:.place(
+            alias s,
+            "slabs",
+            BLOCK,
+            slabs,
+            makeVec3(-1.7f, 0.0f, 0.2f),
+            makeVec3(1.0f, 1.0f, 1.0f),
+            maps-> MaterialMaps(
+                normal-> "res:/models/chalk/slabs_normal.png",
+                height-> "res:/models/chalk/slabs_height.png",
+            ),
+        );
+
+        let mut ice = self.chalk();
+        ice.baseColor = makeVec3(0.6f, 0.85f, 1.0f);
+        ice.roughness = 0.1f;
+        ice.noiseDepth = 0.03f;
+        ice.blend = BlendMode::GLASS;
+        ice.opacity = 0.4f;
+        self:.place(alias s, "ice", BLOCK, ice, makeVec3(1.1f, 0.0f, 1.0f), makeVec3(0.5f, 0.7f, 0.5f));
+
+        let mut fur = self.chalk();
+        fur.noiseDepth = 0.02f;
+        fur.noiseSize = 0.06f;
+        let dmut fox = self:.place(
+            alias s,
+            "fox",
+            "res:/models/fox/Fox.gltf",
+            fur,
+            makeVec3(-0.4f, 0.0f, 1.2f),
+            makeVec3(0.9f, 0.9f, 0.9f),
+        );
+        fox.rotation = makeVec3(0.0f, math::utils::radian(70.0f), 0.0f);
+        fox:.play("Run");
+    }
+
+    /**
+     * Stones all around drawn without a node for each, the material being the one of the model
+     * */
+    fn createField(mut self, dmut s: &Scene)
+        throws BalderError
+    {
+        if __FLAT__[0] { return; }
+
+        let mut places: [InstancePlace] = [];
+        for i in 0u32 .. 400u32 {
+            // around the blocks, by turns of the golden angle
+            let angle = cast!f32(i) * 2.39996f, far = 2.6f + math::sqrt(cast!f32(i)) * 0.55f;
+            places ~= [InstancePlace(
+                position-> makeVec3(cos(angle) * far, -0.05f, sin(angle) * far),
+                scale-> 0.12f + 0.3f * cast!f32(i * 7u32 % 10u32) * 0.1f,
+                rotation-> Quaternion::fromAxisAngle(angle * 3.0f, makeVec3(0.0f, 1.0f, 0.0f)),
+            )];
+        }
+
+        copy InstancedMesh3D("stones", alias s:.getRootNode(), alias Assets::mesh(BLOCK), places-> places);
+    }
+
+    fn createCamera(mut self, dmut s: &Scene) {
+        let dmut cam = copy PerspectiveCamera("cam", s:.getRootNode());
+        cam.fov = 50.0f;
+        cam.near = 0.05f;
+        cam.far = 200.0f;
+        cam.debugView = __VIEW__[0];
+        self._cam = (alias cam)?;
+        self:.followCentre();
+    }
+
+    /**
+     * Place the camera about the centre, along the yaw and the pitch
+     * */
+    fn followCentre(mut self) {
+        if let Ok(dmut cam) = alias self._cam {
+            let pitch = math::utils::radian(self._pitch), yaw = math::utils::radian(self._yaw);
+            let look     = makeVec3(-cos(pitch) * sin(yaw), sin(pitch), -cos(pitch) * cos(yaw));
+            let position = CENTRE - look * self._distance;
+            if position != cam.position {
+                cam.position = position;
+                cam.target = CENTRE;
+            }
+        }
+    }
+}
