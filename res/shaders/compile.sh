@@ -15,8 +15,10 @@ fi
 verts=$(find ./ | grep [.]vert$)
 frags=$(find ./ | grep [.]frag$)
 comps=$(find ./ | grep [.]comp$)
+tescs=$(find ./ | grep [.]tesc$)
+teses=$(find ./ | grep [.]tese$)
 
-all="$verts $frags $comps"
+all="$verts $frags $comps $tescs $teses"
 
 for v in $all
 do
