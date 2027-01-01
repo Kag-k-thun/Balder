@@ -2,7 +2,7 @@
 // around the camera, each of GRID voxels on a side, twice as large as those of the cascade before it (see Clipmap)
 
 // The number of cascades, and of voxels on a side of each
-const uint CASCADES = 4u;
+const uint CASCADES = 5u;
 const int GRID = 64;
 
 // The voxels on a side of a brick, whose occupancy is two words

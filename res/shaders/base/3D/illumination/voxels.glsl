@@ -37,6 +37,9 @@ layout (std140, set = VOXEL_SET, binding = 0) uniform Illumination {
 
     // 1 when the probes of the screen gather the light, 0 for the probes of the world alone
     uint screen;
+
+    // The position of the camera
+    vec3 eye;
 } gi;
 
 // The occupancy of the bricks, two words each, a bit by voxel

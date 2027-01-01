@@ -66,7 +66,7 @@ void main () {
 
     Material m = materials [inMaterial & ~OBJECT_FLAGS];
     vec3 color = m.baseColor, emitted = m.emissive * m.emissiveStrength;
-#ifndef BALDER_BOUND_MAPS
+    vec2 uv = inUV * m.tiling + m.offset;
 #ifdef BALDER_GRAPH
     Surface s;
     s.baseColor = texture (baseColorMap, uv).rgb;
@@ -81,13 +81,12 @@ void main () {
     color *= clamp (s.baseColor, 0.0, 1.0);
     emitted *= s.emissive;
 #elif !defined (BALDER_BOUND_MAPS)
-    vec2 uv = inUV * m.tiling + m.offset;
     if (m.baseColorImage != 0u) color *= texture (images [nonuniformEXT (m.baseColorImage)], uv).rgb;
     if (m.emissiveImage != 0u) emitted *= texture (images [nonuniformEXT (m.emissiveImage)], uv).rgb;
 #endif
 
-    uint cascade = camera.side & 3u;
-    if (axis != camera.side >> 2) return;
+    uint cascade = camera.side >> 2;
+    if (axis != (camera.side & 3u)) return;
 
     // a little under the surface, so that a floor between two voxels is always in the one below
     float l = length (inNormal);

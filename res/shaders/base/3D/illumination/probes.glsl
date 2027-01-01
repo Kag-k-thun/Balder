@@ -17,6 +17,11 @@ const uint PROBE_WORDS = PROBE_DEPTHS + uint (DEPTHS * DEPTHS);
 // The word of a probe holding nothing: inside a surface, or never traced
 const uint NO_PROBE = 0u;
 
+// How far from the camera a cascade is always there, however far it is from following it, and where it starts leaving its place to the
+// next one before, in steps of the probes
+const float FOLLOWED = 5.0;
+const float LEAVES = 2.5;
+
 layout (std430, set = VOXEL_SET, binding = 4) PROBE_ACCESS buffer Probes {
     uint probes [];
 };
@@ -261,6 +266,14 @@ Light gatherProbes (vec3 world, vec3 normal, out float found) {
         vec3 local = (world / voxelSize (c) - vec3 (gi.origins [c].xyz)) / float (PROBE_STEP);
         vec3 inside = min (local, float (PROBES) - local);
         float share = clamp (min (inside.x, min (inside.y, inside.z)) - 0.5, 0.0, 1.0);
+
+        // from a cascade to the next by the distance to the camera, which goes on as they jump after it: their sides, farther, are never
+        // seen going by
+        if (c + 1u < CASCADES) {
+            vec3 away = abs (world - gi.eye) / (voxelSize (c) * float (PROBE_STEP));
+            share = min (share, clamp ((FOLLOWED - max (away.x, max (away.y, away.z))) / LEAVES, 0.0, 1.0));
+        }
+
         if (share <= 0.0) continue;
 
         Light l;
