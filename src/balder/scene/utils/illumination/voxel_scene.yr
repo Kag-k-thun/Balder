@@ -1,0 +1,248 @@
+in voxel_scene;
+
+use balder::core::{_, application::window};
+use balder::core::driver::{graph, subpass};
+use balder::core::shader::buffers::ubo;
+use balder::math::{bounds, matrix, vector};
+use balder::scene::node::node3D::camera;
+use balder::scene::utils::illumination::clipmap;
+use balder::scene::utils::kept_views;
+
+use ::vulkan::core;
+
+/**
+ * The sides a cascade is drawn from, one along each axis, a triangle being drawn from the one it faces the most
+ * */
+pub def VOXEL_SIDES = 3us;
+
+/**
+ * The size of the image the cascades are drawn in, two texels for a voxel so that the thin triangles are not missed
+ * */
+def IMAGE_SIZE = 128u32;
+
+/**
+ * The size of the block of a side of a cascade in the buffer of the cameras, the alignment of the offsets of a uniform buffer
+ * counted in
+ * */
+def CAMERA_STRIDE = 512us;
+
+/**
+ * What the camera of a side holds for voxel.glsl, by its offset in the camera of the shaders: the projections, then the lowest
+ * voxel of the cascade, the side of its voxels, and the cascade with its side above the two low bits
+ * */
+def PROJ_OFFSET     = 0us;
+def VIEW_OFFSET     = 64us;
+def VIEWPROJ_OFFSET = 128us;
+def ORIGIN_OFFSET   = 192us;
+def SIZE_OFFSET     = 204us;
+def SIDE_OFFSET     = 272us;
+
+/**
+ * The size on a side of a cascade under which a caster is not drawn, in voxels
+ * */
+def THRESHOLD = 0.5f;
+
+/**
+ * The voxels of a scene around the camera: the subpass drawing the instances staying still in them, one cascade at a time
+ * (see VoxelClipmap), with the voxel passes of their shaders (see RasterShaderConfig.voxel)
+ * */
+@final
+pub class VoxelScene {
+
+    let dmut _window: &Window;
+
+    // The name of the subpass and of its depth in the render graph
+    pub let passName: [c8];
+    pub let depth: [c8];
+
+    // The subpass drawing the cascades, and the cascades it draws at a frame
+    pub let dmut subpass: &DrawSubpass;
+    pub let dmut kept: &KeptViews;
+
+    // The cameras of the sides of the cascades
+    pub let dmut cameras: &UniformBufferObject;
+
+    // Where the cascades are
+    pub let dmut clipmap: &VoxelClipmap;
+
+    // The volume of each side of each cascade
+    let dmut _volumes: [ViewVolume] = copy [ViewVolume(); VOXEL_CASCADES * VOXEL_SIDES];
+
+    /**
+     * Declare the depth of the cascades in the render graph of the window, and register the subpass drawing them
+     * @info: the depth is never read, a render pass without an image drawing nowhere
+     * @params:
+     *    - passName: the name of the subpass
+     *    - depth: the name of its depth
+     *    - voxel: the side of a voxel of the first cascade, in world units
+     * */
+    pub self (dmut window: &Window, passName: [c8], depth: [c8], voxel: f32)
+        with self(
+            alias window,
+            passName,
+            depth,
+            voxel,
+            ImageDesc(
+                format-> window:.getVulkanDevice().getDepthFormat(),
+                width-> IMAGE_SIZE,
+                height-> IMAGE_SIZE,
+                depth-> true,
+            ),
+        )
+        throws BalderError
+    {}
+
+    prv self (dmut window: &Window, passName: [c8], depth: [c8], voxel: f32, desc: ImageDesc)
+        with _window = alias window
+        , passName = passName
+        , depth = depth
+        , subpass = copy DrawSubpass::toImages(
+            alias window:.getVulkanDevice(),
+            passName,
+            IMAGE_SIZE,
+            IMAGE_SIZE,
+            copy [desc],
+        )
+        , kept = copy KeptViews(alias window:.getVulkanDevice(), VOXEL_CASCADES)
+        , cameras = copy UniformBufferObject(
+            alias window:.getVulkanDevice(),
+            VOXEL_CASCADES * VOXEL_SIDES * CAMERA_STRIDE,
+        )
+        , clipmap = copy VoxelClipmap(voxel)
+        throws BalderError
+    {
+        let dmut pipeline = window:.getVulkanPipeline();
+        pipeline:.createImage(depth, desc);
+        pipeline:.registerSubPass(passName, alias self.subpass);
+    }
+
+    /**
+     * @returns: the offset of the camera of each side of each cascade in the buffer of the cameras
+     * */
+    @field
+    pub fn offsets(self)-> [usize] {
+        copy [i * CAMERA_STRIDE for i in 0us .. VOXEL_CASCADES * VOXEL_SIDES]
+    }
+
+    /**
+     * @returns: the volume each side of each cascade sees
+     * */
+    @field
+    pub fn volumes(self)-> [ViewVolume] {
+        self._volumes
+    }
+
+    /**
+     * @returns: the size under which a caster is not drawn, in voxels
+     * */
+    @field
+    pub fn threshold(self)-> f32 {
+        THRESHOLD
+    }
+
+    /**
+     * Draw again the cascades in which something changed, when their turn comes
+     * @params:
+     *    - changed: true for the sides of the cascades in which it did
+     * */
+    pub fn change(mut self, changed: [bool]) {
+        for i, c in changed if c { self.clipmap:.change(i / VOXEL_SIDES); }
+    }
+
+    /**
+     * Put the cascade the next frame draws around the camera, a frame being requested for it
+     * */
+    pub fn follow(mut self, camera: &Camera) {
+        if let Ok(c) = self.clipmap:.choose(camera.eye) {
+            let origin = self.clipmap.originOf(c), size = self.clipmap.sizeOf(c);
+            for s in 0us .. VOXEL_SIDES {
+                let proj = sideView(origin, size, s), i = c * VOXEL_SIDES + s, at = i * CAMERA_STRIDE;
+                self._volumes[i] = ViewVolume(proj, cast!f32(VOXEL_GRID));
+                self.cameras:.setData(at + PROJ_OFFSET, proj);
+                self.cameras:.setData(at + VIEW_OFFSET, mat4());
+                self.cameras:.setData(at + VIEWPROJ_OFFSET, proj);
+                self.cameras:.setData(
+                    at + ORIGIN_OFFSET,
+                    makeVec3(cast!f32(origin[0]), cast!f32(origin[1]), cast!f32(origin[2])),
+                );
+                self.cameras:.setData(at + SIZE_OFFSET, size);
+                self.cameras:.setData(at + SIDE_OFFSET, cast!u32(c | (s << 2us)));
+            }
+
+            self.kept:.mark(c);
+        }
+
+        if self.clipmap.isWaiting { self._window:.requestFrame(); }
+    }
+
+    /**
+     * Select the image the sides are drawn in, before any of them is drawn
+     * */
+    pub fn select(self, cmd: VkCommandBuffer) {
+        let mut viewport = VkViewport();
+        viewport.width = cast!f32(IMAGE_SIZE);
+        viewport.height = cast!f32(IMAGE_SIZE);
+        viewport.maxDepth = 1.0f;
+        vkCmdSetViewport(cmd, 0u32, 1u32, &viewport);
+
+        let mut scissor = VkRect2D();
+        scissor.extent.width = IMAGE_SIZE;
+        scissor.extent.height = IMAGE_SIZE;
+        vkCmdSetScissor(cmd, 0u32, 1u32, &scissor);
+    }
+
+    impl Disposable {
+
+        /**
+         * Remove the subpass and its depth from the render graph, retired with the frames using them
+         * */
+        pub over dispose(mut self) {
+            let dmut pipeline = self._window:.getVulkanPipeline();
+            pipeline:.removeSubPass(self.passName);
+            pipeline:.removeResource(self.depth);
+            self._window:.retire(alias self.subpass);
+            self._window:.retire(alias self.kept);
+            self._window:.retire(alias self.cameras);
+        }
+    }
+}
+
+/**
+ * @returns: the projection of a cascade seen along an axis, its depth in [0, 1]
+ * @params:
+ *    - origin: the lowest voxel of the cascade, in voxels
+ *    - size: the side of its voxels
+ *    - side: the axis it is seen along, the two next ones being the x and the y of the image
+ * */
+pub fn sideView(origin: [i32; 3], size: f32, side: usize)-> mat4 {
+    let wide = size * cast!f32(VOXEL_GRID);
+    let low  = copy [-cast!f32(o) / cast!f32(VOXEL_GRID) for o in origin];
+    let u = (side + 1us) % 3us, v = (side + 2us) % 3us;
+    let x = axisOf(u) * (2.0f / wide), y = axisOf(v) * (2.0f / wide), z = axisOf(side) * (1.0f / wide);
+
+    let mut res = mat4();
+    res.a1 = x.x;
+    res.a2 = x.y;
+    res.a3 = x.z;
+    res.a4 = 2.0f * low[u] - 1.0f;
+    res.b1 = y.x;
+    res.b2 = y.y;
+    res.b3 = y.z;
+    res.b4 = 2.0f * low[v] - 1.0f;
+    res.c1 = z.x;
+    res.c2 = z.y;
+    res.c3 = z.z;
+    res.c4 = low[side];
+    res
+}
+
+/**
+ * @returns: the unit vector along an axis
+ * */
+fn axisOf(axis: usize)-> vec3 {
+    makeVec3(
+        if axis == 0us { 1.0f } else { 0.0f },
+        if axis == 1us { 1.0f } else { 0.0f },
+        if axis == 2us { 1.0f } else { 0.0f },
+    )
+}
