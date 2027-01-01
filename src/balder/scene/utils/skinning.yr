@@ -73,13 +73,34 @@ record SkinPush {
 }
 
 /**
+ * An instance skinned by the skin pass, and what each frame in flight holds of it
+ * */
+@final
+class SkinRun {
+
+    // The place of the instance
+    pub let place: SkinnedInstance;
+
+    // The changes of its joints and of its shapes the vertices of each frame in flight were written at
+    pub let dmut joints: [u64];
+    pub let dmut shapes: [u64];
+
+    pub self (place: SkinnedInstance, nbFrames: usize)
+        with place = place
+        , joints = copy [0u64; nbFrames]
+        , shapes = copy [0u64; nbFrames]
+    {}
+}
+
+/**
  * The skinning of the instances of a shader drawing skinned vertices (the [skin] variant of a raster shader): the weights
  * of the bind vertices of its geometries, their moves in the shapes of those having some, the joints of its instances, the
  * weights of their shapes, and the vertices each frame draws, written by the
  * skin pass of the scene from the bind vertices of the geometry pool of the shader
  * @info: the joints of an instance hold their matrices of the frame before too (see MotionTracker), so the vertices
  * drawn hold the position the frame before drew them at, the g-buffer writing the motion of the pose
- * @info: the skin pass skins every instance at each frame, whether the camera sees it or not (the shadows may see it)
+ * @info: the skin pass skins the instances whose pose changed since the frame slot last wrote their vertices, whether the
+ * camera sees them or not (the shadows may see them): an instance standing still costs nothing once each slot holds it
  * */
 @final
 pub class GroupSkinning {
@@ -117,7 +138,14 @@ pub class GroupSkinning {
     let _previous: u32;
 
     // The instances skinned by the skin pass, by uniq id
-    let dmut _instances: [usize => SkinnedInstance] = copy [];
+    let dmut _instances: [usize => &SkinRun] = copy [];
+
+    // The commands of the skin pass, a slot per instance, the instances with nothing new to skin having no group
+    let dmut _commands: &ObjectStorage;
+
+    // The number of frames in flight, and the vertices skinned by a group of the skin pass
+    let _nbFrames: usize;
+    let mut _groupSize: u32 = 0u32;
 
     /*!
      * ====================================================================================================
@@ -150,6 +178,12 @@ pub class GroupSkinning {
         , _shapes = alias shapes
         , _shapeMotion = copy MotionTracker(alias shapes, SHAPE_WEIGHTS, SHAPE_WEIGHTS_PREVIOUS)
         , _set = skin:.allocateDescriptorSet(DescriptorContext::OBJECT)
+        , _commands = copy ObjectStorage(
+            alias skin:.getDevice(),
+            VkDispatchIndirectCommand::size,
+            usage-> cast!u32(VkBufferUsageFlagBits::VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT),
+        )
+        , _nbFrames = cast!usize(skin:.getDevice().getNbFrames())
         , _stride = utils::vertexStride(cfg)
         , _normals = utils::floatOffset(cfg, VertexEntry::NORMALS)
         , _tangents = utils::floatOffset(cfg, VertexEntry::TANGENTS)
@@ -371,6 +405,17 @@ pub class GroupSkinning {
             }
         };
 
+        let command = {
+            self._commands:.alloc()
+        } catch {
+            err => {
+                if nbSlots != 0u32 { self._shapes:.free(firstShapes, count-> cast!usize(nbSlots)); }
+                if nbJoints != 0u32 { self._joints:.free(firstJoint, count-> cast!usize(nbJoints)); }
+                self._vertices:.free(target, nbVertices);
+                throw err;
+            }
+        };
+
         let instance = SkinnedInstance(
             source-> source,
             nbVertices-> nbVertices,
@@ -383,11 +428,12 @@ pub class GroupSkinning {
             nbShapeSlots-> nbSlots,
             firstCluster-> firstCluster,
             nbClusters-> nbClusters,
+            command-> command,
         );
 
         if nbJoints != 0u32 { self:.placeJoints(instance, copy [mat4(); nbJoints]); }
         if nbSlots != 0u32 { self:.placeShapeWeights(instance, copy [noWeights(); nbSlots]); }
-        self._instances[uid] = instance;
+        self._instances[uid] = copy SkinRun(instance, self._nbFrames);
         instance
     }
 
@@ -413,6 +459,7 @@ pub class GroupSkinning {
             self._shapes:.free(instance.firstShapes, count-> cast!usize(instance.nbShapeSlots));
         }
 
+        self._commands:.free(instance.command);
         self._vertices:.free(instance.target, instance.nbVertices);
     }
 
@@ -475,7 +522,43 @@ pub class GroupSkinning {
     }
 
     /**
-     * Record the skinning of the instances for a frame, one dispatch per instance
+     * Write the commands of the frame being submitted: an instance is skinned when its pose, or the one it moves from,
+     * is not the one the vertices of the frame were last written with
+     * @info: called after the motion of the joints and of the shapes advanced, before the frame is recorded
+     * @params:
+     *    - frame: the frame being submitted
+     * */
+    pub fn writeFrame(mut self, frame: u32) {
+        for _, dmut i in alias self._instances {
+            self:.writeCommand(alias i, frame, false);
+        }
+    }
+
+    /**
+     * Write the command skinning an instance in a frame
+     * @params:
+     *    - always: true to skin it whatever the frame holds, its vertices being those of another buffer
+     * */
+    fn writeCommand(mut self, dmut i: &SkinRun, frame: u32, always: bool) {
+        let joints  = if i.place.nbJoints == 0u32 { 0u64 } else { self._motion.changesOf(i.place.firstJoint) };
+        let shapes = if i.place.nbShapeSlots == 0u32 { 0u64 } else { self._shapeMotion.changesOf(i.place.firstShapes) };
+        let skinned = self._groupSize != 0u32 && (always || i.joints[frame] != joints || i.shapes[frame] != shapes);
+
+        let mut command = VkDispatchIndirectCommand();
+        command.x = if skinned { (i.place.nbVertices + self._groupSize - 1u32) / self._groupSize } else { 0u32 };
+        command.y = 1u32;
+        command.z = 1u32;
+        self._commands:.setFrameData(i.place.command, 0us, command);
+
+        if skinned {
+            i.joints[frame] = joints;
+            i.shapes[frame] = shapes;
+        }
+    }
+
+    /**
+     * Record the skinning of the instances for a frame, one dispatch per instance, all of them skinned by this frame, whose
+     * vertices may be in a new buffer
      * @assume: the skin shader is bound, the frame is not in flight (its descriptor set is written)
      * @params:
      *    - frame: the frame being recorded
@@ -488,6 +571,7 @@ pub class GroupSkinning {
 
         let groupSize = skin.getGroupSizes()[0];
         if groupSize == 0u32 { return; }
+        self._groupSize = groupSize;
 
         if let Ok(target) = self._vertices.getBuffer(frame) {
             self._set:.setBuffer(UniformNames::REST, rest, frame);
@@ -499,7 +583,10 @@ pub class GroupSkinning {
             self._set:.setBuffer(UniformNames::SHAPE_WEIGHTS, self._shapes.getBuffer(), frame);
             self._set.select(frame, cmd);
 
-            for _, i in self._instances {
+            let commands = self._commands.getBuffer().getVulkanBuffer(frame);
+            for _, dmut run in alias self._instances {
+                let i = run.place;
+                self:.writeCommand(alias run, frame, true);
                 skin:.setPush(
                     cmd,
                     UniformNames::SKIN,
@@ -518,7 +605,11 @@ pub class GroupSkinning {
                         firstShapes-> i.firstShapes,
                     ),
                 );
-                vkCmdDispatch(cmd, (i.nbVertices + groupSize - 1u32) / groupSize, 1u32, 1u32);
+                vkCmdDispatchIndirect(
+                    cmd,
+                    commands,
+                    cast!u64(i.command) * cast!u64(VkDispatchIndirectCommand::size),
+                );
             }
         }
     }
@@ -544,6 +635,7 @@ pub class GroupSkinning {
         window:.retire(alias self._ranges);
         window:.retire(alias self._moves);
         window:.retire(alias self._shapes);
+        window:.retire(alias self._commands);
         window:.retire(alias self._set);
     }
 }
