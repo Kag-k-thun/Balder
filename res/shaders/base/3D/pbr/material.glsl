@@ -34,6 +34,15 @@ struct Material {
     float opacity;
     uint blend;
     float softness;
+
+    // How much of the light reaching the other side of the surface goes through it, 0 for none, and the colour it takes, that
+    // of the surface multiplying it
+    float translucency;
+
+    // The index of its map, past those above, the vector after it leaving this place
+    uint translucencyImage;
+    vec3 translucencyColor;
+    float pad1;
 };
 
 // The materials of the scene, by the index the material word of an object holds

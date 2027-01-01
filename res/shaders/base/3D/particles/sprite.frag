@@ -58,8 +58,10 @@ vec3 shaded (vec3 color) {
     s.diffuse = color;
     s.F0 = vec3 (0.0);
     s.roughness = 1.0;
+    s.through = 0u;
 
-    vec3 lit = shadeIndirect (s, 1.0) + shadeDirections (s, position);
+    hold (s);
+    vec3 lit = shadeDirections (s, position, shadeIndirect (s, 1.0));
     for (uint i = 0u; i < pointLights.nbLights; i++) lit += shadePoint (s, position, i);
     for (uint i = 0u; i < spotLights.nbLights; i++) lit += shadeSpot (s, position, i);
     return lit;

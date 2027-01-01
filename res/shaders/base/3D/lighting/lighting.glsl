@@ -23,6 +23,14 @@ struct LitSurface {
     vec3 F0;
 
     float roughness;
+
+    // The share of the light reaching the other side of a thin surface that goes through it, by colour and packed (see packColor), 0
+    // for the others; the diffuse colour is what it leaves
+    uint through;
+
+    // The diffuse colour and F0 packed, what the lights read of them (see hold)
+    uint heldDiffuse;
+    uint heldF0;
 };
 
 // A direction light, shining along its direction from infinitely far (DirectionLightContent)
@@ -266,6 +274,40 @@ vec3 dimmed (vec3 color) {
 const float PI = 3.14159265359;
 
 /**
+ * @returns: true iif some light goes through a surface, the others paying nothing for it
+ */
+bool isThin (LitSurface s) {
+    return s.through != 0u;
+}
+
+/**
+ * @returns: a colour from 0 to 1 in one register: the square root of its parts, 11 bits for the red and the green and 10 for the blue,
+ * finer than the images of the g-buffer
+ */
+uint packColor (vec3 color) {
+    uvec3 steps = uvec3 (sqrt (clamp (color, 0.0, 1.0)) * vec3 (2047.0, 2047.0, 1023.0) + 0.5);
+    return steps.x | (steps.y << 11) | (steps.z << 22);
+}
+
+/**
+ * @returns: the colour packColor packed
+ */
+vec3 unpackColor (uint held) {
+    vec3 root = vec3 (held & 2047u, (held >> 11) & 2047u, held >> 22) / vec3 (2047.0, 2047.0, 1023.0);
+    return root * root;
+}
+
+/**
+ * Pack the colours of a surface for the lights, called once it is described and lit by its surroundings, before the lights
+ * @info: the loops over the lights keep a whole surface beside what they compute, and the GPUs of Intel only run the composition 32
+ * pixels at a time, the fastest, when it all fits in their registers: INTEL_DEBUG=cs tells the width (SIMD32) of each shader
+ */
+void hold (inout LitSurface s) {
+    s.heldDiffuse = packColor (s.diffuse);
+    s.heldF0 = packColor (s.F0);
+}
+
+/**
  * @returns: the light a point reflects toward the eye, lit from a direction, the same BRDF for every type of light: a
  * GGX distribution of the microfacets, the height-correlated Smith visibility, the Fresnel of Schlick and a Lambert
  * diffuse
@@ -299,12 +341,62 @@ vec3 shade (LitSurface s, vec3 L, vec3 radiance) {
     float smithL = NdotV * sqrt (NdotL * NdotL * (1.0 - a2) + a2);
     float visibility = 0.5 / (smithV + smithL);
 
-    vec3 F = s.F0 + (1.0 - s.F0) * pow (1.0 - VdotH, 5.0);
+    // a sheet does not shine as the eye faces the light: it is its other side which is seen, whatever its normal tells
+    vec3 F0 = unpackColor (s.heldF0);
+    vec3 F = F0 + (isThin (s) ? vec3 (0.0) : 1.0 - F0) * pow (1.0 - VdotH, 5.0);
 
-    vec3 diffuse = (1.0 - F) * s.diffuse / PI;
+    vec3 diffuse = (1.0 - F) * unpackColor (s.heldDiffuse) / PI;
     vec3 specular = D * visibility * F;
 
     return PI * (diffuse + specular) * radiance * NdotL;
+}
+
+/**
+ * Let a share of the light a surface scatters go through it rather than back
+ * @params:
+ *    - share: the share, 0 for a surface no light goes through
+ *    - color: the colour this light takes, multiplying the one of the surface
+ */
+void letThrough (inout LitSurface s, float share, vec3 color) {
+    share = clamp (share, 0.0, 1.0);
+    s.through = packColor (s.diffuse * color * share);
+    s.diffuse *= 1.0 - share;
+}
+
+// How far around the edge of a thin surface the light behind it lights the side seen, as a cosine: the light spreads in it
+const float WRAP = 0.5;
+
+// What makes a thin surface brighter as the eye faces the light: the share of the light going through it that keeps its
+// direction, and the least of it that lights the side seen then
+const float STRAIGHT = 0.5;
+const float LEAST_FACED = 0.5;
+
+/**
+ * @returns: how much of a light goes through a thin surface toward the eye, 0 for none: a wrapped diffuse of its other side, stronger
+ * as the eye faces the light (as the two-sided foliage of Unreal Engine 4)
+ * @info: a sheet between the eye and the light shows the side the light does not reach, whatever its normal tells: the grass has
+ * the one of its ground
+ * @info: the wrap sums over the directions of the light to what the diffuse of a lit side does, and the lobe to 1 over those of the
+ * eye, weighed by their cosine
+ */
+float goneThrough (LitSurface s, vec3 L) {
+    float faced = max (-dot (s.V, L), 0.0);
+    faced *= faced;
+    faced *= faced;
+
+    float wrapped = max (max (WRAP - dot (s.N, L), 0.0) / ((1.0 + WRAP) * (1.0 + WRAP)), LEAST_FACED * faced);
+    return wrapped * (1.0 - STRAIGHT + STRAIGHT * 3.0 * faced);
+}
+
+// Under it what goes through is not seen, and its shadow not read
+const float LEAST_THROUGH = 0.01;
+
+/**
+ * @returns: the direction the point looked up in a shadow map is moved in, for the light going through a thin surface: off the side
+ * the light reaches, toward the light, or the surface would shade what goes through it
+ */
+vec3 offReached (LitSurface s, vec3 L) {
+    return normalize ((dot (s.N, L) < 0.0 ? -s.N : s.N) + L);
 }
 
 /**
@@ -323,7 +415,7 @@ vec3 shadeAmbient (LitSurface s) {
     float a004 = min (r.x * r.x, exp2 (-9.28 * NdotV)) * r.x + r.y;
     vec2 scaleBias = vec2 (-1.04, 1.04) * a004 + r.zw;
 
-    return (s.diffuse + s.F0 * scaleBias.x + scaleBias.y) * ambient.color;
+    return (s.diffuse + unpackColor (s.through) + s.F0 * scaleBias.x + scaleBias.y) * ambient.color;
 }
 
 /**
@@ -344,7 +436,9 @@ vec3 shadeEnvironment (LitSurface s, float occlusion) {
     vec2 scaleBias = textureLod (brdfLut, vec2 (NdotV, s.roughness), 0.0).rg;
     vec3 reflectance = s.F0 * scaleBias.x + scaleBias.y;
 
-    vec3 diffuse = textureLod (irradianceMap, s.N, 0.0).rgb * s.diffuse * (1.0 - reflectance);
+    vec3 diffuse = textureLod (irradianceMap, s.N, 0.0).rgb * s.diffuse;
+    if (isThin (s)) diffuse += textureLod (irradianceMap, -s.N, 0.0).rgb * unpackColor (s.through);
+    diffuse *= 1.0 - reflectance;
     vec3 specular = textureLod (prefilteredMap, R, s.roughness * ambient.levels).rgb * reflectance;
 
     float a = s.roughness * s.roughness;
@@ -426,17 +520,15 @@ vec4 softTaps (vec2 uv, vec2 size, out vec4 at) {
  * shadows (percentage closer filtering)
  * @params:
  *    - world: the point, in world space
- *    - normal: the normal of the surface at the point
+ *    - normal: the unit normal of the surface at the point, or the direction offReached gives
  */
 float shadowFactor (vec3 world, vec3 normal) {
-    vec3 n = normalize (normal);
-
     // a cascade covers a quarter of the atlas, the lookups of a point reading the texels around it, inside its tile
     float texel = 2.0 / float (textureSize (shadowMap, 0).x);
     float margin = texel * 1.5;
 
     for (uint c = 0 ; c < shadow.count ; c++) {
-        vec3 p = world + n * shadow.cascades [c].info.x * shadow.normalOffset;
+        vec3 p = world + normal * shadow.cascades [c].info.x * shadow.normalOffset;
         vec4 clip = shadow.cascades [c].viewProj * vec4 (p, 1.0);
         vec2 uv = clip.xy * 0.5 + 0.5;
         if (any (lessThan (uv, vec2 (margin))) || any (greaterThan (uv, vec2 (1.0 - margin))) || clip.z > 1.0) {
@@ -483,7 +575,7 @@ uint cubeFace (vec3 d) {
  * @params:
  *    - index: the index of the shadow of the light
  *    - world: the point, in world space
- *    - normal: the normal of the surface at the point
+ *    - normal: as shadowFactor
  *    - lightPosition: the position of the light, in world space
  */
 float localShadowFactor (uint index, vec3 world, vec3 normal, vec3 lightPosition) {
@@ -502,7 +594,7 @@ float localShadowFactor (uint index, vec3 world, vec3 normal, vec3 lightPosition
     }
 
     float texel = view.info.x * depth;
-    vec3 p = world + normalize (normal) * (texel * shadow.normalOffset) - normalize (fromLight) * (texel * shadow.bias);
+    vec3 p = world + normal * (texel * shadow.normalOffset) - normalize (fromLight) * (texel * shadow.bias);
 
     vec4 clip = view.viewProj * vec4 (p, 1.0);
     vec3 ndc = clip.xyz / clip.w;
@@ -543,22 +635,27 @@ vec3 shadeIndirect (LitSurface s, float occlusion) {
 }
 
 /**
- * @returns: the light a point reflects toward the eye, lit by the direction lights
+ * @returns: a colour and the light a point reflects toward the eye, lit by the direction lights: one sum, held in the registers once
  * @params:
- *    - s: the surface at the point
+ *    - s: the surface at the point, held (see hold)
  *    - position: the point, in world space
+ *    - color: the colour the light is added to
  */
-vec3 shadeDirections (LitSurface s, vec3 position) {
-    vec3 color = vec3 (0.0);
+vec3 shadeDirections (LitSurface s, vec3 position, vec3 color) {
     for (uint i = 0 ; i < directionLights.nbLights ; i++) {
         DirectionLight light = directionLights.lights [i];
+
+        vec3 L = -light.direction;
+        if (dot (s.N, L) <= 0.0) {
+            continue;
+        }
 
         float lit = 1.0;
         if (shadow.count != 0 && i == shadow.light) {
             lit = shadowFactor (position, s.N);
         }
 
-        color += shade (s, -light.direction, light.color * light.intensity * lit);
+        color += shade (s, L, light.color * light.intensity * lit);
     }
 
     return color;
@@ -616,4 +713,78 @@ vec3 shadeSpot (LitSurface s, vec3 position, uint i) {
     }
 
     return shade (s, L, light.color * light.intensity * share);
+}
+
+/*!
+ * The light going through the thin surfaces, apart from what the lights make a point reflect: these loops follow the others, which
+ * hold all a graphics card runs 32 pixels at a time with, and only the thin surfaces pay for them
+ */
+
+/**
+ * @returns: the light of the directional lights going through a thin surface
+ * @params: as shadeDirections
+ */
+vec3 throughDirections (LitSurface s, vec3 position) {
+    vec3 color = vec3 (0.0);
+    for (uint i = 0 ; i < directionLights.nbLights ; i++) {
+        DirectionLight light = directionLights.lights [i];
+
+        vec3 L = -light.direction;
+        float share = goneThrough (s, L);
+        if (share < LEAST_THROUGH) {
+            continue;
+        }
+
+        if (shadow.count != 0 && i == shadow.light) {
+            share *= shadowFactor (position, offReached (s, L));
+        }
+
+        color += light.color * (light.intensity * share);
+    }
+
+    return color * unpackColor (s.through);
+}
+
+/**
+ * @returns: the light of a point light going through a thin surface
+ * @params: as shadePoint
+ */
+vec3 throughPoint (LitSurface s, vec3 position, uint i) {
+    PointLight light = pointLights.lights [i];
+
+    vec3 toLight = light.position - position;
+    float d = length (toLight);
+    vec3 L = toLight / max (d, 1e-4);
+    float share = d >= light.range ? 0.0 : goneThrough (s, L);
+    if (share < LEAST_THROUGH) {
+        return vec3 (0.0);
+    }
+
+    if (light.shadow != NO_SHADOW) {
+        share *= localShadowFactor (light.shadow, position, offReached (s, L), light.position);
+    }
+
+    return unpackColor (s.through) * light.color * (light.intensity * attenuation (d, light.range) * share);
+}
+
+/**
+ * @returns: the light of a spot light going through a thin surface
+ * @params: as shadeSpot
+ */
+vec3 throughSpot (LitSurface s, vec3 position, uint i) {
+    SpotLight light = spotLights.lights [i];
+
+    vec3 toLight = light.position - position;
+    float d = length (toLight);
+    vec3 L = toLight / max (d, 1e-4);
+    float share = d >= light.range ? 0.0 : goneThrough (s, L) * cone (light, L);
+    if (share < LEAST_THROUGH) {
+        return vec3 (0.0);
+    }
+
+    if (light.shadow != NO_SHADOW) {
+        share *= localShadowFactor (light.shadow, position, offReached (s, L), light.position);
+    }
+
+    return unpackColor (s.through) * light.color * (light.intensity * attenuation (d, light.range) * share);
 }
