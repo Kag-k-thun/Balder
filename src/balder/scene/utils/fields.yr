@@ -126,7 +126,7 @@ pub class FieldScene {
     pub fn register(
         mut self,
         owner: usize,
-        mesh: &MeshAsset,
+        dmut mesh: &MeshAsset,
         chunks: &PlaceChunks,
         look: InstanceLook,
         dmut images: &ImageTable,
@@ -151,8 +151,15 @@ pub class FieldScene {
 
         // the materials of a mesh drawn already stay those it was drawn with
         let mut isThin = FieldScene::isThin(mesh);
-        if let Ok(old) = self._fields[owner] && old.mesh is mesh { isThin = old.isThin; }
-        let dmut drawer = self:.loadShader(alias window, look, isThin);
+        let mut isCut  = FieldScene::isTessellated(mesh);
+        if let Ok(old) = self._fields[owner] && old.mesh is mesh {
+            isThin = old.isThin;
+            isCut = old.isTessellated;
+        }
+
+        isCut = isCut && window:.getVulkanDevice().isTessellation();
+        let name        = FieldScene::shaderOf(look, isThin, isCut);
+        let dmut drawer = self:.loadShader(alias window, name, FieldScene::configOf(look, isThin, isCut));
 
         // the same mesh at other places: its geometry and the images of its materials stay
         let dmut parts: [&FieldPart] = [];
@@ -161,7 +168,7 @@ pub class FieldScene {
         }
 
         self:.release(owner, alias materials);
-        if parts.len == 0us { parts = alias self:.partsOf(alias window, mesh, alias images, alias materials); }
+        if parts.len == 0us { parts = alias self:.partsOf(alias window, alias mesh, alias images, alias materials); }
         if parts.len == 0us { throw copy BalderError("The mesh of the instances has no triangle"); }
 
         let dmut finder = self:.loadFinder(alias window);
@@ -171,6 +178,7 @@ pub class FieldScene {
             alias window,
             alias finder,
             alias shader,
+            name,
             chunks,
             look,
             mesh,
@@ -423,16 +431,17 @@ pub class FieldScene {
     }
 
     /**
-     * @returns: the shader drawing the instances, loaded the first time (see FieldScene::shaderOf)
+     * @params:
+     *    - name: its name (see FieldScene::shaderOf)
+     *    - cfg: its configuration (see FieldScene::configOf)
+     * @returns: the shader drawing the instances, loaded the first time
      * */
-    fn loadShader(mut self, dmut window: &Window, look: InstanceLook, isThin: bool)-> dmut &FieldShader
+    fn loadShader(mut self, dmut window: &Window, name: [c8], cfg: &RasterShaderConfig)-> dmut &FieldShader
         throws BalderError
     {
-        let name = FieldScene::shaderOf(look, isThin);
         if let Ok(dmut s) = alias self._shaders[name] { return alias s; }
 
         if let Ok(pass) = self._deferred {
-            let cfg = FieldScene::configOf(look, isThin);
             let dmut shader = window:.loadResource!{&RasterShader} (
                 cfg.name,
                 cfg,
@@ -457,7 +466,7 @@ pub class FieldScene {
     fn partsOf(
         mut self,
         dmut window: &Window,
-        mesh: &MeshAsset,
+        dmut mesh: &MeshAsset,
         dmut images: &ImageTable,
         dmut materials: &MaterialArray,
     )-> dmut [&FieldPart]
@@ -473,14 +482,18 @@ pub class FieldScene {
 
         let dmut parts: [&FieldPart] = [];
         if let Ok(dmut pool) = alias self._geometry {
-            for s in mesh.subMeshes if s.geometry.lods.levels.len != 0us {
-                let (vertices, indices) = s.geometry.compact(cfg);
+            for dmut s in alias mesh.subMeshes if s.geometry.lods.levels.len != 0us {
+                let geometry = if s.material.config.isTessellated { alias s.geometry:.relief() } else {
+                    alias s.geometry
+                };
+
+                let (vertices, indices) = geometry.compact(cfg);
                 let maps                = if s.textured { s.material.maps } else { MaterialMaps() };
                 let dmut material       = copy MetallicRoughnessMaterial(maps, s.material.config);
                 material:.attach(alias window, (alias images)?);
                 let id         = materials:.register(material.config, maps-> material.mapIndices);
                 let dmut range = pool:.alloc(vertices, indices);
-                parts ~= [copy FieldPart(alias material, id, alias range, s.geometry.lods.levels)];
+                parts ~= [copy FieldPart(alias material, id, alias range, geometry.lods.levels)];
             }
         }
 
@@ -528,23 +541,38 @@ pub mod FieldScene {
 
     /**
      * @returns: the name of the shader drawing a field: the one leaving holes out, drawing both sides of the triangles, the one
-     * drawing both sides for a mesh letting light through, or the one of the others
+     * drawing both sides for a mesh letting light through, or the one of the others, tessellated when a part of the mesh is; a mesh with
+     * holes never is
      * */
-    pub fn shaderOf(look: InstanceLook, isThin: bool)-> [c8] {
+    pub fn shaderOf(look: InstanceLook, isThin: bool, isTessellated: bool)-> [c8] {
         if look.cutout > 0.0f { return DefaultShaders::INSTANCES_CUT_3D; }
-        if isThin { DefaultShaders::INSTANCES_3D ~ BOTH_SIDES_SUFFIX } else { DefaultShaders::INSTANCES_3D }
+        let name = if isTessellated {
+            DefaultShaders::INSTANCES_3D ~ TESSEL_SUFFIX
+        } else {
+            DefaultShaders::INSTANCES_3D
+        };
+        if isThin { name ~ BOTH_SIDES_SUFFIX } else { name }
     }
 
     /**
      * @returns: the configuration of the shader drawing a field (see shaderOf)
      * @throws: BalderError when it cannot be read
      * */
-    pub fn configOf(look: InstanceLook, isThin: bool)-> &RasterShaderConfig
+    pub fn configOf(look: InstanceLook, isThin: bool, isTessellated: bool)-> &RasterShaderConfig
         throws BalderError
     {
         if look.cutout > 0.0f { return loadRasterShaderConfig(DefaultShaders::INSTANCES_CUT_3D); }
         let whole = loadRasterShaderConfig(DefaultShaders::INSTANCES_3D);
-        if isThin { whole.bothSides } else { whole }
+        let drawn = if isTessellated { whole .tessel ?? whole } else { whole };
+        if isThin { drawn.bothSides } else { drawn }
+    }
+
+    /**
+     * @returns: true iif the material of a part of a mesh asks for its triangles to be cut
+     * */
+    pub fn isTessellated(mesh: &MeshAsset)-> bool {
+        for s in mesh.subMeshes if s.material.config.isTessellated { return true; }
+        false
     }
 
     /**
