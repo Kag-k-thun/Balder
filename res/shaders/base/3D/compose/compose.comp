@@ -134,6 +134,12 @@ layout(std430, binding = 8) readonly buffer Materials {
 // behind them they hide, read when ambient.blended is not 0 (another image stands in for it otherwise)
 layout (binding = 23) uniform sampler2D forwardTex;
 
+// The light the global illumination gathered, half the size of the output, read when ambient.illuminated is not 0: what a white surface
+// reflects, the depth it is at in alpha, then the light coming along the reflection of the eye, and in alpha the share of the
+// environment seen there, added to it
+layout (binding = 24) uniform sampler2D gatheredDiffuse;
+layout (binding = 25) uniform sampler2D gatheredSpecular;
+
 // The outline drawn around the pixels of the outlined objects, those of the objects selected in the scene
 layout (binding = 22) uniform Outline {
     // The light of the outline, exposed and tone mapped with the scene
@@ -316,6 +322,72 @@ float occlusionAt (ivec2 texel, ivec2 size, float z) {
     }
 
     return total > 1e-4 ? sum / total : closest;
+}
+
+// How far from flat the depths of four texels are for their light to be read as one, and the difference of depth from which a texel is
+// of another surface, in shares of the depth
+const float FLAT = 0.01;
+const float APART = 0.02;
+
+/**
+ * Read the light gathered at half the size of the image at a pixel, from the texels around it on the same surface
+ * @params:
+ *    - texel: the pixel
+ *    - z: its depth in the view
+ */
+void readGathered (ivec2 texel, float z, out vec3 diffuse, out vec4 specular) {
+    // the pixel a texel of half the size was gathered at: the first of its four, or another one at each frame, their middle then
+    ivec2 size = textureSize (gatheredDiffuse, 0);
+    vec2 place = (vec2 (texel) - (ambient.illuminated == 2u ? 0.5 : 0.0)) * 0.5;
+    vec2 base = floor (place), f = place - base;
+
+    // the inverse of the depth is linear on a plane, whatever its normal map says
+    vec4 depths = textureGather (gatheredDiffuse, (base + 1.0) / vec2 (size), 3);
+    vec4 share = vec4 ((1.0 - f.x) * f.y, f.x * f.y, f.x * (1.0 - f.y), (1.0 - f.x) * (1.0 - f.y));
+    vec4 nearness = z / max (depths, vec4 (1e-6));
+    bool isFlat = abs (dot (nearness, share) - 1.0) < FLAT && abs (nearness.x + nearness.z - nearness.y - nearness.w) < FLAT;
+    if (isFlat) {
+        vec2 uv = (place + 0.5) / vec2 (size);
+        diffuse = textureLod (gatheredDiffuse, uv, 0.0).rgb;
+        specular = textureLod (gatheredSpecular, uv, 0.0);
+        return;
+    }
+
+    vec4 w = (share + 1e-3) * step (1e-6, depths) / (1.0 + pow (abs (depths - z) / (APART * z), vec4 (4.0)));
+    w /= max (w.x + w.y + w.z + w.w, 1e-9);
+
+    // in the order of textureGather
+    diffuse = vec3 (0.0);
+    specular = vec4 (0.0);
+    for (int i = 0; i < 4; i++) {
+        ivec2 t = clamp (ivec2 (base) + ivec2 (i == 1 || i == 2, i < 2), ivec2 (0), size - 1);
+        diffuse += texelFetch (gatheredDiffuse, t, 0).rgb * w [i];
+        specular += texelFetch (gatheredSpecular, t, 0) * w [i];
+    }
+}
+
+/**
+ * @returns: the light a point reflects toward the eye under the light the global illumination gathered
+ * @params:
+ *    - s: the surface at the point
+ *    - texel: the pixel
+ *    - z: its depth in the view
+ *    - occlusion: the share of this light reaching the point
+ */
+vec3 shadeGathered (LitSurface s, ivec2 texel, float z, float occlusion) {
+    vec3 gathered;
+    vec4 reflected;
+    readGathered (texel, z, gathered, reflected);
+
+    float NdotV = max (dot (s.N, s.V), 1e-4);
+    vec2 scaleBias = textureLod (brdfLut, vec2 (NdotV, s.roughness), 0.0).rg;
+    vec3 reflectance = s.F0 * scaleBias.x + scaleBias.y;
+
+    vec3 far = ambient.color;
+    if (ambient.lit != 0u) far = textureLod (prefilteredMap, reflect (-s.V, s.N), s.roughness * ambient.levels).rgb * ambient.intensity;
+
+    vec3 diffuse = gathered * (s.diffuse + unpackColor (s.through)) * (1.0 - reflectance);
+    return (diffuse + (far * reflected.a + reflected.rgb) * reflectance) * occlusion;
 }
 
 /*!
@@ -557,7 +629,9 @@ void main () {
 
             // the occlusion baked in the maps and the occlusion of the screen shade the ambient light only, the lights
             // being direct
-            vec3 color = shadeIndirect (s, occlusion) + texelFetch (emissive, texelCoord, 0).rgb * mat.emissive * mat.emissiveStrength;
+            vec3 indirect = ambient.illuminated != 0u ? shadeGathered (s, texelCoord, abs (viewDepth (z)), occlusion)
+                                                      : shadeIndirect (s, occlusion);
+            vec3 color = indirect + texelFetch (emissive, texelCoord, 0).rgb * mat.emissive * mat.emissiveStrength;
 
             hold (s);
             color = shadeDirections (s, position, color);
