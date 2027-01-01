@@ -62,6 +62,10 @@ occlusion and its post-process chain; read it before touching a pass. In short:
   (`lighting/lighting.glsl`); the composition lays them over the g-buffer lit, and the post chain follows.
   CPU culling (`VisibilityScene`, a BVH of the world boxes) is the fallback and the reference of
   the GPU one, and culls the shadow casters.
+- **Global illumination.** `Scene.globalIllumination` (`IlluminationMode`): `GlobalIllumination` (`scene/utils/illumination`) draws the casters staying
+  still in a clipmap of voxels (the `[voxel]` passes of a raster shader, `ShadowMap::VOXELS`), lights them and traces a grid of probes among them;
+  `PROBES` gathers those (fast), `SCREEN` probes of the screen (fine). The composition reads the result in place of the ambient light. See *The global
+  illumination* in `doc/render-graph.md`.
 - **Particles.** `ParticleSystem3D` plays a `ParticleEffect`; `ParticleRun` counts the births on the CPU, `ParticleScene`
   (`scene/utils/particles.yr`) moves the particles in a compute pass after the late g-buffer (`particles/simulate.comp`, the `Params` of
   `particles.glsl` mirrored by `ParticleParams`), draws their images in the forward pass, sorted with the blended materials, and their

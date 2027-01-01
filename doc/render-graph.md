@@ -78,6 +78,7 @@ declared `acrossSubpasses`, for a device submitting them all to one queue. `--gr
 | `SAMPLED_FRAGMENT` | raster | fragment shader | shader read only / depth read only |
 | `SAMPLED_COMPUTE` | compute | compute shader | shader read only / depth read only |
 | `STORAGE_READ`, `STORAGE_WRITE`, `STORAGE_READ_WRITE` | compute | compute shader | general |
+| `FRAGMENT_WRITE` | raster | fragment shader | buffers only (the voxels the triangles cross) |
 | `INDIRECT` | raster | draw indirect | buffers only |
 | `VERTEX_READ` | raster | vertex shader | buffers only |
 | `VERTEX_INPUT` | raster | vertex input | buffers only (vertices a compute pass wrote) |
@@ -597,6 +598,53 @@ lights are direct, not occluded. The images are `R16G16_SFLOAT` storage images, 
 disabled without it. Disabled, its passes are left out of the graph, its subpass is not submitted and the composition
 does not read it (an optional use). At 1920 × 1080 on an Intel Lunar Lake iGPU, the subpass takes about 3.3 ms, the clock of the
 GPU depending on the power given to it.
+
+## The global illumination
+
+`Scene.globalIllumination` lights the surfaces by the light they reflect on each other, by those which emit it and by the sky they see, in
+place of the ambient light: a red wall tints the floor, a cellar is dark, a fire behind a corner glows on the wall. Nothing is
+precomputed. There are two ways (`IlluminationMode`, `./bounce` shows both, `1`, `2` and `3` going from one to the next):
+
+| Mode | How the light is gathered | What it gives |
+|---|---|---|
+| `PROBES` | the 4 probes of the world around each pixel, 8 where walls hide them | the fast one: no noise, a cost which hardly depends on the scene; the reflections are those of the sky, as far as it is seen, and a blurry light |
+| `SCREEN` | probes on the surfaces the camera sees, as Lumen does | the fine one: the light of small things, the contacts, the reflections of smooth surfaces |
+
+`illuminationIntensity` scales the light bounced, `illuminationVoxel` is the side of the smallest voxels (0.125 by default). A wall thinner
+than a voxel may let some light through.
+
+Both share the same world (`GlobalIllumination`, `scene/utils/illumination`, the shaders in `base/3D/illumination`):
+
+- **The voxels.** Four cascades of 64 voxels on a side around the camera, each twice as large as the one before (`VoxelClipmap`), hold what
+  the casters *staying still* look like: a bit by voxel, its colour, the light it emits, and the sides it is seen from. They are drawn by
+  the triangles themselves (`VoxelScene`, the `[voxel.*]` passes of a raster shader, `PipelineKind::VOXELS`), from three sides, the
+  fragments storing in buffers, one cascade a frame at most: when the camera went 8 voxels away, or when a caster of it came, left
+  or stopped. What moves is lit, but neither hides nor reflects light, except on the screen in `SCREEN`. A shader without a voxel pass draws nothing there.
+- **Their light** (`light.comp`). A sixteenth of the bricks is lit again at each frame, and the whole cascade just drawn: the lights of the scene,
+  their shadows traced among the voxels, and the light of the probes, which makes the light bounce again and again.
+- **The probes** (`probes.comp`). 16 by 16 by 16 in each cascade, 512 traced by a frame, of 64 rays. A probe holds the light around it (two
+  bands of spherical harmonics, and the share of the sky), and the distances it sees, which tell whether it sees a point (DDGI): without them
+  the light would go through the walls. Those seeing the back of the surfaces are inside a solid, and dropped. A distance which changes a lot
+  is taken at once, a wall just loaded letting the light through otherwise.
+
+`PROBES` then gathers at half the size of the image (`gather.comp`). `SCREEN` has a probe each 16 pixels (`screen_trace.comp`), whose 64 rays
+follow the screen first, in the light of the frame before (`seen_light`), then the voxels, then the sky; they are smoothed with their
+neighbours, read by each pixel with a ray of its own for the reflection (`screen_gather.comp`), and blended with the frames before
+(`temporal.comp`). The composition upsamples the result itself (`readGathered`), as it does for the ambient occlusion, which still shades it:
+writing it at the size of the image first cost more than gathering it.
+
+| Resource | Written by | Read by |
+|---|---|---|
+| `voxel_bits`, `voxel_surfaces` (buffers, 128 KiB and 8 MiB) | the emptying of a cascade, then the triangles (`FRAGMENT_WRITE`) | the light of the voxels, every ray |
+| `voxel_lights` (24 MiB) | the light of the voxels | every ray |
+| `world_probes` (4.6 MiB) | the probes of the world | the light of the voxels, the gathering |
+| `screen_probes`, `smooth_probes` | the probes of the screen, their smoothing | the smoothing, the gathering of `SCREEN` |
+| `gathered_diffuse`, `gathered_specular` (half the size, the depth and the share of the sky in alpha) | the gathering, or the blend of the frames | the composition |
+
+These buffers go on from a frame to the next: the first pass waits for the frame before by a barrier of its own, both being submitted to the same queue.
+The frames are drawn one after the other while the light settles (`SETTLE_FRAMES`), then on request. It needs the stores of the fragment shaders, the
+conditional rendering and the extended formats of the storage images (`isIlluminationSupported`): without them the ambient light stays.
+The blended materials keep the ambient light, as do the particles.
 
 ## The lighting of the environment
 
