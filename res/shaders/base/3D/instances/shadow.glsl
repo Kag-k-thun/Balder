@@ -11,6 +11,26 @@ layout (set = 1, binding = 0) uniform Camera {
     mat4 viewProj;
 } camera;
 
+#ifdef BALDER_TESSEL
+layout (location = 1) in vec3 inNormals;
+layout (location = 2) in vec4 inTangents;
+layout (location = 3) in vec2 inUV;
+
+layout (push_constant) uniform Part {
+    // The material of the part of the mesh drawn
+    uint material;
+} part;
+
+// What the tessellation stages read (see tessel/control.glsl)
+layout (location = 0) out vec3 outAt;
+layout (location = 1) out vec2 outUV;
+layout (location = 2) out float outDensity;
+layout (location = 3) out vec3 outDirection;
+layout (location = 4) out vec3 outRest;
+layout (location = 5) flat out uint outMaterial;
+layout (location = 6) flat out uint outSeams;
+#endif
+
 #ifdef BALDER_CUT
 layout (location = 3) in vec2 inUV;
 layout (location = 0) out vec2 outUV;
@@ -18,7 +38,20 @@ layout (location = 0) out vec2 outUV;
 
 void main () {
     uint index = visible [gl_InstanceIndex] & PLACE_MASK;
-    gl_Position = camera.viewProj * vec4 (pointOf (index, inPosition, false), 1.0);
+    vec3 at = pointOf (index, inPosition, false);
+    gl_Position = camera.viewProj * vec4 (at, 1.0);
+
+#ifdef BALDER_TESSEL
+    Place p = placeAt (index, field.clock.x, false);
+    mat3 linear = mat3 (field.world);
+    outAt = at;
+    outUV = inUV;
+    outDensity = length (linear * turned (p.turn, inTangents.xyz)) * p.scale;
+    outDirection = normalize (transpose (inverse (linear)) * turned (p.turn, reliefDirection (inNormals, inTangents)));
+    outRest = restOf (index, inPosition, p.scale);
+    outMaterial = part.material;
+    outSeams = reliefSeams (inTangents);
+#endif
 
 #ifdef BALDER_CUT
     outUV = inUV;
