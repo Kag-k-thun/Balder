@@ -1,0 +1,338 @@
+in activity;
+
+use balder::math::_;
+use balder::core::{_, application::_};
+use balder::interface;
+use balder::interface::widget::layout::_;
+use balder::interface::widget::text::label;
+use balder::scene::{asset::_, asset::assets, asset::material_asset, asset::mesh_asset};
+use balder::scene::node::node3D::{_, camera, light, mesh_instance};
+use balder::scene::node::node3D::visual::material::{_, maps};
+use balder::scene::utils::illumination::mode;
+use balder::utils::log;
+
+use sdl3::{_, mouse};
+
+use std::{math, time};
+use std::algorithm::comparison;
+
+/**
+ * How the light is gathered at the start, the side of the smallest voxels, where the sun is (going by itself when negative), the angle
+ * the camera starts at, and false for a black sky, set by '--illumination', '--voxel', '--sun', '--yaw' and '--no-sky'
+ * */
+pub lazy dmut __MODE__  = copy [IlluminationMode::PROBES];
+pub lazy dmut __VOXEL__ = copy [0.125f];
+pub lazy dmut __SUN__   = copy [-1.0f];
+pub lazy dmut __YAW__   = copy [0.0f];
+pub lazy dmut __SKY__   = copy [true];
+
+/**
+ * Where the camera stands, in the room
+ * */
+def EYE = makeVec3(0.6f, 1.7f, 3.4f);
+
+/**
+ * A closed room of 8 metres, its left wall red and its right one green, the sun coming in by a window alone, a lamp glowing behind a
+ * partition, and a ball going through the light: what the surfaces reflect on each other lights all the rest
+ * @info: '1', '2' and '3' gather no light, gather it the fast way, or the fine one; 'S' stops the sun, 'L' switches the lamp, the right
+ * button turns the camera
+ * */
+pub class BounceActivity over Activity {
+
+    let dmut _scene: (&Scene)?           = none;
+    let dmut _cam: (&PerspectiveCamera)? = none;
+    let dmut _sun: (&Light)?             = none;
+    let dmut _lamp: (&MeshInstance3D)?   = none;
+    let dmut _ball: (&MeshInstance3D)?   = none;
+    let dmut _help: (&Label)?            = none;
+
+    // The direction the camera looks along, its yaw and its pitch in degrees
+    let mut _yaw: f32              = __YAW__[0];
+    let mut _pitch: f32            = -4.0f;
+    let mut _turning: bool         = false;
+    let mut _turnStart: (i32, i32) = (0, 0);
+
+    // The seconds the sun and the ball went on for, true while they do
+    let mut _time: f32   = 0.0f;
+    let mut _going: bool = __SUN__[0] < 0.0f;
+
+    pub self (uid: usize, dmut app: &Application, dmut window: &Window)
+        with super(uid, alias app, alias window)
+    {}
+
+    over onStart(mut self) {
+        self.input:.quit():.connect(self.box, &self:.onQuit);
+        self.input:.mouse(MouseInfo(SDL_BUTTON_RIGHT, KeyEvent::DOWN)):.connect(self.box, &self:.onTurnStart);
+        self.input:.mouse(MouseInfo(SDL_BUTTON_RIGHT, KeyEvent::RELEASE)):.connect(self.box, &self:.onTurnEnd);
+        self.input:.mouseMotion():.connect(self.box, &self:.onMouseMove);
+        self.input:.keyboard(KeyInfo(SDLK_1, KeyEvent::DOWN)):.connect(self.box, &self:.onOff);
+        self.input:.keyboard(KeyInfo(SDLK_2, KeyEvent::DOWN)):.connect(self.box, &self:.onProbes);
+        self.input:.keyboard(KeyInfo(SDLK_3, KeyEvent::DOWN)):.connect(self.box, &self:.onScreen);
+        self.input:.keyboard(KeyInfo(SDLK_S, KeyEvent::DOWN)):.connect(self.box, &self:.onStop);
+        self.input:.keyboard(KeyInfo(SDLK_L, KeyEvent::DOWN)):.connect(self.box, &self:.onLamp);
+
+        {
+            self.gui:.loadStyleFile("res:/config/bounce.style");
+            self.gui:.loadGUIFile("res:/config/bounce.gui");
+            if let Ok(dmut w: &Scene3DLayout) = self.gui:.find("scene") { self._scene = w:.getScene(); }
+            if let Ok(dmut l: &Label) = self.gui:.find("help") { self._help = (alias l)?; }
+
+            if let Ok(dmut s: &Scene) = alias self._scene {
+                if __SKY__[0] { s:.setEnvironment("res:/environments/kloofendal_48d_partly_cloudy_1k.hdr"); }
+                self:.createRoom(alias s);
+                self:.createFurniture(alias s);
+                self:.createSun(alias s);
+                self:.createCamera(alias s);
+                s.illuminationVoxel = __VOXEL__[0];
+                self:.gather(__MODE__[0]);
+            }
+        } catch {
+            err => {
+                log::error #("Bounce", "Failed to create the scene", err);
+            }
+        }
+    }
+
+    over onUpdate(mut self, delta: Duration) {
+        if !self._going { return; }
+
+        self._time += cast!f32(delta.allMicros) / 1_000_000.0f;
+        self.window:.lockFrame();
+        self:.followTime();
+        self.window:.unlockFrame();
+    }
+
+    pub fn onQuit(mut self) {
+        self.app:.close(alias self);
+    }
+
+    pub fn onTurnStart(mut self, x: i32, y: i32, _: MouseInfo) {
+        self._turning = true;
+        self._turnStart = (x, y);
+    }
+
+    pub fn onTurnEnd(mut self, _: i32, _: i32, _: MouseInfo) {
+        self._turning = false;
+    }
+
+    pub fn onMouseMove(mut self, x: i32, y: i32, _: f32, _: f32) {
+        if !self._turning { return; }
+
+        self._yaw -= cast!f32(x - self._turnStart._0) * 0.2f;
+        self._pitch = clamp(self._pitch - cast!f32(y - self._turnStart._1) * 0.2f, -85.0f, 85.0f);
+        self._turnStart = (x, y);
+        self:.look();
+    }
+
+    pub fn onOff(mut self, _: KeyInfo) {
+        self:.gather(IlluminationMode::OFF);
+    }
+
+    pub fn onProbes(mut self, _: KeyInfo) {
+        self:.gather(IlluminationMode::PROBES);
+    }
+
+    pub fn onScreen(mut self, _: KeyInfo) {
+        self:.gather(IlluminationMode::SCREEN);
+    }
+
+    pub fn onStop(mut self, _: KeyInfo) {
+        self._going = !self._going;
+    }
+
+    pub fn onLamp(mut self, _: KeyInfo) {
+        // the lamp goes under the ground and back
+        if let Ok(dmut l) = alias self._lamp {
+            l.position = makeVec3(l.position.x, if l.position.y > 0.0f { -5.0f } else { 0.6f }, l.position.z);
+        }
+    }
+
+    /**
+     * Gather the light another way, told over the scene
+     * */
+    fn gather(mut self, mode: IlluminationMode) {
+        if let Ok(dmut s) = alias self._scene { s.globalIllumination = mode; }
+
+        let name = match mode {
+            IlluminationMode::OFF    => { "none" }
+            IlluminationMode::PROBES => { "probes" }
+            IlluminationMode::SCREEN => { "screen" }
+        };
+        if let Ok(dmut l) = alias self._help {
+            l:.setText(f"light: ${name} | 1 none, 2 probes, 3 screen | S: the sun | L: the lamp | right button: look");
+        }
+    }
+
+    /**
+     * Place a mesh in a colour
+     * */
+    fn place(
+        mut self,
+        dmut s: &Scene,
+        name: [c8],
+        mesh: [c8],
+        color: vec3,
+        at: vec3,
+        size: vec3,
+        roughness: f32 = 0.9f,
+        metallic: f32 = 0.0f,
+        emissive: f32 = 0.0f,
+    )-> dmut &MeshInstance3D
+        throws BalderError
+    {
+        let mut c = MaterialConfig();
+        c.baseColor = color;
+        c.roughness = roughness;
+        c.metallic = metallic;
+        c.emissive = color;
+        c.emissiveStrength = emissive;
+
+        let m: &MaterialAsset = copy MaterialAsset(name, name, config-> c, maps-> MaterialMaps());
+        let dmut n = copy MeshInstance3D(
+            name,
+            alias s:.getRootNode(),
+            alias Assets::mesh(mesh),
+            materials-> copy [(m)?],
+        );
+        n.position = at;
+        n.scale = size;
+        alias n
+    }
+
+    /**
+     * The walls, thicker than the voxels, the window in the right one
+     * */
+    fn createRoom(mut self, dmut s: &Scene)
+        throws BalderError
+    {
+        let white = makeVec3(0.75f, 0.73f, 0.7f), red = makeVec3(0.7f, 0.06f, 0.04f);
+        let green = makeVec3(0.08f, 0.5f, 0.1f);
+        for w in [
+            ("floor", white, makeVec3(0.0f, -0.4f, 0.0f), makeVec3(8.8f, 0.4f, 8.8f)),
+            ("ceiling", white, makeVec3(0.0f, 4.0f, 0.0f), makeVec3(8.8f, 0.4f, 8.8f)),
+            ("back", white, makeVec3(0.0f, 0.0f, -4.2f), makeVec3(8.0f, 4.0f, 0.4f)),
+            ("front", white, makeVec3(0.0f, 0.0f, 4.2f), makeVec3(8.0f, 4.0f, 0.4f)),
+            ("left", red, makeVec3(-4.2f, 0.0f, 0.0f), makeVec3(0.4f, 4.0f, 8.8f)),
+            ("under the window", green, makeVec3(4.2f, 0.0f, 0.0f), makeVec3(0.4f, 1.0f, 8.8f)),
+            ("over the window", green, makeVec3(4.2f, 3.2f, 0.0f), makeVec3(0.4f, 0.8f, 8.8f)),
+            ("before the window", green, makeVec3(4.2f, 1.0f, 2.65f), makeVec3(0.4f, 2.2f, 3.5f)),
+            ("after the window", green, makeVec3(4.2f, 1.0f, -3.15f), makeVec3(0.4f, 2.2f, 2.5f)),
+            ("partition", white, makeVec3(-2.9f, 0.0f, -2.0f), makeVec3(2.2f, 2.8f, 0.4f)),
+        ] {
+            self:.place(alias s, w._0, MeshAsset::CUBE, w._1, w._2, w._3);
+        }
+
+        self:.place(
+            alias s,
+            "ground",
+            MeshAsset::PLANE,
+            makeVec3(0.25f, 0.3f, 0.15f),
+            makeVec3(0.0f, -0.4f, 0.0f),
+            makeVec3(80.0f, 1.0f, 80.0f),
+        );
+    }
+
+    fn createFurniture(mut self, dmut s: &Scene)
+        throws BalderError
+    {
+        let white = makeVec3(0.75f, 0.73f, 0.7f);
+        let dmut block = self:.place(
+            alias s,
+            "block",
+            MeshAsset::CUBE,
+            white,
+            makeVec3(1.6f, 0.0f, -2.2f),
+            makeVec3(1.1f, 2.1f, 1.1f),
+        );
+        block.rotation = makeVec3(0.0f, math::utils::radian(24.0f), 0.0f);
+
+        // a mirror on the floor, a monkey of brass and one of plaster
+        self:.place(
+            alias s,
+            "mirror",
+            MeshAsset::CUBE,
+            makeVec3(0.9f, 0.9f, 0.9f),
+            makeVec3(-0.2f, 0.0f, -1.6f),
+            makeVec3(1.6f, 0.06f, 1.6f),
+            roughness-> 0.08f,
+            metallic-> 1.0f,
+        );
+        self:.place(
+            alias s,
+            "brass",
+            "res:/models/suzanne/Suzanne.gltf",
+            makeVec3(0.9f, 0.65f, 0.3f),
+            makeVec3(-0.2f, 0.06f, -1.6f),
+            makeVec3(1.0f, 1.0f, 1.0f),
+            roughness-> 0.3f,
+            metallic-> 1.0f,
+        );
+        self:.place(
+            alias s,
+            "plaster",
+            "res:/models/suzanne/Suzanne.gltf",
+            white,
+            makeVec3(-2.4f, 0.0f, 0.4f),
+            makeVec3(1.0f, 1.0f, 1.0f),
+        );
+        self._ball = (alias self:.place(
+            alias s,
+            "ball",
+            MeshAsset::SPHERE,
+            makeVec3(0.1f, 0.25f, 0.8f),
+            makeVec3(0.0f, 0.3f, 1.0f),
+            makeVec3(0.4f, 0.4f, 0.4f),
+        ))?;
+        self._lamp = (alias self:.place(
+            alias s,
+            "lamp",
+            MeshAsset::CUBE,
+            makeVec3(1.0f, 0.55f, 0.2f),
+            makeVec3(-3.2f, 0.6f, -3.6f),
+            makeVec3(0.5f, 1.4f, 0.5f),
+            emissive-> 6.0f,
+        ))?;
+    }
+
+    fn createSun(mut self, dmut s: &Scene) {
+        let dmut sun = copy Light("sun", s:.getRootNode(), castShadow-> true);
+        sun.intensity = 9.0f;
+        sun.color = makeVec3(1.0f, 0.92f, 0.78f);
+        self._sun = (alias sun)?;
+        self:.followTime();
+    }
+
+    fn createCamera(mut self, dmut s: &Scene) {
+        let dmut cam = copy PerspectiveCamera("cam", s:.getRootNode());
+        cam.fov = 62.0f;
+        cam.near = 0.05f;
+        cam.far = 200.0f;
+        cam.position = EYE;
+        self._cam = (alias cam)?;
+        self:.look();
+    }
+
+    /**
+     * Turn the camera along the yaw and the pitch
+     * */
+    fn look(mut self) {
+        if let Ok(dmut cam) = alias self._cam {
+            let pitch = math::utils::radian(self._pitch), yaw = math::utils::radian(self._yaw);
+            cam.target = EYE + makeVec3(-cos(pitch) * sin(yaw), sin(pitch), -cos(pitch) * cos(yaw));
+        }
+    }
+
+    /**
+     * Place the sun, going back and forth in front of the window, and the ball
+     * */
+    fn followTime(mut self) {
+        let share = if __SUN__[0] >= 0.0f { __SUN__[0] } else { 0.5f - 0.5f * cos(self._time * 0.25f) };
+        if let Ok(dmut sun) = alias self._sun {
+            sun.direction = makeVec3(-0.8f, -0.35f - 0.5f * share, 0.25f - 0.6f * share);
+        }
+
+        if let Ok(dmut ball) = alias self._ball {
+            ball.position = makeVec3(1.0f + sin(self._time * 0.7f) * 1.6f, 0.3f + 0.2f * sin(self._time * 2.0f), 1.0f);
+        }
+    }
+}
