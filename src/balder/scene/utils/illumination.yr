@@ -1,0 +1,840 @@
+in illumination;
+
+pub mod ::clipmap;
+pub mod ::mode;
+pub mod ::pass;
+pub mod ::sources;
+pub mod ::step;
+pub mod ::voxel_scene;
+
+use balder::utils;
+use balder::core::{_, application::window, memory::buffer};
+use balder::core::config::shader::_;
+use balder::core::driver::{device, graph, subpass};
+use balder::core::shader::{buffers::ubo, desc_set};
+use balder::math::vector;
+use balder::scene::node::node3D::camera;
+use balder::scene::utils::illumination::_;
+
+use ::vulkan::core;
+
+/**
+ * The names of the subpasses, the buffers and the images of the global illumination in the render graph, suffixed by the name of
+ * the scene; its passes are named after what they do (see steps)
+ * */
+pub def VOXELS = "voxels"; // the subpass drawing the voxels, and its pass
+def ILLUMINATION = "illumination"; // the subpass lighting them and gathering their light
+def VOXEL_DEPTH        = "voxel_depth";
+pub def VOXEL_BITS     = "voxel_bits";
+pub def VOXEL_SURFACES = "voxel_surfaces";
+def VOXEL_LIGHTS       = "voxel_lights";
+def WORLD_PROBES       = "world_probes";
+def SCREEN_PROBES      = "screen_probes";
+def SMOOTH_PROBES      = "smooth_probes";
+def GATHERED           = "gathered_diffuse"; // the light read by the composition, half the size of the image
+def REFLECTED    = "gathered_specular";
+def RAW_GATHERED = "raw_diffuse"; // the same before the blend with the frames before
+def RAW_REFLECTED = "raw_specular";
+def KEPT_GATHERED = "kept_diffuse"; // the one of the frame before
+def KEPT_REFLECTED = "kept_specular";
+def SEEN           = "seen_light"; // the light the camera saw at the frame before
+
+/**
+ * The sizes of the buffers: a bit by voxel, its surface in 8 bytes, the light of its six faces, and the probes (see the layouts of
+ * grid.glsl, of probes.glsl and of screen_probes.glsl)
+ * */
+def VOXELS_COUNT        = 4us * 64us * 64us * 64us;
+def BITS_SIZE           = VOXELS_COUNT / 8us;
+def SURFACES_SIZE       = VOXELS_COUNT * 8us;
+def LIGHTS_SIZE         = VOXELS_COUNT * 24us;
+def PROBES_COUNT        = 4us * 16us * 16us * 16us;
+def PROBES_SIZE         = PROBES_COUNT * 292us;
+def SCREEN_PROBE_SIZE   = 80us;
+def SCREEN_PROBE_TEXELS = 16u32;
+
+/**
+ * The invocations of the passes running on the voxels: the words of the occupancy for the one emptying them, a voxel each for the one
+ * lighting a brick out of 16, then the bricks of the cascade drawn again (see light.comp)
+ * */
+def CLEARED = 32_768u32;
+def LIT     = 327_680u32;
+
+/**
+ * The probes of the world traced by a frame, of 64 rays each
+ * */
+def TRACED       = 512u32;
+def RAYS_A_PROBE = 64u32;
+
+/**
+ * The offsets of the parameters in their uniform buffer, after the place of each cascade (the Illumination block of voxels.glsl)
+ * */
+def PARAMS_SIZE        = 112us;
+def AMBIENT_OFFSET     = 64us;
+def VOXEL_OFFSET       = 76us;
+def ENVIRONMENT_OFFSET = 80us;
+def LIT_OFFSET         = 84us;
+def FRAME_OFFSET       = 88us;
+def RESET_OFFSET       = 92us;
+def INTENSITY_OFFSET   = 96us;
+def PROBES_OFFSET      = 100us;
+def SKY_LEVEL_OFFSET   = 104us;
+def SCREEN_OFFSET      = 108us;
+
+/**
+ * The level of the environment the rays missing every surface read: the probes have few of them, a sharper one would make them noisy
+ * */
+def SKY_LEVEL = 3.0f;
+
+/**
+ * The frames drawn after a change for the light to settle: it goes from a surface to the next through the probes, each traced again
+ * every 16 frames or more
+ * */
+def SETTLE_FRAMES = 200u32;
+
+/**
+ * The format of the light gathered
+ * */
+def LIGHT_FORMAT = VkFormat::VK_FORMAT_R16G16B16A16_SFLOAT;
+
+/**
+ * The global illumination of a scene: the light its surfaces reflect on each other, those emitting light and the sky lighting it
+ * too, in place of the ambient light in the composition
+ * @info:
+ * The instances staying still are drawn in voxels around the camera (see VoxelScene), lit by the lights of the scene, their shadows
+ * being traced among the voxels, and by the light the other voxels reflected at the frames before: the light bounces as many times as
+ * there are frames. A grid of probes, as the one of Majercik and others (DDGI), is traced among them. Nothing is precomputed, a light
+ * moving or a wall falling lighting the scene otherwise within some frames. What moves is lit by the others, and neither hides nor
+ * reflects light itself, but on the screen in the SCREEN mode.
+ *   - PROBES: a pixel out of four reads the probes around it, those behind a wall left out, and is upsampled by the composition: no noise, and a cost
+ *     which hardly depends on the scene, but the light of small things and the contacts are lost
+ *   - SCREEN: a probe each 16 pixels on a side, on what the camera sees, of 64 rays followed along the screen first (the light of the
+ *     frame before), then among the voxels, as the one of Lumen; the pixels read those around them, and trace a ray of their own for the
+ *     reflections of the smooth surfaces, all of it blended with the frames before
+ * It runs on the devices whose fragment shaders store in buffers, with the conditional rendering, a queue alone, and the extended
+ * formats of the storage images (see isIlluminationSupported).
+ * */
+@final
+pub class GlobalIllumination {
+
+    let mut _mode: IlluminationMode = IlluminationMode::OFF;
+
+    // The side of a voxel of the first cascade, in world units
+    let mut _voxel: f32 = 0.25f;
+
+    // The scale of the light gathered
+    let mut _intensity: f32 = 1.0f;
+
+    // The light of the sky: its colour, or the environment lighting the scene and its scale
+    let mut _ambient: vec3    = vec3();
+    let mut _isLit: bool      = false;
+    let mut _environment: f32 = 1.0f;
+
+    // The camera of the scene, read by the passes
+    let dmut _camera: (&Camera)? = none;
+
+    prot { // pipeline
+
+        // The window of the scene, none while the illumination does not run
+        let dmut _window: (&Window)? = none;
+
+        // What the passes read and write (see IlluminationSources)
+        let mut _sources: IlluminationSources = IlluminationSources();
+
+        let dmut _voxels: (&VoxelScene)? = none;
+
+        let dmut _params: (&UniformBufferObject)? = none;
+
+        // The buffers by their names in the render graph
+        let dmut _buffers: [[c8] => &Buffer] = copy [];
+
+        // The subpass lighting the voxels and gathering their light, and the passes
+        let dmut _subpass: (&ComputeSubpass)? = none;
+        let dmut _passes: [&IlluminationPass] = [];
+    }
+
+    prot { // frames
+
+        let mut _frame: u32 = 0u32;
+
+        // True for the next frame to forget those before
+        let mut _reset: bool = true;
+
+        // The frames left to draw for the light to settle, and true while the window draws continuously for it
+        let mut _remaining: u32   = 0u32;
+        let mut _continuous: bool = false;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ======================================          CTOR          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * An illumination switched off, configured with its scene
+     * */
+    pub self () {}
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          CONFIGURE          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Allocate what the mode needs and register the subpasses in the render graph of a window, nothing when it is OFF or when the
+     * device cannot run it; the passes are declared by declare
+     * @params:
+     *    - sources: what the passes read and write
+     *    - composition: the subpass of the composition
+     *    - bindScene: binds the lights, the materials and the environment of the scene in the set of a pass having them, for a frame
+     * @assume: called between Window::lockFrame and unlockFrame, the illumination not running
+     * */
+    pub fn configure(
+        mut self,
+        dmut win: &Window,
+        sources: IlluminationSources,
+        dmut composition: &ComputeSubpass,
+        bindScene: dg (u32, dmut &DescriptorSet)-> void,
+    )
+        throws BalderError
+    {
+        if self._mode == IlluminationMode::OFF { return; }
+
+        let dmut device = alias win:.getVulkanDevice();
+        if !isIlluminationSupported(device) {
+            log::warn #("GlobalIllumination", "The device cannot run it, the scene", sources.scene, "has its ambient light alone");
+            return;
+        }
+
+        self._window = (alias win)?;
+        self._sources = sources;
+
+        let scene       = sources.scene;
+        let dmut voxels = copy VoxelScene(alias win, named(VOXELS, scene), named(VOXEL_DEPTH, scene), self._voxel);
+        self._voxels = (alias voxels)?;
+
+        let dmut params = copy UniformBufferObject(alias device, PARAMS_SIZE);
+        self._params = (alias params)?;
+
+        let dmut pipeline = win:.getVulkanPipeline();
+        for b in self.buffers(self._mode, sources) {
+            self._buffers[b._0] = device
+                :.getMemoryAllocator()
+                :.allocBuffer(
+                    b._1,
+                    cast!u32(VkBufferUsageFlagBits::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                    cast!u32(VkMemoryPropertyFlagBits::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                );
+            pipeline:.importBuffer(b._0);
+        }
+
+        for i in self.images(self._mode, sources) { pipeline:.createImage(i._0, i._1); }
+
+        let illumination = named(ILLUMINATION, scene);
+        let dmut sub     = copy ComputeSubpass(alias device, illumination, sources.width, sources.height, 1u32);
+        pipeline:.registerSubPass(illumination, alias sub);
+        self._subpass = (alias sub)?;
+
+        for s in self.steps(self._mode, sources) {
+            let dmut by: &VulkanSubpass = if s.submission == illumination {
+                alias sub
+            } else if s.submission == voxels.passName { alias voxels.subpass } else { alias composition };
+
+            let dmut pass = copy IlluminationPass(alias win, alias by, s, self._buffers, bindScene);
+            pass:.setUniform(UniformNames::PARAMS, params);
+            self._passes ~= [alias pass];
+        }
+
+        if let Ok(dmut cam) = alias self._camera { self:.setCamera(alias cam); }
+
+        self._reset = true;
+        self._remaining = SETTLE_FRAMES;
+    }
+
+    /**
+     * Declare the passes in the render graph: those emptying, drawing and lighting the voxels and gathering their light before the
+     * composition, the one keeping the light the camera sees after it
+     * @params:
+     *    - drawing: what records the draws of the cascades
+     *    - before: the pass of the composition
+     *    - draws: what else the pass drawing the voxels uses
+     * */
+    pub fn declare(mut self, drawing: dg ()-> void, before: [c8], draws: [ResourceUse])
+        throws BalderError
+    {
+        let dmut win      = if let Ok(dmut w) = alias self._window { alias w } else { return; };
+        let voxels        = if let Ok(v) = self._voxels { v } else { return; };
+        let dmut pipeline = win:.getVulkanPipeline();
+        for i, dmut p in alias self._passes {
+            // the first one empties the voxels, waiting for the frame before
+            let mut pass = p:.toPass();
+            if i == 0us {
+                pass = GraphPass(
+                    name-> pass.name,
+                    submission-> pass.submission,
+                    kind-> pass.kind,
+                    uses-> pass.uses,
+                    recording-> (&self:.recordClear)?,
+                );
+            }
+
+            if p.step.submission == self._sources.submission {
+                pipeline:.declarePass(pass);
+            } else {
+                pipeline:.declarePass(pass, before-> before);
+            }
+
+            if i == 0us {
+                pipeline:.declarePass(
+                    GraphPass(
+                        name-> voxels.passName,
+                        submission-> voxels.passName,
+                        uses-> copy [
+                                   ResourceUse(resource-> voxels.depth, usage-> Usage::DEPTH_ATTACHMENT),
+                                   ResourceUse(
+                                       resource-> named(VOXEL_BITS, self._sources.scene),
+                                       usage-> Usage::FRAGMENT_WRITE,
+                                   ),
+                                   ResourceUse(
+                                       resource-> named(VOXEL_SURFACES, self._sources.scene),
+                                       usage-> Usage::FRAGMENT_WRITE,
+                                   ),
+                               ] ~ draws,
+                        recording-> (drawing)?,
+                    ),
+                    before-> before,
+                );
+            }
+        }
+    }
+
+    /**
+     * Record the pass emptying the voxels, the first one of a frame: what the frames before wrote in the buffers they share is there
+     * before it goes on
+     * */
+    fn recordClear(mut self) {
+        if let Ok(v) = self._voxels { waitFrameBefore(v.subpass.getDrawingCommandBuffer()); }
+        self._passes[0]:.dispatch();
+    }
+
+    /**
+     * Read the camera of the scene in the passes, configured again too
+     * */
+    pub fn setCamera(mut self, dmut cam: &Camera) {
+        self._camera = (alias cam)?;
+        if let Ok(dmut ubo) = alias cam:.getUBO() {
+            for dmut p in alias self._passes { p:.setUniform(UniformNames::CAMERA, ubo); }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ==================================          PARAMETERS          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: how the light is gathered, whether the device supports it or not (see isRunning)
+     * */
+    @field
+    pub fn mode(self)-> IlluminationMode {
+        self._mode
+    }
+
+    /**
+     * Gather the light another way, from the next configuration
+     * */
+    @field
+    pub fn mode(mut self, mode: IlluminationMode) {
+        self._mode = mode;
+    }
+
+    /**
+     * @returns: true iif the passes run, the illumination switched on, configured and supported by the device
+     * */
+    @field
+    pub fn isRunning(self)-> bool {
+        self._passes.len != 0us
+    }
+
+    /**
+     * @returns: the side of a voxel of the first cascade, in world units
+     * */
+    @field
+    pub fn voxel(self)-> f32 {
+        self._voxel
+    }
+
+    /**
+     * Set the side of a voxel of the first cascade, from the next configuration: the walls thinner than it let some light through, and
+     * the voxels reach 256 times it around the camera
+     * */
+    @field
+    pub fn voxel(mut self, voxel: f32) {
+        if voxel > 0.0f { self._voxel = voxel; }
+    }
+
+    /**
+     * @returns: the scale of the light gathered
+     * */
+    @field
+    pub fn intensity(self)-> f32 {
+        self._intensity
+    }
+
+    /**
+     * Set the scale of the light gathered, 1 for the one the surfaces reflect
+     * */
+    @field
+    pub fn intensity(mut self, intensity: f32) {
+        self._intensity = if intensity > 0.0f { intensity } else { 0.0f };
+    }
+
+    /**
+     * Set the light of the sky, seen by the rays which miss every surface
+     * @params:
+     *    - ambient: its colour, while no environment lights the scene
+     *    - lit: true iif an environment lights the scene
+     *    - environment: the scale of the light of the environment
+     * */
+    pub fn setSky(mut self, ambient: vec3, lit: bool, environment: f32) {
+        self._ambient = ambient;
+        self._isLit = lit;
+        self._environment = environment;
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ====================================          PASSES          ======================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * @returns: the voxels of the scene, none while the illumination does not run
+     * */
+    @field
+    pub fn voxels(mut self)-> dmut (&VoxelScene)? {
+        alias self._voxels
+    }
+
+    /**
+     * @returns: the occupancy and the surfaces of the voxels, which the shaders of the scene write, none while the illumination does
+     * not run
+     * */
+    @field
+    pub fn voxelBuffers(self)-> ((&Buffer, &Buffer))? {
+        if let Ok(bits) = self._buffers[named(VOXEL_BITS, self._sources.scene)] {
+            if let Ok(surfaces) = self._buffers[named(VOXEL_SURFACES, self._sources.scene)] {
+                return ((bits, surfaces))?;
+            }
+        }
+
+        none
+    }
+
+    /**
+     * @returns: the images the composition reads, the light reaching the surfaces then the one they reflect, empty while the
+     * illumination does not run
+     * */
+    @field
+    pub fn outputs(self)-> ([c8], [c8]) {
+        if self.isRunning { gatheredImages(self._sources.scene) } else { ("", "") }
+    }
+
+    /**
+     * @returns: the buffers of a mode, by their names in the render graph, and their sizes
+     * */
+    pub fn buffers(self, mode: IlluminationMode, sources: IlluminationSources)-> [([c8], usize)] {
+        let s = sources.scene;
+        let mut res = copy [
+            (named(VOXEL_BITS, s), BITS_SIZE),
+            (named(VOXEL_SURFACES, s), SURFACES_SIZE),
+            (named(VOXEL_LIGHTS, s), LIGHTS_SIZE),
+            (named(WORLD_PROBES, s), PROBES_SIZE),
+        ];
+
+        if mode == IlluminationMode::SCREEN {
+            let tiles = cast!usize(tilesOf(sources.width)) * cast!usize(tilesOf(sources.height));
+            res ~= [
+                (named(SCREEN_PROBES, s), tiles * SCREEN_PROBE_SIZE),
+                (named(SMOOTH_PROBES, s), tiles * SCREEN_PROBE_SIZE),
+            ];
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the images of a mode, by their names in the render graph: the light read by the composition, the size of the image,
+     * the others half of it
+     * */
+    pub fn images(self, mode: IlluminationMode, sources: IlluminationSources)-> [([c8], ImageDesc)] {
+        let s = sources.scene;
+        let half = ImageDesc(
+            format-> LIGHT_FORMAT,
+            width-> halfOf(sources.width),
+            height-> halfOf(sources.height),
+            storage-> true,
+        );
+        let mut res = copy [
+            (named(GATHERED, s), half),
+            (named(REFLECTED, s), half),
+        ];
+
+        if mode == IlluminationMode::SCREEN {
+            let kept = ImageDesc(
+                format-> LIGHT_FORMAT,
+                width-> half.width,
+                height-> half.height,
+                storage-> true,
+                persistent-> true,
+                acrossSubpasses-> true,
+            );
+            res ~= [
+                (named(RAW_GATHERED, s), half),
+                (named(RAW_REFLECTED, s), half),
+                (named(KEPT_GATHERED, s), kept),
+                (named(KEPT_REFLECTED, s), kept),
+                (named(SEEN, s), kept),
+            ];
+        }
+
+        res
+    }
+
+    /**
+     * @returns: the compute passes of a mode in the order they run, the voxels being drawn after the first one
+     * */
+    pub fn steps(self, mode: IlluminationMode, sources: IlluminationSources)-> [IlluminationStep] {
+        let s = sources.scene, sub = named(ILLUMINATION, s);
+        let bits = named(VOXEL_BITS, s), surfaces = named(VOXEL_SURFACES, s), lights = named(VOXEL_LIGHTS, s);
+        let probes = named(WORLD_PROBES, s);
+        let halfWidth = halfOf(sources.width), halfHeight = halfOf(sources.height);
+        let depth: [c8] = UniformNames::DEPTH, normals: [c8] = UniformNames::NORMALS;
+        let view = copy [(depth, sources.depth), (normals, sources.normals)];
+
+        let mut res = copy [
+            IlluminationStep(
+                name-> named("clear_voxels", s),
+                submission-> named(VOXELS, s),
+                shader-> DefaultShaders::ILLUMINATION_CLEAR_3D,
+                buffers-> copy [
+                    ("voxel_bits", bits, Usage::STORAGE_READ_WRITE),
+                    ("voxel_surfaces", surfaces, Usage::STORAGE_READ_WRITE),
+                    ("probes", probes, Usage::STORAGE_READ_WRITE),
+                ],
+                width-> CLEARED,
+            ),
+            IlluminationStep(
+                name-> named("light_voxels", s),
+                submission-> sub,
+                shader-> DefaultShaders::ILLUMINATION_LIGHT_3D,
+                buffers-> copy [
+                    ("voxel_bits", bits, Usage::STORAGE_READ),
+                    ("voxel_surfaces", surfaces, Usage::STORAGE_READ),
+                    ("voxel_lights", lights, Usage::STORAGE_READ_WRITE),
+                    ("probes", probes, Usage::STORAGE_READ),
+                ],
+                width-> LIT,
+            ),
+            IlluminationStep(
+                name-> named("trace_probes", s),
+                submission-> sub,
+                shader-> DefaultShaders::ILLUMINATION_PROBES_3D,
+                buffers-> copy [
+                    ("voxel_bits", bits, Usage::STORAGE_READ),
+                    ("voxel_surfaces", surfaces, Usage::STORAGE_READ),
+                    ("voxel_lights", lights, Usage::STORAGE_READ),
+                    ("probes", probes, Usage::STORAGE_READ_WRITE),
+                ],
+                width-> TRACED * RAYS_A_PROBE,
+            ),
+        ];
+
+        let half = copy [("diffuse_out", named(GATHERED, s)), ("specular_out", named(REFLECTED, s))];
+        if mode == IlluminationMode::SCREEN {
+            let traced = named(SCREEN_PROBES, s), smooth = named(SMOOTH_PROBES, s), seen = named(SEEN, s);
+            res ~= [
+                IlluminationStep(
+                    name-> named("trace_screen", s),
+                    submission-> sub,
+                    shader-> DefaultShaders::ILLUMINATION_SCREEN_TRACE_3D,
+                    buffers-> copy [
+                        ("voxel_bits", bits, Usage::STORAGE_READ),
+                        ("voxel_lights", lights, Usage::STORAGE_READ),
+                        ("screen_probes", traced, Usage::STORAGE_WRITE),
+                    ],
+                    samples-> view ~ [("seen", seen), ("velocity", sources.velocity)],
+                    width-> tilesOf(sources.width) * RAYS_A_PROBE,
+                    height-> tilesOf(sources.height),
+                ),
+                IlluminationStep(
+                    name-> named("smooth_screen", s),
+                    submission-> sub,
+                    shader-> DefaultShaders::ILLUMINATION_SCREEN_FILTER_3D,
+                    buffers-> copy [
+                        ("screen_probes", traced, Usage::STORAGE_READ),
+                        ("smooth_probes", smooth, Usage::STORAGE_WRITE),
+                    ],
+                    samples-> copy [(depth, sources.depth)],
+                    width-> tilesOf(sources.width),
+                    height-> tilesOf(sources.height),
+                ),
+                IlluminationStep(
+                    name-> named("gather_screen", s),
+                    submission-> sub,
+                    shader-> DefaultShaders::ILLUMINATION_SCREEN_GATHER_3D,
+                    buffers-> copy [
+                        ("voxel_bits", bits, Usage::STORAGE_READ),
+                        ("voxel_lights", lights, Usage::STORAGE_READ),
+                        ("probes", probes, Usage::STORAGE_READ),
+                        ("smooth_probes", smooth, Usage::STORAGE_READ),
+                    ],
+                    samples-> view
+                              ~ [
+                                  ("seen", seen),
+                                  ("velocity", sources.velocity),
+                                  ("surface", sources.surface),
+                                  ("materialID", sources.materialID),
+                              ],
+                    stores-> copy [
+                        ("diffuse_out", named(RAW_GATHERED, s)),
+                        ("specular_out", named(RAW_REFLECTED, s)),
+                    ],
+                    width-> halfWidth,
+                    height-> halfHeight,
+                ),
+                IlluminationStep(
+                    name-> named("blend_frames", s),
+                    submission-> sub,
+                    shader-> DefaultShaders::ILLUMINATION_TEMPORAL_3D,
+                    samples-> copy [
+                        (depth, sources.depth),
+                        ("velocity", sources.velocity),
+                        ("diffuse_in", named(RAW_GATHERED, s)),
+                        ("specular_in", named(RAW_REFLECTED, s)),
+                        ("diffuse_before", named(KEPT_GATHERED, s)),
+                        ("specular_before", named(KEPT_REFLECTED, s)),
+                    ],
+                    stores-> half,
+                    width-> halfWidth,
+                    height-> halfHeight,
+                ),
+                IlluminationStep(
+                    name-> named("keep_gathered", s),
+                    submission-> sub,
+                    shader-> DefaultShaders::ILLUMINATION_KEEP_3D,
+                    samples-> copy [
+                        ("diffuse_in", named(GATHERED, s)),
+                        ("specular_in", named(REFLECTED, s)),
+                    ],
+                    stores-> copy [
+                        ("diffuse_out", named(KEPT_GATHERED, s)),
+                        ("specular_out", named(KEPT_REFLECTED, s)),
+                    ],
+                    width-> halfWidth,
+                    height-> halfHeight,
+                ),
+            ];
+        } else {
+            res ~= [
+                IlluminationStep(
+                    name-> named("gather_probes", s),
+                    submission-> sub,
+                    shader-> DefaultShaders::ILLUMINATION_GATHER_3D,
+                    buffers-> copy [("probes", probes, Usage::STORAGE_READ)],
+                    samples-> view,
+                    stores-> half,
+                    width-> halfWidth,
+                    height-> halfHeight,
+                ),
+            ];
+        }
+
+        if mode == IlluminationMode::SCREEN {
+            res ~= [
+                IlluminationStep(
+                    name-> named("keep_seen", s),
+                    submission-> sources.submission,
+                    shader-> DefaultShaders::ILLUMINATION_SEEN_3D,
+                    samples-> copy [("diffuse_in", sources.radiance)],
+                    stores-> copy [("diffuse_out", named(SEEN, s))],
+                    width-> halfWidth,
+                    height-> halfHeight,
+                ),
+            ];
+        }
+
+        res
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * =====================================          FRAMES          =====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    /**
+     * Write the parameters of the frame being submitted, the cascade it draws again among them, the frames being drawn continuously
+     * after a change until the light settles
+     * @params:
+     *    - requested: true when something requested the frame, a change the light has to settle after
+     * */
+    pub fn advanceFrame(mut self, requested: bool) {
+        if !self.isRunning { return; }
+
+        if requested || self._reset {
+            self._remaining = SETTLE_FRAMES;
+        } else if self._remaining != 0u32 {
+            self._remaining -= 1u32;
+        }
+
+        self:.drawContinuously(self._remaining != 0u32);
+        if let Ok(dmut ubo) = alias self._params {
+            if let Ok(dmut v) = alias self._voxels {
+                let drawn = v.clipmap:.take();
+                v.kept:.advanceFrame();
+                for c in 0us .. VOXEL_CASCADES {
+                    let origin = v.clipmap.originOf(c), at = c * 16us;
+                    ubo:.setFrameData(at, origin[0]);
+                    ubo:.setFrameData(at + 4us, origin[1]);
+                    ubo:.setFrameData(at + 8us, origin[2]);
+                    ubo:.setFrameData(at + 12us, if drawn == (c)? { 1i32 } else { 0i32 });
+                }
+            }
+
+            ubo:.setFrameData(AMBIENT_OFFSET, self._ambient);
+            ubo:.setFrameData(VOXEL_OFFSET, self._voxel);
+            ubo:.setFrameData(ENVIRONMENT_OFFSET, self._environment);
+            ubo:.setFrameData(LIT_OFFSET, if self._isLit { 1u32 } else { 0u32 });
+            ubo:.setFrameData(FRAME_OFFSET, self._frame);
+            ubo:.setFrameData(RESET_OFFSET, if self._reset { 1u32 } else { 0u32 });
+            ubo:.setFrameData(INTENSITY_OFFSET, self._intensity);
+            ubo:.setFrameData(PROBES_OFFSET, TRACED);
+            ubo:.setFrameData(SKY_LEVEL_OFFSET, SKY_LEVEL);
+            ubo:.setFrameData(SCREEN_OFFSET, if self._mode == IlluminationMode::SCREEN { 1u32 } else { 0u32 });
+        }
+
+        self._frame += 1u32;
+        self._reset = false;
+    }
+
+    /**
+     * Draw the frames continuously while the light settles, on request otherwise
+     * */
+    fn drawContinuously(mut self, continuous: bool) {
+        if continuous == self._continuous { return; }
+
+        self._continuous = continuous;
+        if let Ok(dmut win) = alias self._window {
+            if continuous { win:.beginContinuous(); } else { win:.endContinuous(); }
+        }
+    }
+
+    /*!
+     * ====================================================================================================
+     * ====================================================================================================
+     * ===================================          DISPOSING          ====================================
+     * ====================================================================================================
+     * ====================================================================================================
+     */
+
+    impl Disposable {
+
+        /**
+         * Remove the subpasses, the passes, the buffers and the images from the render graph, retired with the frames using them; the
+         * parameters are kept, the illumination can be configured again
+         * */
+        pub over dispose(mut self) {
+            self:.drawContinuously(false);
+            if let Ok(dmut win) = alias self._window {
+                let dmut pipeline = win:.getVulkanPipeline();
+                for p in self._passes if p.step.submission == self._sources.submission {
+                    pipeline:.removePass(p.step.name);
+                }
+                if let Ok(dmut sub) = alias self._subpass {
+                    pipeline:.removeSubPass(named(ILLUMINATION, self._sources.scene));
+                    win:.retire(alias sub);
+                }
+
+                if let Ok(dmut v) = alias self._voxels { v:.dispose(); }
+                for dmut p in alias self._passes { p:.dispose(); }
+                for i in self.images(self._mode, self._sources) { pipeline:.removeResource(i._0); }
+                for name, dmut b in alias self._buffers {
+                    pipeline:.removeResource(name);
+                    win:.retire(alias b);
+                }
+
+                if let Ok(dmut ubo) = alias self._params { win:.retire(alias ubo); }
+            }
+
+            self._passes = [];
+            self._buffers = copy [];
+            self._voxels = none;
+            self._params = none;
+            self._subpass = none;
+            self._window = none;
+        }
+    }
+}
+
+/**
+ * @returns: true iif a device can run the global illumination
+ * */
+pub fn isIlluminationSupported(device: &VulkanDevice)-> bool {
+    device.isFragmentStores() && device.isConditional() && device.isOneQueue() && device.isExtendedStorage()
+}
+
+/**
+ * @returns: the images the composition reads in the render graph, the light reaching the surfaces then the one they reflect
+ * @params:
+ *    - scene: the name of the scene
+ * */
+pub fn gatheredImages(scene: [c8])-> ([c8], [c8]) {
+    (named(GATHERED, scene), named(REFLECTED, scene))
+}
+
+/**
+ * Record a barrier waiting for what the frames before wrote in the buffers, all of them being submitted to the same queue
+ * */
+fn waitFrameBefore(cmd: VkCommandBuffer) {
+    let stages = VkPipelineStageFlagBits::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                 | VkPipelineStageFlagBits::VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    let mut b = VkMemoryBarrier();
+    b.sType = VkStructureType::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    b.srcAccessMask = cast!u32(VkAccessFlagBits::VK_ACCESS_SHADER_WRITE_BIT);
+    b.dstAccessMask = VkAccessFlagBits::VK_ACCESS_SHADER_READ_BIT | VkAccessFlagBits::VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, stages, stages, 0u32, 1u32, &b, 0u32, null, 0u32, null);
+}
+
+/**
+ * @returns: half a size of the image, rounded up
+ * */
+fn halfOf(size: u32)-> u32 {
+    (size + 1u32) / 2u32
+}
+
+/**
+ * @returns: the number of probes of the screen along a side of the image
+ * */
+fn tilesOf(size: u32)-> u32 {
+    (size + SCREEN_PROBE_TEXELS - 1u32) / SCREEN_PROBE_TEXELS
+}
+
+/**
+ * @returns: the name of a subpass, a pass, a buffer or an image of the illumination of a scene in the render graph
+ * */
+fn named(base: [c8], scene: [c8])-> [c8] {
+    base ~ "_" ~ scene
+}

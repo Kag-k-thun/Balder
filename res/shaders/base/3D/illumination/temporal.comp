@@ -1,0 +1,92 @@
+#version 450 core
+#extension GL_GOOGLE_include_directive : enable
+
+// Blend the light gathered with the one of the frames before, looked up where each pixel was
+
+layout (local_size_x = 8, local_size_y = 8) in;
+
+#define VOXEL_SET 0
+#define VOXEL_BITS_ACCESS readonly
+#define VOXEL_LIGHT_ACCESS readonly
+#include "voxels.glsl"
+#include "screen.glsl"
+
+layout (set = 0, binding = 15) uniform sampler2D velocityTex;
+layout (set = 0, binding = 22) uniform sampler2D diffuseIn;
+layout (set = 0, binding = 23) uniform sampler2D specularIn;
+layout (set = 0, binding = 24) uniform sampler2D diffuseBefore;
+layout (set = 0, binding = 25) uniform sampler2D specularBefore;
+
+layout (set = 0, binding = 18, rgba16f) uniform writeonly image2D diffuseOut;
+layout (set = 0, binding = 19, rgba16f) uniform writeonly image2D specularOut;
+
+// The weights of the frame in the blends
+const float DIFFUSE_BLEND = 0.06;
+const float SPECULAR_BLEND = 0.1;
+
+// The difference of depth from which a texel of the frames before is another surface, in shares of the depth
+const float TOLERANCE = 0.08;
+
+// The width of what the reflections of the frames before are held to, in standard deviations of those around the pixel
+const float CLIP = 1.75;
+
+void main () {
+    ivec2 texel = ivec2 (gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize (diffuseOut);
+    if (any (greaterThanEqual (texel, size))) return;
+
+    vec4 diffuse = texelFetch (diffuseIn, texel, 0);
+    vec4 specular = texelFetch (specularIn, texel, 0);
+    if (diffuse.a <= 0.0 || gi.reset != 0u) {
+        imageStore (diffuseOut, texel, diffuse);
+        imageStore (specularOut, texel, specular);
+        return;
+    }
+
+    vec2 velocity = texelFetch (velocityTex, fullTexel (texel, textureSize (depthTex, 0)), 0).xy;
+    vec2 place = ((vec2 (texel) + 0.5) / vec2 (size) - velocity) * vec2 (size) - 0.5;
+    ivec2 base = ivec2 (floor (place));
+    vec2 f = place - vec2 (base);
+
+    vec4 before = vec4 (0.0), specularWas = vec4 (0.0);
+    float total = 0.0;
+    for (int i = 0; i < 4; i++) {
+        ivec2 o = ivec2 (i & 1, i >> 1), t = base + o;
+        if (any (lessThan (t, ivec2 (0))) || any (greaterThanEqual (t, size))) continue;
+
+        vec4 c = texelFetch (diffuseBefore, t, 0);
+        if (abs (c.a - diffuse.a) > TOLERANCE * diffuse.a) continue;
+
+        vec2 w2 = mix (1.0 - f, f, vec2 (o));
+        float w = w2.x * w2.y + 1e-4;
+        before += c * w;
+        specularWas += texelFetch (specularBefore, t, 0) * w;
+        total += w;
+    }
+
+    if (total > 0.05) {
+        before /= total;
+        specularWas /= total;
+
+        vec3 mean = vec3 (0.0), square = vec3 (0.0);
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                vec3 c = texelFetch (specularIn, clamp (texel + ivec2 (x, y), ivec2 (0), size - 1), 0).rgb;
+                mean += c;
+                square += c * c;
+            }
+        }
+
+        mean /= 9.0;
+        vec3 spread = CLIP * sqrt (max (square / 9.0 - mean * mean, vec3 (0.0))) + 0.02 * mean;
+        specularWas.rgb = clamp (specularWas.rgb, mean - spread, mean + spread);
+
+        diffuse.rgb = mix (before.rgb, diffuse.rgb, DIFFUSE_BLEND);
+        specular = mix (specularWas, specular, SPECULAR_BLEND);
+    }
+
+    if (any (isnan (diffuse)) || any (isinf (diffuse))) diffuse = vec4 (0.0, 0.0, 0.0, diffuse.a);
+    if (any (isnan (specular)) || any (isinf (specular))) specular = vec4 (0.0);
+    imageStore (diffuseOut, texel, diffuse);
+    imageStore (specularOut, texel, specular);
+}

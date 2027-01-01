@@ -24,6 +24,7 @@ use balder::utils;
 use balder::core::_;
 use balder::core::application::_;
 use balder::core::application::input::action_state;
+use balder::core::config::shader::uniform;
 use balder::core::driver::{cmd_alloc, graph, subpass};
 use balder::core::shader::{desc_set, texture};
 use balder::core::shader::buffers::ubo;
@@ -40,6 +41,7 @@ use balder::scene::node::node3D::visual;
 use balder::scene::node::node3D::visual::{material, mesh};
 use balder::scene::particles::particle_effect;
 use balder::scene::utils::_;
+use balder::scene::utils::illumination::_;
 use balder::scene::utils::local_shadow::stats;
 use balder::scene::utils::post::_;
 use balder::scene::utils::post::tonemap::operator;
@@ -154,6 +156,9 @@ pub class Scene {
 
     // The screen-space ambient occlusion, shading the ambient light in the composition
     let dmut _occlusion: &AmbientOcclusion = copy AmbientOcclusion();
+
+    // The light the surfaces reflect on each other, in place of the ambient light in the composition
+    let dmut _illumination: &GlobalIllumination = copy GlobalIllumination();
 
     // The image based lighting, the light of the environment in place of the ambient light in the composition
     let dmut _environment: &EnvironmentLighting = copy EnvironmentLighting();
@@ -406,6 +411,7 @@ pub class Scene {
                 self._window:.connectFrameSubmit(&self:.onFrameSubmit);
 
                 self:.declarePasses();
+                self:.illuminate();
 
                 // the chain reads the light the composition writes, its passes declared after it
                 self._post:.configure(
@@ -607,6 +613,16 @@ pub class Scene {
                            optional-> true,
                        ),
                        ResourceUse(resource-> self.named(BLENDED), usage-> Usage::SAMPLED_COMPUTE, optional-> true),
+                       ResourceUse(
+                           resource-> gatheredImages(self._name)._0,
+                           usage-> Usage::SAMPLED_COMPUTE,
+                           optional-> true,
+                       ),
+                       ResourceUse(
+                           resource-> gatheredImages(self._name)._1,
+                           usage-> Usage::SAMPLED_COMPUTE,
+                           optional-> true,
+                       ),
                        ResourceUse(resource-> self.named(RADIANCE), usage-> Usage::STORAGE_WRITE),
                    ],
             recording-> (&self:.recordCompose)?,
@@ -941,6 +957,7 @@ pub class Scene {
         atomic self {
             self._ambient = color;
             self._compose:.setAmbient(color);
+            self._illumination:.setSky(color, self._environment.isLit, self._environment.intensity);
         }
     }
 
@@ -1044,6 +1061,7 @@ pub class Scene {
      * */
     fn updateEnvironment(mut self) {
         self._compose:.setEnvironment(self._environment.isLit, self._environment.intensity, self._environment.skybox);
+        self._illumination:.setSky(self._ambient, self._environment.isLit, self._environment.intensity);
     }
 
     /**
@@ -1082,6 +1100,194 @@ pub class Scene {
 
         if changed {
             self._window:.redrawPipeline();
+        }
+    }
+
+    /**
+     * @returns: how the light the surfaces reflect on each other is gathered, when the device supports it
+     * */
+    @field
+    pub fn globalIllumination(self)-> IlluminationMode {
+        self._illumination.mode
+    }
+
+    /**
+     * Light the surfaces by the light they reflect on each other and by the sky they see, in place of the ambient light (see
+     * GlobalIllumination): PROBES for the fast way, SCREEN for the fine one, OFF for the ambient light alone (the default)
+     * @info: its passes are declared again in the render graph, the light settling within some frames
+     * */
+    @field
+    pub fn globalIllumination(mut self, mode: IlluminationMode) {
+        if mode == self._illumination.mode { return; }
+        self:.illuminateAgain(mode, self._illumination.voxel);
+    }
+
+    /**
+     * @returns: the scale of the light the surfaces reflect on each other
+     * */
+    @field
+    pub fn illuminationIntensity(self)-> f32 {
+        self._illumination.intensity
+    }
+
+    /**
+     * Set the scale of the light the surfaces reflect on each other (1 by default, as much as they do)
+     * */
+    @field
+    pub fn illuminationIntensity(mut self, intensity: f32) {
+        atomic self {
+            self._illumination.intensity = intensity;
+        }
+
+        self._window:.requestFrame();
+    }
+
+    /**
+     * @returns: the side of the smallest voxels the global illumination draws the scene in, in world units
+     * */
+    @field
+    pub fn illuminationVoxel(self)-> f32 {
+        self._illumination.voxel
+    }
+
+    /**
+     * Set the side of the smallest voxels the global illumination draws the scene in (0.25 by default): a wall thinner than it lets some
+     * light through, and the surfaces farther from the camera than 128 times it reflect no light
+     * */
+    @field
+    pub fn illuminationVoxel(mut self, voxel: f32) {
+        if voxel == self._illumination.voxel { return; }
+        self:.illuminateAgain(self._illumination.mode, voxel);
+    }
+
+    /**
+     * Change how the global illumination runs, its passes taken out of the render graph then declared again
+     * */
+    fn illuminateAgain(mut self, mode: IlluminationMode, voxel: f32) {
+        self._window:.lockFrame();
+        {
+            self:.stopIllumination();
+            self._illumination.mode = mode;
+            self._illumination.voxel = voxel;
+            if self._width != 0u32 && self._height != 0u32 { self:.illuminate(); }
+        } catch {
+            err => {
+                log::error #("Scene", "Failed to run the global illumination", err);
+                self:.stopIllumination();
+            }
+        } exit {
+            self._window:.unlockFrame();
+        }
+
+        self._window:.redrawPipeline();
+    }
+
+    /**
+     * Run the global illumination when it is switched on and supported, its passes declared before the composition
+     * @assume: the composition is declared, no frame is submitted meanwhile
+     * */
+    fn illuminate(mut self)
+        throws BalderError
+    {
+        let sources = IlluminationSources(
+            scene-> self._name,
+            depth-> self._deferred.depth,
+            normals-> self._deferred.normals,
+            surface-> self._deferred.surface,
+            materialID-> self._deferred.materialID,
+            velocity-> self._deferred.velocity,
+            radiance-> self.named(RADIANCE),
+            submission-> self.named(COMPOSE),
+            width-> self._width,
+            height-> self._height,
+        );
+
+        self._illumination:.configure(
+            alias self._window,
+            sources,
+            alias self._compose.subpass,
+            &self:.bindIllumination,
+        );
+        if let Ok(buffers) = self._illumination.voxelBuffers {
+            if let Ok(dmut v) = alias self._illumination.voxels {
+                v.subpass:.onPrepare():.connect(&self:.onVoxelsPrepare);
+                atomic self {
+                    self._shaderToNode:.castVoxels(alias v.subpass, v.cameras, v.offsets, buffers);
+                }
+            }
+
+            self._illumination:.declare(&self:.recordVoxels, self.named(COMPOSE), copy [self.skinnedUse()]);
+        }
+
+        self:.updateEnvironment();
+        self._compose:.setIlluminated(
+            if self._illumination.isRunning { self._illumination.mode } else { IlluminationMode::OFF },
+        );
+    }
+
+    /**
+     * Take the passes of the global illumination out of the render graph, the ambient light lighting the surfaces
+     * @assume: no frame is submitted meanwhile
+     * */
+    fn stopIllumination(mut self) {
+        if !self._illumination.isRunning { return; }
+
+        self._compose:.setIlluminated(IlluminationMode::OFF);
+        atomic self {
+            self._shaderToNode:.stopShadows(ShadowMap::VOXELS);
+        }
+
+        self._illumination:.dispose();
+    }
+
+    /**
+     * Bind the lights, the materials and the environment of the scene in the set of a pass of the global illumination, those it has
+     * */
+    fn bindIllumination(mut self, frame: u32, dmut set: &DescriptorSet) {
+        let f = cast!i32(frame);
+        for b in copy [
+            (UniformNames::DIRECTION_LIGHT, self._shaderToNode.directionLights.getSBO()),
+            (UniformNames::POINT_LIGHT, self._shaderToNode.pointLights.getSBO()),
+            (UniformNames::SPOT_LIGHT, self._shaderToNode.spotLights.getSBO()),
+            (UniformNames::MATERIAL, self._shaderToNode.materials.getSBO()),
+        ] {
+            if let Ok(buffer) = b._1 && set.hasBuffer(b._0) { set:.setBuffer(b._0, buffer, frame-> f); }
+        }
+
+        for t in copy [("irradiance", self._environment.irradiance), ("prefiltered", self._environment.prefiltered)] {
+            if let Ok(cube) = t._1 && set.hasTexture(t._0) { set:.setTexture(t._0, cube, frame-> f); }
+        }
+    }
+
+    /**
+     * Slot called when the voxels are redrawn, before their render pass begins: the draws of the instances laid out
+     * */
+    fn onVoxelsPrepare(mut self) {
+        atomic self {
+            if let Ok(dmut v) = alias self._illumination.voxels {
+                self._shaderToNode:.layoutShadows(ShadowMap::VOXELS, v.subpass.getCurrentFrame());
+            }
+        }
+    }
+
+    /**
+     * Record the pass of the voxels: the instances staying still drawn from the sides of each cascade, by the frames drawing it alone
+     * */
+    fn recordVoxels(mut self) {
+        atomic self {
+            if let Ok(dmut v) = alias self._illumination.voxels {
+                let dmut cmd = copy IndexedDrawCommandAllocator(alias v.subpass);
+                let frame    = v.subpass.getCurrentFrame();
+                v.select(cmd.getCommandBuffer());
+                for c in 0us .. VOXEL_CASCADES {
+                    v.kept.begin(cmd.getCommandBuffer(), frame, c);
+                    for s in 0us .. VOXEL_SIDES {
+                        self._shaderToNode:.drawShadows(ShadowMap::VOXELS, frame, alias cmd, c * VOXEL_SIDES + s);
+                    }
+
+                    v.kept.end(cmd.getCommandBuffer());
+                }
+            }
         }
     }
 
@@ -1476,7 +1682,7 @@ pub class Scene {
      * Slot called before each frame is submitted: the camera and the instances moving written with the matrices the
      * frame before drew them with, the g-buffer writing their motion between the two frames
      * */
-    fn onFrameSubmit(mut self, _: bool) {
+    fn onFrameSubmit(mut self, requested: bool) {
         self._shaderToNode:.getMotion():.advanceFrame();
         atomic self {
             self._shaderToNode.particles:.writeFrame();
@@ -1485,6 +1691,7 @@ pub class Scene {
             if let Ok(dmut s) = alias self._shadow.still { s.kept:.advanceFrame(); }
             if let Ok(dmut k) = alias self._localShadow.kept { k:.advanceFrame(); }
             if let Ok(dmut s) = alias self._localShadow.still { s.kept:.advanceFrame(); }
+            self._illumination:.advanceFrame(requested);
         }
     }
 
@@ -1950,6 +2157,7 @@ pub class Scene {
                 self._localShadow,
                 self._occlusion.output,
                 self._forward.output,
+                self._illumination.outputs,
                 self._environment,
                 cmdV,
             );
@@ -2086,6 +2294,7 @@ pub class Scene {
         atomic self {
             self._compose:.setCamera(alias cam);
             self._occlusion:.setCamera(alias cam);
+            self._illumination:.setCamera(alias cam);
             self._post:.setCamera(alias cam);
             self._shaderToNode:.setCamera(alias cam);
         }
@@ -3631,6 +3840,7 @@ pub class Scene {
 
         self:.updateCascades();
         self:.updateLocalShadows();
+        self:.updateVoxels();
     }
 
     /**
@@ -3725,6 +3935,26 @@ pub class Scene {
     }
 
     /**
+     * Put the voxels of the global illumination around the camera, and cull the instances staying still each of their cascades sees:
+     * the cascades are drawn again one at a time, when the camera left one or when something changed in it
+     * */
+    fn updateVoxels(mut self) {
+        let redraw = atomic self {
+            if let Ok(dmut v) = alias self._illumination.voxels {
+                if let Ok(cam) = self._tree.camera {
+                    v:.change(self._shaderToNode:.changedViews(ShadowMap::VOXELS, v.volumes));
+                    v:.follow(cam);
+                    self._shaderToNode:.cullShadows(ShadowMap::VOXELS, v.volumes, v.threshold)
+                } else { false }
+            } else { false }
+        };
+
+        if redraw {
+            if let Ok(dmut v) = alias self._illumination.voxels { self._window:.redrawPass(v.subpass); }
+        }
+    }
+
+    /**
      * Sort the draws of the instances the camera sees front to back, the closest drawn first
      * @info: without multi-draw, the order changes when the commands are recorded again
      * */
@@ -3774,6 +4004,7 @@ pub class Scene {
         self._compose:.dispose();
         self._environment:.dispose();
         self._occlusion:.dispose();
+        self:.stopIllumination();
         self._shadow:.dispose();
         self._localShadow:.dispose();
         self._tree:.dispose();

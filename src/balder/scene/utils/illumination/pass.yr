@@ -1,0 +1,166 @@
+in pass;
+
+use balder::utils;
+use balder::core::{_, application::_, memory::buffer};
+use balder::core::config::shader::set;
+use balder::core::driver::{graph, subpass};
+use balder::core::shader::{_, buffers::_};
+use balder::scene::utils::illumination::step;
+
+use ::vulkan::core;
+
+/**
+ * A compute pass of the global illumination declared in the render graph, its descriptor set and its recording
+ * */
+@final
+pub class IlluminationPass {
+
+    pub let step: IlluminationStep;
+
+    let dmut _window: &Window;
+
+    // The subpass recording the pass
+    let dmut _subpass: &VulkanSubpass;
+
+    let dmut _shader: &RefCount!{&Shader};
+    let dmut _compute: &ComputeShader;
+    let dmut _set: &DescriptorSet;
+
+    // Binds what the scene gives the pass in its set for a frame: the lights, the materials, the sky
+    let _bindScene: dg (u32, dmut &DescriptorSet)-> void;
+
+    /**
+     * @params:
+     *    - window: the window of the scene
+     *    - subpass: the subpass recording the pass
+     *    - step: what the pass is
+     *    - buffers: the buffers of the illumination by their names in the render graph
+     *    - bindScene: binds what the scene gives the passes in the set of one of them for a frame (see DescriptorSet::hasBuffer)
+     * */
+    pub self (
+        dmut window: &Window,
+        dmut subpass: &VulkanSubpass,
+        step: IlluminationStep,
+        buffers: [[c8] => &Buffer],
+        bindScene: dg (u32, dmut &DescriptorSet)-> void,
+    )
+        with self(
+            alias window,
+            alias subpass,
+            step,
+            bindScene,
+            alias window:.loadResource!{&ComputeShader} (step.shader),
+        )
+        throws BalderError
+    {
+        let nbFrames = window:.getVulkanDevice():.getSwapchain().nbFrames;
+        for b in step.buffers {
+            if let Ok(buffer) = buffers[b._1] {
+                for f in 0u32 .. nbFrames { self._set:.setBuffer(b._0, buffer, f); }
+            }
+        }
+    }
+
+    prv self (
+        dmut window: &Window,
+        dmut subpass: &VulkanSubpass,
+        step: IlluminationStep,
+        bindScene: dg (u32, dmut &DescriptorSet)-> void,
+        dmut shader: &RefCount!{&Shader},
+    )
+        with step = step
+        , _window = alias window
+        , _subpass = alias subpass
+        , _shader = alias shader
+        , _compute = alias computeOf(alias shader)
+        , _set = shader:.get():.allocateDescriptorSet(DescriptorContext::GLOBAL)
+        , _bindScene = bindScene
+        throws BalderError
+    {}
+
+    /**
+     * @returns: the pass as the render graph declares it
+     * */
+    pub fn toPass(mut self)-> GraphPass {
+        let mut uses: [ResourceUse] = [];
+        for b in self.step.buffers { uses ~= [ResourceUse(resource-> b._1, usage-> b._2)]; }
+        for s in self.step.samples { uses ~= [ResourceUse(resource-> s._1, usage-> Usage::SAMPLED_COMPUTE)]; }
+        for s in self.step.stores { uses ~= [ResourceUse(resource-> s._1, usage-> Usage::STORAGE_WRITE)]; }
+
+        GraphPass(
+            name-> self.step.name,
+            submission-> self.step.submission,
+            kind-> PassKind::COMPUTE,
+            uses-> uses,
+            recording-> (&self:.dispatch)?,
+        )
+    }
+
+    /**
+     * Read a uniform buffer in the shader of the pass, when it has it
+     * */
+    pub fn setUniform(mut self, name: [c8], ubo: &UniformBufferObject) {
+        if self._set.hasUniform(name) { self._set:.setUniform(name, ubo); }
+    }
+
+    /**
+     * Record the pass, the images of the render graph compiled last and what the scene gives bound in the set of the frame
+     * */
+    pub fn dispatch(mut self) {
+        let frame         = self._subpass.getCurrentFrame();
+        let f             = cast!i32(frame);
+        let cmd           = self._subpass.getDrawingCommandBuffer();
+        let dmut pipeline = self._window:.getVulkanPipeline();
+
+        for s in self.step.samples {
+            if let Ok(t) = pipeline:.getTexture(s._1) {
+                self._set:.setTexture(s._0, t, frame-> f);
+            } else {
+                log::error #("GlobalIllumination", "The image", s._1, "is not allocated");
+                return;
+            }
+        }
+
+        for s in self.step.stores {
+            if let Ok(t) = pipeline:.getTexture(s._1) {
+                self._set:.setStorageTexture(s._0, t, frame-> f);
+            } else {
+                log::error #("GlobalIllumination", "The image", s._1, "is not allocated");
+                return;
+            }
+        }
+
+        self._bindScene(frame, alias self._set);
+        self._compute.select(cmd);
+        self._set.select(frame, cmd);
+
+        let groups = self._compute.getGroupSizes();
+        vkCmdDispatch(
+            cmd,
+            (self.step.width + groups[0] - 1u32) / groups[0],
+            (self.step.height + groups[1] - 1u32) / groups[1],
+            1u32,
+        );
+    }
+
+    impl Disposable {
+
+        /**
+         * Retire the descriptor set and the shader with the frames using them
+         * */
+        pub over dispose(mut self) {
+            self._window:.retire(alias self._set);
+            self._window:.retire(alias self._shader);
+        }
+    }
+}
+
+/**
+ * @returns: the compute shader a resource holds
+ * */
+fn computeOf(dmut shader: &RefCount!{&Shader})-> dmut &ComputeShader
+    throws BalderError
+{
+    if let Ok(dmut c: &ComputeShader) = (alias shader:.get())? { return alias c; }
+    throw copy BalderError("Malformed shader of the global illumination");
+}
