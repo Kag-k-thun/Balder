@@ -130,7 +130,7 @@ cd tools && gyllir build
 ## The graph of a scene
 
 With shadows, the culling on the GPU (the default when the device allows it), the occlusion culling and the ambient
-occlusion (`./demo --shadows --occlusion --ambient-occlusion`), a material blended for the forward pass (`./glass`), shapes (`./face`), particles
+occlusion (`./demo --shadows --occlusion --ambient-occlusion`), a material blended for the forward pass (`./glass`), surfaces tessellated (`./chalk`), shapes (`./face`), particles
 (`./particles`), and instances without a node (`./meadow`):
 
 ```mermaid
@@ -372,6 +372,38 @@ the heights along the way of the eye under the surface until it meets them, and 
   where a height hides another. The images of a graph are read at the coordinates moved too, but with their own derivatives.
 - **What it is not.** The geometry stays flat: the edges of a mesh, its depth, its shadows and the ambient occlusion do not
   know of the heights, and the surface does not shadow itself.
+
+## The surfaces tessellated
+
+A material whose `tessellation` is over 1 (`MaterialConfig`) has its triangles cut in smaller ones as the eye comes closer, their points
+moved down to its heights: its height map (`height-depth`) and a noise of cracks (`noise-depth`, `noise-size`), smaller cracks coming
+with the eye, which makes it a fractal. A box becomes a block of chalk, and stays a box far away. `./chalk` shows it on every path: nodes, a
+height map, a skinned mesh, a blended one and a field of instances (`--view triangles` for the triangles, `--flat` without).
+
+- **The shaders.** The `[tessel]` table of a raster shader gives the passes of its variant (`#tessel`), the skinned and the blended variants
+  having their own (`[tessel-skin]`, `[tessel-forward]`). Its vertex shader gives the points in world space, `tessel/control.glsl` chooses in
+  how many pieces the sides are cut, `tessel/evaluation.glsl` moves the points. The two stages go together, a shader with one alone
+  being refused. A device without the feature, or `tessellation = false` in the `[vulkan]` table of the application, draws the mesh as
+  it is, with the parallax of its height map.
+- **The levels.** A side is cut in pieces of about 7 pixels on a screen 1080 pixels high, no more than `tessellation`, and is left whole when it is
+  shorter. They are told by the two ends of the side alone, so that the two triangles sharing it agree. The triangles out of the view or turned
+  away are dropped there.
+- **No hole.** The vertices of one place have to go to one place, and the normals of a box are split at its edges. The geometry is made ready
+  once (`buildRelief`, kept by its `MeshGeometry`): the vertices sharing a place share the direction they sink against, folded in the `w` of
+  their tangent over its sign (`direction.glsl`). The heights of a map differ on the two sides of a seam of the texture coordinates: the sides
+  which are seams are told too, the heights coming back to the mesh along them. The noise is read at the place in the mesh, the
+  same on both sides of an edge; for a skinned mesh, whose places move, at its texture coordinates, and it comes back along the seams too.
+- **Nothing goes over the mesh**: white is the mesh, so its box, grown by the depth of the relief for the sides pushed in, still encloses it, and the
+  clusters are not culled by their cones.
+- **Every pass moves it the same.** There is no depth prepass for these shaders, which would cut and move the surface twice. The motion vectors
+  sink the point of the frame before by the same depth. The shadow maps cut it in larger pieces, and what they are too coarse to hold
+  sinks all it can, the surface casting the shadows staying under the one they fall on.
+- **The normals** follow the slopes of the noise, computed at each pixel, finer than the triangles; those of a height map come from its normal map.
+
+What it does not do: a surface whose vertices were released before its material became tessellated is drawn with its own normals, and opens along its
+edges; two parts of different materials open where they meet, their depths differing; the fields with holes (`cutout`) are never
+tessellated; without an array of textures, the shadow maps read no height map and sink its whole depth. The collisions stay those of the
+mesh.
 
 ## Skinning
 
