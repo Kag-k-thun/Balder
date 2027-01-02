@@ -51,3 +51,33 @@ vec3 worldAt (vec2 uv, float d) {
 ivec2 fullTexel (ivec2 half2, ivec2 size) {
     return min (half2 * 2 + ivec2 (gi.screen != 0u ? gi.frame & 1u : 0u, gi.screen != 0u ? (gi.frame >> 1) & 1u : 0u), size - 1);
 }
+
+// How much further than the nearest of its four pixels another one of a texel is on another surface
+const float APART = 1.03;
+
+/**
+ * @returns: the texel of the g-buffer a texel of an image half its size gathers the light at: the one of fullTexel, or the nearest of
+ * its four on the borders, always the same, which would be on a surface then on the other from a frame to the next
+ * @params:
+ *    - d: the depth there, 1 when nothing is drawn in the four
+ */
+ivec2 drawnTexel (ivec2 half2, ivec2 size, out float d) {
+    ivec2 full = fullTexel (half2, size), nearest = full;
+    d = texelFetch (depthTex, full, 0).x;
+    float least = d, most = d;
+    for (int i = 0; i < 4; i++) {
+        ivec2 t = min (half2 * 2 + ivec2 (i & 1, i >> 1), size - 1);
+        float other = texelFetch (depthTex, t, 0).x;
+        most = max (most, other);
+        if (other < least) {
+            least = other;
+            nearest = t;
+        }
+    }
+
+    // what is left to the far plane goes as the inverse of the distance
+    if (1.0 - least <= APART * (1.0 - most)) return full;
+
+    d = least;
+    return nearest;
+}
