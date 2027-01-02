@@ -543,6 +543,9 @@ buffer (`KeptViews`), written for each frame at its submission, telling the GPU 
 - **The atlases** are persistent images used by two subpasses (`ImageDesc.acrossSubpasses`): the frames are ordered by
   barriers, no semaphore being between two frames, so the draws and the dispatches must go to one queue
   (`VulkanDevice::isOneQueue`). A new atlas is drawn whole (`drawIn`).
+- **Idle subpasses.** When a frame draws none of the views of a subpass, its commands are not submitted at all
+  (`KeptViews::skip`, `VulkanSubpass::setIdle`), the semaphores alone being handed over: reading the condition of each draw
+  takes time too. The voxels of the global illumination are drawn so as well.
 - **Without them.** On a device without the extension (`VulkanDevice::isConditional`), or with two queues, the atlases are
   transient and every view is drawn at each frame.
 
@@ -624,7 +627,10 @@ Both share the same world (`GlobalIllumination`, `scene/utils/illumination`, the
   the triangles themselves (`VoxelScene`, the `[voxel.*]` passes of a raster shader, `PipelineKind::VOXELS`), from three sides, the
   fragments storing in buffers, one cascade a frame at most: when the camera went 8 voxels away, or when a caster of it came, left
   or stopped. What moves is lit, but neither hides nor reflects light, except on the screen in `SCREEN`. A shader without a voxel pass draws nothing there. A material made as
-  a graph gives the colour of its graph (`pbr_bound_voxel.frag`, compiled with it). `DebugView::VOXELS` shows them while `PROBES` runs.
+  a graph gives the colour of its graph (`pbr_bound_voxel.frag`, compiled with it). After the bits come those of the blocks, a bit by brick
+  of 4 voxels on a side, 4 bricks on a side by block: a ray (`trace`) goes through an empty block, then an empty brick, at once. A ray starting in a
+  solid it leaves, in a corner, starts again further, and one hitting a voxel by a side nothing lights reads the side facing it (`traceFrom`):
+  the corners would be dark otherwise. `DebugView::VOXELS` shows them while `PROBES` runs.
 - **Their light** (`light.comp`). A sixteenth of the bricks is lit again at each frame, and the whole cascade just drawn: the lights of the scene,
   their shadows traced among the voxels, and the light of the probes, which makes the light bounce again and again.
 - **The probes** (`probes.comp`). 16 by 16 by 16 in each cascade, 512 traced by a frame, half of them in the first cascade, of 64 rays. What is read goes from a cascade to the next by the distance
@@ -640,9 +646,15 @@ neighbours, read by each pixel with a ray of its own for the reflection (`screen
 (`temporal.comp`). The composition upsamples the result itself (`readGathered`), as it does for the ambient occlusion, which still shades it:
 writing it at the size of the image first cost more than gathering it.
 
+Nothing flickers where nothing moves as long as a frame weighs little in the image, and nothing leaves a trail as long as the frames before are
+forgotten in time. `temporal.comp` keeps the number of frames blended in each pixel, in the alpha of `gathered_specular`: each weighs as much as the others,
+up to 64 on what is still in the image, 16 on what moves or where the light changed by much. The frames before are dropped where they saw another surface, by its depth. A texel stands for another one of its
+four pixels at each frame, but on the borders, where it is always the nearest (`drawnTexel`), and the depth is blended as the light is,
+the composition choosing the texels of a border by it.
+
 | Resource | Written by | Read by |
 |---|---|---|
-| `voxel_bits`, `voxel_surfaces` (buffers, 160 KiB and 10 MiB) | the emptying of a cascade, then the triangles (`FRAGMENT_WRITE`) | the light of the voxels, every ray |
+| `voxel_bits`, `voxel_surfaces` (buffers, 162.5 KiB and 10 MiB) | the emptying of a cascade, then the triangles (`FRAGMENT_WRITE`) | the light of the voxels, every ray |
 | `voxel_lights` (30 MiB) | the light of the voxels | every ray |
 | `world_probes` (5.7 MiB) | the probes of the world | the light of the voxels, the gathering |
 | `screen_probes`, `smooth_probes` | the probes of the screen, their smoothing | the smoothing, the gathering of `SCREEN` |
