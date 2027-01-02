@@ -656,7 +656,8 @@ if a:.pressed("menu") { quitGame(); }
 
 The files of the scene are read in the background, the scene played going on meanwhile. With a loading screen
 (`loading-screen` of `project.toml`, a `.gui` file), the screen covers the image at once and the game waits under it, its
-`ProgressBar` of the id `progress` (`max: 1`) told how far the scene is.
+`ProgressBar` of the id `progress` (`max: 1`) told how far the scene is. A screen without a bar moves what it likes by its style
+sheet: the variable `app.loading` goes from 0 to 100, smoothly, `@when (app.loading >= 50) { display: normal; }`.
 
 A node under the root of the scene marked `persistent` ("Kept by the next scene" in the inspector, group *Scenes*) goes
 to the next scene as it is, with the nodes under it: a player and what it holds, the score, a music. When the next scene
