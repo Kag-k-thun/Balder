@@ -1,0 +1,127 @@
+#version 450 core
+#extension GL_GOOGLE_include_directive : enable
+
+// Merge the fields of the instances in the field of the scene: the distance to the closest of them at each voxel of the cascade the frame
+// draws again, a group for 4 voxels on a side going through the instances close to it alone
+
+layout (local_size_x = 64) in;
+
+#include "grid.glsl"
+
+layout (std140, set = 0, binding = 0) uniform Illumination {
+    ivec4 origins [CASCADES];
+    vec3 ambient;
+    float voxel;
+    float environment;
+    uint lit;
+    uint frame;
+    uint reset;
+    float intensity;
+    uint probes;
+    float skyLevel;
+    uint screen;
+    vec3 eye;
+
+    // The slots of the instances to go through
+    uint fields;
+} gi;
+
+// An instance and the field of its mesh (see DistanceFields)
+struct FieldInstance {
+    // The texel of the atlas a place of the world is at
+    vec4 rows [3];
+
+    // The middles of the first and of the last texels of its field, and the length of a distance of 1, 0 for no instance
+    vec4 low;
+    vec4 high;
+
+    // The box of the field in the world
+    vec4 boxMin;
+    vec4 boxMax;
+};
+
+layout (std430, set = 0, binding = 23) readonly buffer FieldInstances {
+    FieldInstance instances [];
+};
+
+layout (set = 0, binding = 24) uniform sampler3D atlas;
+layout (set = 0, binding = 25, r8_snorm) writeonly uniform image3D merged;
+
+// How far the field tells, in voxels (see fields.glsl), and the cells a distance of 1 goes in the atlas
+const float FIELD_REACH = 8.0;
+
+// The instances close to a group at most
+const uint MOST_CLOSE = 64u;
+
+shared uint close [MOST_CLOSE];
+shared uint nbClose;
+
+/**
+ * @returns: the distance a field tells at a texel, in its cells
+ */
+float cellsAt (vec3 texel) {
+    return textureLod (atlas, texel / vec3 (textureSize (atlas, 0)), 0.0).r * FIELD_REACH;
+}
+
+/**
+ * @returns: the distance between a place of the world and the surface of an instance, and through the border of its field further
+ * @info: a mesh may be stretched along an axis, a wall being a cube: the distance is measured in the world along the slope of the field,
+ * exact for a flat surface, and never under the one the axis stretched the least gives
+ */
+float distanceTo (uint i, vec3 p) {
+    FieldInstance f = instances [i];
+    vec3 texel = vec3 (dot (f.rows [0], vec4 (p, 1.0)), dot (f.rows [1], vec4 (p, 1.0)), dot (f.rows [2], vec4 (p, 1.0)));
+    vec3 inside = clamp (texel, f.low.xyz, f.high.xyz);
+    float cells = cellsAt (inside), least = cells * f.low.w / FIELD_REACH, d = least;
+    if (abs (cells) < 0.95 * FIELD_REACH) {
+        vec3 slope;
+        for (int a = 0; a < 3; a++) {
+            vec3 before = inside, after = inside;
+            before [a] = max (before [a] - 0.5, f.low [a]);
+            after [a] = min (after [a] + 0.5, f.high [a]);
+            slope [a] = (cellsAt (after) - cellsAt (before)) / max (after [a] - before [a], 1e-3);
+        }
+
+        float steep = length (slope.x * f.rows [0].xyz + slope.y * f.rows [1].xyz + slope.z * f.rows [2].xyz);
+        float along = cells / max (steep, 1e-6);
+        if (length (slope) > 0.5) d = cells < 0.0 ? min (along, least) : max (along, least);
+    }
+
+    vec3 away = texel - inside;
+    away /= vec3 (length (f.rows [0].xyz), length (f.rows [1].xyz), length (f.rows [2].xyz));
+    float beyond = length (away);
+    return beyond > 0.0 ? length (vec2 (beyond, max (d, 0.0))) : d;
+}
+
+void main () {
+    uint cascade = CASCADES;
+    for (uint c = 0u; c < CASCADES; c++) if (gi.origins [c].w != 0) cascade = c;
+    if (cascade == CASCADES) return;
+
+    uint group = gl_WorkGroupID.x, side = uint (GRID) / 4u, own = gl_LocalInvocationIndex;
+    ivec3 corner = ivec3 (group % side, (group / side) % side, group / (side * side)) * 4;
+    float size = gi.voxel * float (1u << cascade);
+    vec3 low = (vec3 (gi.origins [cascade].xyz + corner) + 0.5) * size, high = low + 3.0 * size;
+
+    // the instances no voxel of the group is farther from than the field tells
+    if (own == 0u) nbClose = 0u;
+    memoryBarrierShared ();
+    barrier ();
+    for (uint i = own; i < gi.fields; i += 64u) {
+        if (instances [i].low.w <= 0.0) continue;
+        vec3 away = max (max (instances [i].boxMin.xyz - high, low - instances [i].boxMax.xyz), vec3 (0.0));
+        if (dot (away, away) < FIELD_REACH * FIELD_REACH * size * size) {
+            uint at = atomicAdd (nbClose, 1u);
+            if (at < MOST_CLOSE) close [at] = i;
+        }
+    }
+
+    memoryBarrierShared ();
+    barrier ();
+
+    ivec3 v = corner + ivec3 (own & 3u, (own >> 2) & 3u, own >> 4);
+    vec3 p = (vec3 (gi.origins [cascade].xyz + v) + 0.5) * size;
+    float d = FIELD_REACH * size;
+    for (uint i = 0u; i < min (nbClose, MOST_CLOSE); i++) d = min (d, distanceTo (close [i], p));
+    imageStore (merged, v + ivec3 (0, 0, cascade * uint (GRID)), vec4 (d / (FIELD_REACH * size)));
+}

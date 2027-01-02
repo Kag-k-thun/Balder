@@ -40,6 +40,9 @@ layout (std140, set = VOXEL_SET, binding = 0) uniform Illumination {
 
     // The position of the camera
     vec3 eye;
+
+    // The instances of the field of the scene, for the pass merging them
+    uint fields;
 } gi;
 
 // The occupancy of the bricks, two words each, a bit by voxel
@@ -120,6 +123,9 @@ struct VoxelHit {
     uint face;
 };
 
+#ifdef BALDER_FIELDS
+#include "fields.glsl"
+#else
 // The steps of a ray at most, a brick or a voxel each
 const int MAX_STEPS = 128;
 
@@ -192,6 +198,7 @@ VoxelHit trace (vec3 origin, vec3 direction, float far) {
 
     return hit;
 }
+#endif
 
 /**
  * @returns: true iif nothing is between two points
