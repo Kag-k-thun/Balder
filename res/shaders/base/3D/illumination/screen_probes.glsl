@@ -9,10 +9,6 @@ const int TILE = 16;
 const uint SCREEN_WORDS = 20u;
 const uint SCREEN_LIGHT = 5u;
 
-struct Harmonics {
-    vec3 c [9];
-};
-
 /**
  * @returns: the values of the nine harmonics in a direction
  */
@@ -24,14 +20,13 @@ float [9] harmonicsOf (vec3 d) {
 }
 
 /**
- * @returns: the light a white surface facing a direction reflects
+ * @returns: how much each of the nine harmonics of the light goes in the one a white surface facing a direction reflects
  */
-vec3 diffuseOf (Harmonics h, vec3 n) {
+float [9] reflectedOf (vec3 n) {
     float y [9] = harmonicsOf (n);
-    vec3 sum = h.c [0] * y [0];
-    for (int i = 1; i < 4; i++) sum += h.c [i] * y [i] * (2.0 / 3.0);
-    for (int i = 4; i < 9; i++) sum += h.c [i] * y [i] * 0.25;
-    return max (sum, vec3 (0.0));
+    for (int i = 1; i < 4; i++) y [i] *= 2.0 / 3.0;
+    for (int i = 4; i < 9; i++) y [i] *= 0.25;
+    return y;
 }
 
 /**
