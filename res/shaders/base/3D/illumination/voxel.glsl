@@ -97,6 +97,9 @@ void main () {
     uint bit = bitIndex (v);
     atomicOr (voxelBits [brickIndex (cascade, v) + (bit >> 5)], 1u << (bit & 31u));
 
+    uint brick = bitIndex (v >> 2);
+    atomicOr (voxelBits [blockIndex (cascade, v) + (brick >> 5)], 1u << (brick & 31u));
+
     // the sides of the voxel the surface is seen from, those of all its triangles kept, its colour being the one of the first
     vec3 n = l > 0.0 ? inNormal / l : vec3 (0.0);
     uint sides = l > 0.0 ? 0u : 63u;

@@ -11,6 +11,12 @@ const int BRICKS = GRID / BRICK;
 const uint BRICK_COUNT = uint (BRICKS * BRICKS * BRICKS);
 const uint VOXEL_COUNT = uint (GRID * GRID * GRID);
 
+// The voxels on a side of a block of bricks, whose occupancy is two words too, a bit by brick, after those of the bricks
+const int BLOCK = BRICK * BRICK;
+const int BLOCKS = GRID / BLOCK;
+const uint BLOCK_COUNT = uint (BLOCKS * BLOCKS * BLOCKS);
+const uint FIRST_BLOCK = 2u * CASCADES * BRICK_COUNT;
+
 /**
  * @returns: an unbounded colour in a word, 9 bits by part and a shared exponent
  */
@@ -41,6 +47,16 @@ vec3 unpackLight (uint v) {
 uint brickIndex (uint cascade, ivec3 v) {
     uvec3 b = (uvec3 (v) & uint (GRID - 1)) >> 2;
     return 2u * (cascade * BRICK_COUNT + b.x + b.y * uint (BRICKS) + b.z * uint (BRICKS * BRICKS));
+}
+
+/**
+ * @returns: the place of the two words of the block holding a voxel
+ * @info: the blocks are aligned on the world and the cascades on the bricks, so a block may hold the bricks of two opposite sides of
+ * its cascade
+ */
+uint blockIndex (uint cascade, ivec3 v) {
+    uvec3 b = (uvec3 (v) & uint (GRID - 1)) >> 4;
+    return FIRST_BLOCK + 2u * (cascade * BLOCK_COUNT + b.x + b.y * uint (BLOCKS) + b.z * uint (BLOCKS * BLOCKS));
 }
 
 /**

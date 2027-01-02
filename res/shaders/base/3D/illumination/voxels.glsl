@@ -99,6 +99,14 @@ bool isSolid (uint cascade, ivec3 v) {
 // The face of a voxel a direction leaves it by is 2 * axis, 1 more toward the negative side
 const vec3 FACES [6] = vec3 [6] (vec3 (1, 0, 0), vec3 (-1, 0, 0), vec3 (0, 1, 0), vec3 (0, -1, 0), vec3 (0, 0, 1), vec3 (0, 0, -1));
 
+/**
+ * @returns: the axis a direction goes along the most
+ */
+uint mainAxis (vec3 d) {
+    d = abs (d);
+    return d.x > d.y ? (d.x > d.z ? 0u : 2u) : (d.y > d.z ? 1u : 2u);
+}
+
 // What a ray hits
 struct VoxelHit {
     // The distance along the ray, the farthest one searched when it hits nothing
@@ -116,7 +124,8 @@ struct VoxelHit {
 const int MAX_STEPS = 128;
 
 /**
- * @returns: what a ray hits first among the voxels, stepping over the empty bricks, from a cascade to the next larger one
+ * @returns: what a ray hits first among the voxels, stepping over the empty blocks and the empty bricks, from a cascade to the next
+ * larger one
  * @params:
  *    - origin: where it starts, in world space, out of the voxel of the surface it leaves
  *    - direction: its unit direction
@@ -138,7 +147,7 @@ VoxelHit trace (vec3 origin, vec3 direction, float far) {
 
     float size = voxelSize (cascade);
     float t = 0.0;
-    uint axis = abs (dir.x) > abs (dir.y) ? (abs (dir.x) > abs (dir.z) ? 0u : 2u) : (abs (dir.y) > abs (dir.z) ? 1u : 2u);
+    uint axis = mainAxis (dir);
 
     // the voxel the ray is in, followed by whole steps rather than found from its place, whose rounding would miss some
     ivec3 v = ivec3 (floor (origin / size));
@@ -152,31 +161,32 @@ VoxelHit trace (vec3 origin, vec3 direction, float far) {
             if (!holds (cascade, v)) return hit;
         }
 
-        uint brick = brickIndex (cascade, v);
-        uint low = voxelBits [brick], high = voxelBits [brick + 1u];
-        bool empty = (low | high) == 0u;
-        if (!empty) {
-            uint bit = bitIndex (v);
-            if ((((bit < 32u ? low : high) >> (bit & 31u)) & 1u) != 0u) {
-                hit.t = t;
-                hit.cascade = cascade;
-                hit.voxel = v;
-                hit.face = axis * 2u + (positive [axis] ? 1u : 0u);
-                return hit;
-            }
+        // the brick and its block read at once, waiting for one then for the other costing more than the block saves
+        uint brick = brickIndex (cascade, v), block = blockIndex (cascade, v), bit = bitIndex (v);
+        uvec2 voxels = uvec2 (voxelBits [brick], voxelBits [brick + 1u]), bricks = uvec2 (voxelBits [block], voxelBits [block + 1u]);
+        if ((((bit < 32u ? voxels.x : voxels.y) >> (bit & 31u)) & 1u) != 0u) {
+            hit.t = t;
+            hit.cascade = cascade;
+            hit.voxel = v;
+            hit.face = axis * 2u + (positive [axis] ? 1u : 0u);
+            return hit;
         }
 
-        // the sides the ray leaves the brick, or the voxel, by
-        ivec3 low3 = empty ? (v & ~3) : v;
-        int side = empty ? BRICK : 1;
-        vec3 edge = vec3 (low3 + mix (ivec3 (0), ivec3 (side), positive)) * size;
-        vec3 leave = (edge - origin) * inverse;
+        int side = (voxels.x | voxels.y) != 0u ? 1 : ((bricks.x | bricks.y) != 0u ? BRICK : BLOCK);
+
+        // the sides the ray leaves the block, the brick or the voxel by, a block going on past the sides of its cascade
+        ivec3 low = v & ~(side - 1), high = low + side;
+        if (side == BLOCK) {
+            low = max (low, gi.origins [cascade].xyz);
+            high = min (high, gi.origins [cascade].xyz + GRID);
+        }
+
+        vec3 leave = (vec3 (mix (low, high, positive)) * size - origin) * inverse;
         axis = leave.x < leave.y ? (leave.x < leave.z ? 0u : 2u) : (leave.y < leave.z ? 1u : 2u);
         t = max (leave [axis], t);
 
-        ivec3 next = ivec3 (floor ((origin + dir * t) / size));
-        next = clamp (next, low3, low3 + side - 1);
-        next [axis] = positive [axis] ? low3 [axis] + side : low3 [axis] - 1;
+        ivec3 next = clamp (ivec3 (floor ((origin + dir * t) / size)), low, high - 1);
+        next [axis] = positive [axis] ? high [axis] : low [axis] - 1;
         v = next;
     }
 
