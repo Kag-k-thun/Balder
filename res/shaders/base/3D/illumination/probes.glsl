@@ -20,7 +20,7 @@ const uint NO_PROBE = 0u;
 // How far from the camera a cascade is always there, however far it is from following it, and where it starts leaving its place to the
 // next one before, in steps of the probes
 const float FOLLOWED = 5.0;
-const float LEAVES = 2.5;
+const float LEAVES = 1.0;
 
 layout (std430, set = VOXEL_SET, binding = 4) PROBE_ACCESS buffer Probes {
     uint probes [];
