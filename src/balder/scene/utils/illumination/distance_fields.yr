@@ -1,0 +1,259 @@
+in distance_fields;
+
+use balder::core::_;
+use balder::core::application::window;
+use balder::core::shader::texture;
+use balder::core::shader::buffers::objects;
+use balder::math::{bounds, matrix, vector};
+use balder::scene::utils::illumination::{clipmap, mesh_field};
+use balder::utils::log;
+
+use std::math;
+use std::algorithm::comparison;
+
+/**
+ * The most cells of the field of a mesh on an axis, a place in the atlas being as large, and the places on each axis of the atlas
+ * */
+def CELLS  = 32u32;
+def PLACES = 8u32;
+
+/**
+ * The instances having a field at most, and the size of what the shaders read of each (the FieldInstance struct of fields.glsl)
+ * */
+def MOST_INSTANCES  = 4096us;
+def INSTANCE_STRIDE = 112us;
+
+/**
+ * The offsets in an instance: the rows taking a place of the world to the atlas, the first then the last texel of its field with the
+ * length of a distance of 1 in the first, and the box of the field in the world
+ * */
+def ROWS_OFFSET    = 0us;
+def LOW_OFFSET     = 48us;
+def HIGH_OFFSET    = 64us;
+def BOX_MIN_OFFSET = 80us;
+def BOX_MAX_OFFSET = 96us;
+
+/**
+ * The cells a distance of 1 goes in the atlas: further, a field tells this much
+ * */
+pub def FIELD_REACH = 8.0f;
+
+/**
+ * The place of the field of a mesh in the atlas, and the instances having it
+ * */
+record PlacedField {
+    pub let field: &MeshField;
+    pub let place: u32;
+    pub let mut count: usize = 0us;
+
+    pub self (field: &MeshField, place: u32)
+        with field = field
+        , place = place
+    {}
+}
+
+/**
+ * The fields of the meshes of a scene and where their instances are, read by the rays of the global illumination, and the field of the
+ * whole scene around the camera they are merged in (see fields_compose.comp)
+ * @info: the meshes whose vertices move have none
+ * */
+@final
+pub class DistanceFields {
+
+    let dmut _window: &Window;
+
+    // The fields of the meshes, each in its place
+    pub let dmut atlas: &VolumeTexture;
+
+    // The distance to the closest surface around the camera, a cascade after the other along z
+    pub let dmut merged: &VolumeTexture;
+
+    // Where the instances are
+    pub let dmut instances: &ObjectStorage;
+
+    // The fields by the uniq id of their geometry, and the places left, from the last
+    let dmut _fields: [usize => PlacedField] = copy [];
+    let mut _places: [u32] = copy [PLACES * PLACES * PLACES - 1u32 - i for i in 0u32 .. PLACES * PLACES * PLACES];
+
+    // The slot and the geometry of each instance, by its uniq id
+    let dmut _slots: [usize => (u32, usize)] = copy [];
+
+    // One more than the highest slot ever used
+    let mut _count: u32 = 0u32;
+
+    // True once an instance was left out, told once
+    let mut _isFull: bool = false;
+
+    /**
+     * @params:
+     *    - window: the window of the scene
+     * */
+    pub self (dmut window: &Window)
+        with _window = alias window
+        , atlas = copy VolumeTexture(
+            alias window:.getVulkanDevice(),
+            CELLS * PLACES,
+            CELLS * PLACES,
+            CELLS * PLACES,
+            1.0f,
+        )
+        , merged = copy VolumeTexture(
+            alias window:.getVulkanDevice(),
+            cast!u32(VOXEL_GRID),
+            cast!u32(VOXEL_GRID),
+            cast!u32(VOXEL_GRID) * cast!u32(VOXEL_CASCADES),
+            1.0f,
+        )
+        , instances = copy ObjectStorage(alias window:.getVulkanDevice(), INSTANCE_STRIDE, capacity-> MOST_INSTANCES)
+        throws BalderError
+    {}
+
+    /**
+     * @returns: the slots the shaders go through, those of the instances among them
+     * */
+    @field
+    pub fn count(self)-> u32 {
+        self._count
+    }
+
+    /**
+     * @returns: true iif an instance has its field
+     * */
+    pub fn contains(self, uid: usize)-> bool {
+        self._slots[uid].hasValue
+    }
+
+    /**
+     * Add an instance, the field of its mesh being put in the atlas the first time
+     * @params:
+     *    - uid: the uniq id of the instance
+     *    - geometry: the one of its mesh
+     *    - field: the field of its mesh
+     *    - world: where it is
+     * */
+    pub fn insert(mut self, uid: usize, geometry: usize, field: &MeshField, world: mat4)
+        throws BalderError
+    {
+        if uid in self._slots { self:.remove(uid); }
+        if self._slots.len >= MOST_INSTANCES || (geometry !in self._fields && self._places.len == 0us) {
+            if !self._isFull {
+                log::warn #("DistanceFields", "No room is left for the fields of some meshes, which light nothing");
+            }
+            self._isFull = true;
+            return;
+        }
+
+        if geometry !in self._fields {
+            let place = self._places[self._places.len - 1us];
+            self.atlas:.update(cornerOf(place), field.size, packed(field));
+            self._places = copy self._places[0us .. self._places.len - 1us];
+            self._fields[geometry] = PlacedField(field, place);
+        }
+
+        if let Ok(mut f) = self._fields[geometry] {
+            f.count += 1us;
+            self._fields[geometry] = f;
+        }
+
+        let slot = self.instances:.alloc();
+        self._slots[uid] = (slot, geometry);
+        self._count = comparison::max(self._count, slot + 1u32);
+        self:.placeAt(uid, world);
+    }
+
+    /**
+     * Move an instance
+     * */
+    pub fn placeAt(mut self, uid: usize, world: mat4) {
+        if let Ok((slot, geometry)) = self._slots[uid] {
+            if let Ok(f) = self._fields[geometry] {
+                let corner = cornerOf(f.place), field = f.field;
+                let first = makeVec3(cast!f32(corner[0]), cast!f32(corner[1]), cast!f32(corner[2]));
+                let size  = makeVec3(cast!f32(field.size[0]), cast!f32(field.size[1]), cast!f32(field.size[2]));
+
+                // a texel being a cell
+                let inv = world.inversed(), by = 1.0f / field.cell;
+                let at = first - field.origin * by;
+                let rows = [
+                    makeVec4(inv.a1 * by, inv.a2 * by, inv.a3 * by, inv.a4 * by + at.x),
+                    makeVec4(inv.b1 * by, inv.b2 * by, inv.b3 * by, inv.b4 * by + at.y),
+                    makeVec4(inv.c1 * by, inv.c2 * by, inv.c3 * by, inv.c4 * by + at.z),
+                ];
+                for i in 0us .. 3us { self.instances:.setData(slot, ROWS_OFFSET + i * 16us, rows[i]); }
+
+                let reach = FIELD_REACH * field.cell * leastScale(world);
+                let box   = Aabb(field.origin, field.origin + size * field.cell).transformed(world);
+                self.instances:.setData(slot, LOW_OFFSET, makeVec4(first + 0.5f, reach));
+                self.instances:.setData(slot, HIGH_OFFSET, makeVec4(first + size - 0.5f, 0.0f));
+                self.instances:.setData(slot, BOX_MIN_OFFSET, makeVec4(box.min, 0.0f));
+                self.instances:.setData(slot, BOX_MAX_OFFSET, makeVec4(box.max, 0.0f));
+            }
+        }
+    }
+
+    /**
+     * Remove an instance, the field of its mesh leaving the atlas with the last one
+     * */
+    pub fn remove(mut self, uid: usize) {
+        if let Ok((slot, geometry)) = self._slots[uid] {
+            // a reach of 0 is no instance
+            self.instances:.setData(slot, LOW_OFFSET, makeVec4(0.0f, 0.0f, 0.0f, 0.0f));
+            self.instances:.free(slot);
+            self._slots:.remove(uid);
+            if let Ok(mut f) = self._fields[geometry] {
+                f.count -= 1us;
+                if f.count == 0us {
+                    self._places ~= [f.place];
+                    self._fields:.remove(geometry);
+                } else { self._fields[geometry] = f; }
+            }
+        }
+    }
+
+    impl Disposable {
+
+        /**
+         * Retire the textures and the instances with the frames using them
+         * */
+        pub over dispose(mut self) {
+            self._window:.retire(alias self.atlas);
+            self._window:.retire(alias self.merged);
+            self._window:.retire(alias self.instances);
+        }
+    }
+}
+
+/**
+ * @returns: the first texel of a place of the atlas
+ * */
+pub fn cornerOf(place: u32)-> [u32; 3] {
+    [
+        (place % PLACES) * CELLS,
+        ((place / PLACES) % PLACES) * CELLS,
+        (place / (PLACES * PLACES)) * CELLS,
+    ]
+}
+
+/**
+ * @returns: the distances of a field as the atlas holds them, FIELD_REACH cells being 127
+ * */
+pub fn packed(field: &MeshField)-> [i8] {
+    let dmut res = copy [0i8; field.distances.len];
+    let by       = 127.0f / (FIELD_REACH * field.cell);
+    for i, d in field.distances {
+        let v = d * by;
+        res[i] = if v >= 127.0f { 127i8 } else if v <= -127.0f { -127i8 } else { cast!i8(cast!i32(math::round(v))) };
+    }
+
+    res
+}
+
+/**
+ * @returns: the least length a world gives a unit vector of an axis: a distance times it is never too far
+ * */
+fn leastScale(world: mat4)-> f32 {
+    let x = makeVec3(world.a1, world.b1, world.c1).length();
+    let y = makeVec3(world.a2, world.b2, world.c2).length();
+    let z = makeVec3(world.a3, world.b3, world.c3).length();
+    comparison::min(x, comparison::min(y, z))
+}
