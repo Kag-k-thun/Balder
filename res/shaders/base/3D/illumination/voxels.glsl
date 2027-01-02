@@ -43,6 +43,9 @@ layout (std140, set = VOXEL_SET, binding = 0) uniform Illumination {
 
     // The instances of the field of the scene, for the pass merging them
     uint fields;
+
+    // How much the lights changed just before, from 0 to 1: the light gathered before is forgotten sooner
+    float changed;
 } gi;
 
 // The occupancy of the bricks, two words each, a bit by voxel
@@ -63,6 +66,18 @@ layout (std430, set = VOXEL_SET, binding = 2) VOXEL_SURFACE_ACCESS buffer VoxelS
 layout (std430, set = VOXEL_SET, binding = 3) VOXEL_LIGHT_ACCESS buffer VoxelLights {
     uint voxelLights [];
 };
+
+#ifdef BRICK_MARKS_ACCESS
+// The frames each brick was lit at last, and its light read at last by what the camera sees
+struct BrickMarks {
+    uint lit;
+    uint seen;
+};
+
+layout (std430, set = VOXEL_SET, binding = 27) BRICK_MARKS_ACCESS buffer Marks {
+    BrickMarks marks [];
+};
+#endif
 
 /**
  * @returns: the side of a voxel of a cascade, in world units
@@ -262,5 +277,8 @@ VoxelHit traceFrom (vec3 origin, vec3 direction) {
  * @returns: the light a voxel hit reflects toward where the ray comes from
  */
 vec3 lightOf (VoxelHit hit) {
+#ifdef MARKS_SEEN
+    marks [brickIndex (hit.cascade, hit.voxel) >> 1].seen = gi.frame;
+#endif
     return unpackLight (voxelLights [voxelIndex (hit.cascade, hit.voxel) * 6u + hit.face]);
 }

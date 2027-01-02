@@ -2,6 +2,7 @@ in illumination;
 
 pub mod ::clipmap;
 pub mod ::distance_fields;
+pub mod ::light_state;
 pub mod ::mesh_field;
 pub mod ::mode;
 pub mod ::pass;
@@ -39,6 +40,7 @@ def RAW_GATHERED = "raw_diffuse"; // the same before the blend with the frames b
 def RAW_REFLECTED = "raw_specular";
 def KEPT_GATHERED = "kept_diffuse"; // the one of the frame before
 def KEPT_REFLECTED = "kept_specular";
+def BRICK_MARKS    = "brick_marks";
 def SEEN           = "seen_light"; // the light the camera saw at the frame before
 def FIELD_STATE = "field_state"; // orders the passes reading the field of the scene after the one merging it
 
@@ -50,6 +52,7 @@ def VOXELS_COUNT        = VOXEL_CASCADES * 64us * 64us * 64us;
 def BITS_SIZE           = VOXELS_COUNT / 8us + VOXELS_COUNT / 512us;
 def SURFACES_SIZE       = VOXELS_COUNT * 8us;
 def LIGHTS_SIZE         = VOXELS_COUNT * 24us;
+def MARKS_SIZE          = VOXELS_COUNT / 64us * 8us;
 def PROBES_COUNT        = VOXEL_CASCADES * 16us * 16us * 16us;
 def PROBES_SIZE         = PROBES_COUNT * 292us;
 def SCREEN_PROBE_SIZE   = 80us;
@@ -72,7 +75,7 @@ def RAYS_A_PROBE = 64u32;
 /**
  * The offsets of the parameters in their uniform buffer, after the place of each cascade (the Illumination block of voxels.glsl)
  * */
-def PARAMS_SIZE        = 144us;
+def PARAMS_SIZE        = 160us;
 def AMBIENT_OFFSET     = 80us;
 def VOXEL_OFFSET       = 92us;
 def ENVIRONMENT_OFFSET = 96us;
@@ -85,6 +88,7 @@ def SKY_LEVEL_OFFSET   = 120us;
 def SCREEN_OFFSET      = 124us;
 def EYE_OFFSET         = 128us;
 def FIELDS_OFFSET      = 140us;
+def CHANGED_OFFSET     = 144us;
 
 /**
  * The level of the environment the rays missing every surface read: the probes have few of them, a sharper one would make them noisy
@@ -96,6 +100,17 @@ def SKY_LEVEL = 3.0f;
  * every 16 frames or more
  * */
 def SETTLE_FRAMES = 200u32;
+
+/**
+ * The frames the light gathered before is forgotten sooner in after the lights changed, and those it is less and less after them
+ * */
+def STIRRED_FRAMES = 24u32;
+def CALMING_FRAMES = 24u32;
+
+/**
+ * The frames more when an instance emitting light changed, for its voxels to be drawn again
+ * */
+def DRAWING_FRAMES = 20u32;
 
 /**
  * The format of the light gathered
@@ -168,6 +183,13 @@ pub class GlobalIllumination {
     prot { // frames
 
         let mut _frame: u32 = 0u32;
+
+        // The lights by their uniq ids, and the frames left to forget sooner what they gave before (see onLight)
+        let dmut _lights: [usize => LightState] = copy [];
+        let mut _stirred: u32                   = 0u32;
+
+        // The times an instance emitting light began or stopped lighting the others, as last told (see onGlows)
+        let mut _glows: usize = 0us;
 
         // True for the next frame to forget those before
         let mut _reset: bool = true;
@@ -535,6 +557,7 @@ pub class GlobalIllumination {
             (named(VOXEL_SURFACES, s), SURFACES_SIZE),
             (named(VOXEL_LIGHTS, s), LIGHTS_SIZE),
             (named(WORLD_PROBES, s), PROBES_SIZE),
+            (named(BRICK_MARKS, s), MARKS_SIZE),
         ];
 
         if isFine(mode) {
@@ -640,6 +663,7 @@ pub class GlobalIllumination {
                               ("voxel_bits", bits, Usage::STORAGE_READ),
                               ("voxel_surfaces", surfaces, Usage::STORAGE_READ),
                               ("voxel_lights", lights, Usage::STORAGE_READ_WRITE),
+                              ("brick_marks", named(BRICK_MARKS, s), Usage::STORAGE_READ_WRITE),
                               ("probes", probes, Usage::STORAGE_READ),
                           ] ~ state,
                 width-> LIT,
@@ -679,6 +703,7 @@ pub class GlobalIllumination {
                                   ("voxel_surfaces", surfaces, Usage::STORAGE_READ),
                                   ("voxel_lights", lights, Usage::STORAGE_READ),
                                   ("screen_probes", traced, Usage::STORAGE_WRITE),
+                                  ("brick_marks", named(BRICK_MARKS, s), Usage::STORAGE_READ_WRITE),
                               ] ~ state,
                     samples-> view ~ [("seen", seen), ("velocity", sources.velocity)],
                     width-> tilesOf(sources.width) * RAYS_A_PROBE,
@@ -802,6 +827,44 @@ pub class GlobalIllumination {
      */
 
     /**
+     * Tell that a light entered, changed or left: when it changed a lot at once, the light gathered before is forgotten sooner for some
+     * frames, the noise it has then being shorter than what it would show of the past
+     * @info: a flame going up and down, or the sun going slowly, changes nothing: the frames blended follow them
+     * @params:
+     *    - uid: the uniq id of the light
+     *    - state: what it is from now on, none when it leaves
+     * */
+    pub fn onLight(mut self, uid: usize, state: (LightState)?) {
+        let isSudden = if let Ok(now) = state {
+            if let Ok(before) = self._lights[uid] { now.isFarFrom(before) } else { true }
+        } else { true };
+
+        if let Ok(now) = state { self._lights[uid] = now; } else { self._lights:.remove(uid); }
+
+        if isSudden { self._stirred = STIRRED_FRAMES + CALMING_FRAMES; }
+    }
+
+    /**
+     * Forget sooner the light gathered before, as onLight, when an instance emitting light began or stopped lighting the others
+     * @params:
+     *    - count: the times one did (see VisibilityScene.glows)
+     * */
+    pub fn onGlows(mut self, count: usize) {
+        if count == self._glows { return; }
+
+        self._glows = count;
+        self._stirred = DRAWING_FRAMES + STIRRED_FRAMES + CALMING_FRAMES;
+    }
+
+    /**
+     * @returns: how much the lights changed just before, from 0 to 1
+     * */
+    @field
+    pub fn changed(self)-> f32 {
+        if self._stirred >= CALMING_FRAMES { 1.0f } else { cast!f32(self._stirred) / cast!f32(CALMING_FRAMES) }
+    }
+
+    /**
      * Write the parameters of the frame being submitted, the cascade it draws again among them, the frames being drawn continuously
      * after a change until the light settles
      * @params:
@@ -840,6 +903,7 @@ pub class GlobalIllumination {
             ubo:.setFrameData(ENVIRONMENT_OFFSET, self._environment);
             ubo:.setFrameData(LIT_OFFSET, if self._isLit { 1u32 } else { 0u32 });
             ubo:.setFrameData(FRAME_OFFSET, self._frame);
+            ubo:.setFrameData(CHANGED_OFFSET, self.changed);
             ubo:.setFrameData(RESET_OFFSET, if self._reset { 1u32 } else { 0u32 });
             ubo:.setFrameData(INTENSITY_OFFSET, self._intensity);
             ubo:.setFrameData(PROBES_OFFSET, TRACED);
@@ -847,6 +911,7 @@ pub class GlobalIllumination {
             ubo:.setFrameData(SCREEN_OFFSET, if isFine(self._mode) { 1u32 } else { 0u32 });
         }
 
+        if self._stirred != 0u32 { self._stirred -= 1u32; }
         self._frame += 1u32;
         self._reset = false;
     }

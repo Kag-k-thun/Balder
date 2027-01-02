@@ -1,5 +1,6 @@
 // Light the voxels: each of their faces that is not against another one, by the lights it sees and by the probes, which give it the
-// light the other voxels reflected at the frames before. A frame lights one brick out of TURNS, and those of a cascade drawn again
+// light the other voxels reflected at the frames before. A frame lights one brick out of TURNS, the one waiting
+// for it the most, and those of a cascade drawn again
 
 layout (local_size_x = 64) in;
 
@@ -7,14 +8,22 @@ layout (local_size_x = 64) in;
 #define VOXEL_BITS_ACCESS readonly
 #define VOXEL_LIGHT_ACCESS writeonly
 #define PROBE_ACCESS readonly
+#define BRICK_MARKS_ACCESS
 #include "voxels.glsl"
 #include "probes.glsl"
 
 #define LIGHTING_SET 0
 #include "../lighting/lights.glsl"
 
-// The frames all the bricks are lit in
+// The bricks a group chooses one of
 const uint TURNS = 16u;
+
+// How many times faster the wait of a brick counts while what the camera sees reads its light, and the frames it does after that
+const uint SEEN_SOONER = 8u;
+const uint SEEN_LATELY = 32u;
+
+// The wait of the brick chosen, its place among those of the group in the low bits, 0 when they are all empty
+shared uint chosen;
 
 // The most a surface reflects, so that the light going back and forth always fades
 const float MOST_REFLECTED = 0.9;
@@ -63,10 +72,27 @@ vec3 direct (vec3 p, vec3 n, float size) {
 }
 
 void main () {
-    // the first groups light the bricks of the turn, the others those of the cascade drawn again, one at most
-    uint group = gl_WorkGroupID.x;
+    // the first groups choose a brick each, the others light those of the cascade drawn again, one at most
+    uint group = gl_WorkGroupID.x, own = gl_LocalInvocationIndex;
     uint turned = CASCADES * BRICK_COUNT / TURNS;
-    uint brick = group * TURNS + gi.frame % TURNS;
+    if (own == 0u) chosen = 0u;
+    memoryBarrierShared ();
+    barrier ();
+
+    if (group < turned && own < TURNS) {
+        uint b = group * TURNS + own;
+        if ((voxelBits [b * 2u] | voxelBits [b * 2u + 1u]) != 0u) {
+            uint wait = min (gi.frame - marks [b].lit, 1u << 20);
+            if (gi.frame - marks [b].seen < SEEN_LATELY) wait *= SEEN_SOONER;
+            atomicMax (chosen, ((wait + 1u) << 4) | own);
+        }
+    }
+
+    memoryBarrierShared ();
+    barrier ();
+
+    uint brick = group * TURNS + (chosen & (TURNS - 1u));
+    if (group < turned && chosen == 0u) return;
     if (group >= turned) {
         uint drawn = CASCADES;
         for (uint c = 0u; c < CASCADES; c++) if (gi.origins [c].w != 0) drawn = c;
@@ -75,7 +101,7 @@ void main () {
     }
 
     uint cascade = brick / BRICK_COUNT;
-    uint own = gl_LocalInvocationIndex;
+    if (own == 0u) marks [brick].lit = gi.frame;
     if ((voxelBits [brick * 2u + (own >> 5)] & (1u << (own & 31u))) == 0u) return;
 
     // the voxel the cascade has at this place

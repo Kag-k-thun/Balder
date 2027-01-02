@@ -19,6 +19,9 @@ const float PI = 3.14159265359;
 const float BLEND = 0.1;
 const float CHANGED_BLEND = 0.35;
 
+// The same while the lights just changed, all of them going the same way then
+const float STIRRED_BLEND = 0.6;
+
 /**
  * @returns: the weight of a ray in the depth of a direction, the cosine between them to the 64: wider, the rays passing by the sides of
  * a wall would make it farther, and the light would go through its corners
@@ -156,6 +159,7 @@ void main () {
             float a = dot (old.mean.rgb, vec3 (1.0)), b = dot (l.mean.rgb, vec3 (1.0));
             if (!isnan (a) && !isinf (a)) {
                 float blend = abs (a - b) > 0.5 * max (a, b) ? CHANGED_BLEND : BLEND;
+                blend = mix (blend, STIRRED_BLEND, gi.changed);
                 scale (l, blend);
                 add (l, old, 1.0 - blend);
             }

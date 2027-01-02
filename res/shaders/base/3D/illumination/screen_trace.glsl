@@ -5,6 +5,8 @@ layout (local_size_x = 64) in;
 #define VOXEL_SET 0
 #define VOXEL_BITS_ACCESS readonly
 #define VOXEL_LIGHT_ACCESS readonly
+#define BRICK_MARKS_ACCESS writeonly
+#define MARKS_SEEN
 #include "voxels.glsl"
 #include "sky.glsl"
 #include "screen.glsl"
