@@ -208,6 +208,50 @@ bool isBehind (VoxelHit hit) {
 }
 
 /**
+ * Turn a hit toward a side the surface of the voxel is seen from, the one the ray goes against the most, when it has one: the voxels
+ * are entered by any of their sides, those of a corner by the edge of the surface
+ * @returns: false iif the ray goes against none of them, any of its sides being kept then, rather than one nothing lights: it leaves
+ * the surface from behind, or comes from the inside of a solid
+ */
+bool faceSurface (inout VoxelHit hit, vec3 direction) {
+    uint sides = voxelSurfaces [voxelIndex (hit.cascade, hit.voxel)].x >> 24;
+    if (((sides >> hit.face) & 1u) != 0u) return true;
+
+    uvec3 faces = uvec3 (0u, 2u, 4u) + uvec3 (greaterThan (direction, vec3 (0.0)));
+    vec3 against = abs (direction) * vec3 ((uvec3 (sides) >> faces) & 1u);
+    bool isAgainst = against.x + against.y + against.z > 0.0;
+    hit.face = isAgainst ? faces [mainAxis (against)] : uint (max (findLSB (sides), 0));
+    return isAgainst;
+}
+
+/**
+ * @returns: what a ray leaving a surface hits first, on a side it is lit: in a corner the ray starts in the voxels of the other
+ * surface, which it hits when it goes toward it and leaves otherwise
+ * @params:
+ *    - origin: where it starts, in world space, off the surface
+ */
+VoxelHit traceFrom (vec3 origin, vec3 direction) {
+    VoxelHit start;
+    start.t = 0.0;
+    start.cascade = cascadeOf (origin, 0.01);
+    if (start.cascade != CASCADES) {
+        start.voxel = ivec3 (floor (origin / voxelSize (start.cascade)));
+        uint axis = mainAxis (direction);
+        start.face = axis * 2u + (direction [axis] > 0.0 ? 1u : 0u);
+        if (isSolid (start.cascade, start.voxel)) {
+            if (faceSurface (start, direction)) return start;
+
+            // two voxels further, those of a surface being as thick as it
+            origin += direction * 2.0 * voxelSize (start.cascade);
+        }
+    }
+
+    VoxelHit hit = trace (origin, direction, 1e6);
+    if (hit.cascade != CASCADES) faceSurface (hit, direction);
+    return hit;
+}
+
+/**
  * @returns: the light a voxel hit reflects toward where the ray comes from
  */
 vec3 lightOf (VoxelHit hit) {

@@ -77,7 +77,7 @@ vec3 lightAlong (vec3 world, vec3 n, vec3 direction, float far, int steps, float
     if (!march (world + n * 0.02 * gi.voxel, direction, far, steps, jitter, reached, light)) {
         uint cascade = min (cascadeOf (world, 1.0), CASCADES - 1u);
         vec3 from = world + n * voxelSize (cascade) * 1.25 + direction * reached;
-        VoxelHit hit = trace (from, direction, 1e6);
+        VoxelHit hit = traceFrom (from, direction);
         light = hit.cascade == CASCADES ? sky (direction, level) : lightOf (hit);
     }
 
