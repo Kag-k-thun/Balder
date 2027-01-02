@@ -609,18 +609,19 @@ GPU depending on the power given to it.
 
 `Scene.globalIllumination` lights the surfaces by the light they reflect on each other, by those which emit it and by the sky they see, in
 place of the ambient light: a red wall tints the floor, a cellar is dark, a fire behind a corner glows on the wall. Nothing is
-precomputed. There are two ways (`IlluminationMode`, `./bounce` shows both, `1`, `2` and `3` going from one to the next):
+precomputed. There are three ways (`IlluminationMode`, `./bounce` shows them, `1` to `4` going from one to the next):
 
 | Mode | How the light is gathered | What it gives |
 |---|---|---|
 | `PROBES` | the 4 probes of the world around each pixel, 8 where walls hide them | the fast one: no noise, a cost which hardly depends on the scene; the reflections are those of the sky, as far as it is seen, and a blurry light |
 | `SCREEN` | probes on the surfaces the camera sees, as Lumen does | the fine one: the light of small things, the contacts, the reflections of smooth surfaces |
+| `FIELDS` | as `SCREEN`, the rays going through the distances to the surfaces of the meshes in place of the voxels | the same picture, to be compared with it |
 
 `illuminationIntensity` scales the light bounced, `illuminationVoxel` is the side of the smallest voxels (0.25 by default), which reach 512 times it
 around the camera. A wall thinner
 than a voxel may let some light through.
 
-Both share the same world (`GlobalIllumination`, `scene/utils/illumination`, the shaders in `base/3D/illumination`):
+All share the same world (`GlobalIllumination`, `scene/utils/illumination`, the shaders in `base/3D/illumination`):
 
 - **The voxels.** Five cascades of 64 voxels on a side around the camera, each twice as large as the one before (`VoxelClipmap`), hold what
   the casters *staying still* look like: a bit by voxel, its colour, the light it emits, and the sides it is seen from. They are drawn by
@@ -631,18 +632,19 @@ Both share the same world (`GlobalIllumination`, `scene/utils/illumination`, the
   of 4 voxels on a side, 4 bricks on a side by block: a ray (`trace`) goes through an empty block, then an empty brick, at once. A ray starting in a
   solid it leaves, in a corner, starts again further, and one hitting a voxel by a side nothing lights reads the side facing it (`traceFrom`):
   the corners would be dark otherwise. `DebugView::VOXELS` shows them while `PROBES` runs.
-- **Their light** (`light.comp`). A sixteenth of the bricks is lit again at each frame, and the whole cascade just drawn: the lights of the scene,
+- **Their light** (`light.glsl`). One brick out of sixteen is lit again at each frame, the one waiting the most, those the camera sees the light of
+  counting eight times more (`brick_marks`), and the whole cascade just drawn: the lights of the scene,
   their shadows traced among the voxels, and the light of the probes, which makes the light bounce again and again.
-- **The probes** (`probes.comp`). 16 by 16 by 16 in each cascade, 512 traced by a frame, half of them in the first cascade, of 64 rays. What is read goes from a cascade to the next by the distance
+- **The probes** (`probes_pass.glsl`). 16 by 16 by 16 in each cascade, 512 traced by a frame, half of them in the first cascade, of 64 rays. What is read goes from a cascade to the next by the distance
   to the camera, not to their sides, which jump after it. A probe holds the light around it (two
   bands of spherical harmonics, and the share of the sky), and the distances it sees, which tell whether it sees a point (DDGI): without them
   the light would go through the walls. Those seeing the back of the surfaces are inside a solid, and dropped. A distance which changes a lot
   is taken at once, a wall just loaded letting the light through otherwise.
 
-`PROBES` then gathers at half the size of the image (`gather.comp`). `SCREEN` has a probe each 16 pixels (`screen_trace.comp`), half of them traced again
+`PROBES` then gathers at half the size of the image (`gather.comp`). `SCREEN` and `FIELDS` have a probe each 16 pixels (`screen_trace.glsl`), half of them traced again
 at each frame as a checkerboard, whose 64 rays
 follow the screen first, in the light of the frame before (`seen_light`), then the voxels, then the sky; they are smoothed with their
-neighbours, read by each pixel with a ray of its own for the reflection (`screen_gather.comp`), and blended with the frames before
+neighbours, read by each pixel with a ray of its own for the reflection (`screen_gather.glsl`), and blended with the frames before
 (`temporal.comp`). The composition upsamples the result itself (`readGathered`), as it does for the ambient occlusion, which still shades it:
 writing it at the size of the image first cost more than gathering it.
 
@@ -652,10 +654,29 @@ up to 64 on what is still in the image, 16 on what moves or where the light chan
 four pixels at each frame, but on the borders, where it is always the nearest (`drawnTexel`), and the depth is blended as the light is,
 the composition choosing the texels of a border by it.
 
+When a light is switched, moved or turned at once (`LightState`), or a mesh emitting light comes, goes or stops (`VisibilityScene.glows`), what was
+gathered before is forgotten sooner for some frames in every mode (`changed` of the parameters): the probes take most of what they trace, and 5 frames at most are
+blended. A light changing little by little, a flame or the sun going down, does not count: the noise would show.
+
+### The distance fields
+
+`FIELDS` keeps the voxels for the light of the surfaces, and finds these by sphere tracing (`fields.glsl`):
+
+- **The field of a mesh** (`MeshField`, `MeshGeometry.field`) is the signed distance to its surface in a grid of 32 cells on a side at most, computed
+  on the CPU the first time the mesh is needed: some tens of milliseconds, 200 for 100 000 triangles. `settleFields` gives it 4 ms by tick, a mesh at least, the
+  rays going through it meanwhile. A mesh releasing its triangles once uploaded (`Scene.keepsTriangles`) before the scene is in this mode has none: the
+  mode is to be chosen before the nodes enter the scene.
+- **The fields of a scene** (`DistanceFields`) put them in an atlas (256 on a side, 512 meshes) and the instances staying still in a buffer (4096). What moves
+  leaves until it stays still, and the skinned meshes have none.
+- **The field of the scene** (`fields_compose.comp`) merges those around the camera in five cascades of 64 on a side, at the places of the voxels, when a
+  cascade is drawn again. The passes tracing rays are compiled twice, `light.glsl`, `probes_pass.glsl`, `screen_trace.glsl` and `screen_gather.glsl` being the
+  bodies of both.
+
 | Resource | Written by | Read by |
 |---|---|---|
 | `voxel_bits`, `voxel_surfaces` (buffers, 162.5 KiB and 10 MiB) | the emptying of a cascade, then the triangles (`FRAGMENT_WRITE`) | the light of the voxels, every ray |
 | `voxel_lights` (30 MiB) | the light of the voxels | every ray |
+| `brick_marks` (160 KiB) | the light of the voxels (when a brick was lit), the probes of the screen (when it was seen) | the light of the voxels |
 | `world_probes` (5.7 MiB) | the probes of the world | the light of the voxels, the gathering |
 | `screen_probes`, `smooth_probes` | the probes of the screen, their smoothing | the smoothing, the gathering of `SCREEN` |
 | `gathered_diffuse`, `gathered_specular` (half the size, the depth and the share of the sky in alpha) | the gathering, or the blend of the frames | the composition |
