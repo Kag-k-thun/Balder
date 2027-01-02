@@ -27,17 +27,21 @@ bool march (vec3 origin, vec3 direction, float far, int steps, float jitter, out
 
     ivec2 size = textureSize (depthTex, 0);
     float before = 0.0;
+
+    // the places of the ray are on a line in the clip space and in the view too
+    vec4 clipStart = camera.viewProj * vec4 (origin, 1.0), clipAlong = camera.viewProj * vec4 (direction, 0.0);
+    vec3 inward = vec3 (camera.view [0].z, camera.view [1].z, camera.view [2].z);
+    float depthStart = dot (inward, origin) + camera.view [3].z, depthAlong = dot (inward, direction);
     for (int i = 0; i < steps; i++) {
         float share = (float (i) + 0.3 + 0.7 * jitter) / float (steps);
         float t = far * share * share;
-        vec3 p = origin + direction * t;
-        vec4 clip = camera.viewProj * vec4 (p, 1.0);
+        vec4 clip = clipStart + clipAlong * t;
         vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
         if (clip.w <= 0.0 || any (lessThan (uv, vec2 (0.0))) || any (greaterThanEqual (uv, vec2 (1.0)))) return false;
 
         ivec2 texel = ivec2 (uv * vec2 (size));
         float d = texelFetch (depthTex, texel, 0).x;
-        float own = abs ((camera.view * vec4 (p, 1.0)).z);
+        float own = abs (depthStart + depthAlong * t);
         float there = d >= 1.0 ? 1e30 : abs (viewDepth (d));
         float behind = own - there;
         if (behind > 0.004 * own) {
