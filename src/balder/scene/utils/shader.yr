@@ -11,9 +11,10 @@ use balder::scene::asset::mesh_asset;
 use balder::scene::instances::{instance_look, place_chunks};
 use balder::scene::node::node3D::camera;
 use balder::scene::node::node3D::visual;
-use balder::scene::node::node3D::visual::{material, mesh};
+use balder::scene::node::node3D::visual::{indexed_mesh, material, mesh};
 use balder::scene::particles::particle_effect;
 use balder::scene::utils::{batch, blended_draw, cull, draw_stats, fields, frame_motion, image_table, material, particle_draws, particles, pyramid, shadow_map, visibility};
+use balder::scene::utils::illumination::distance_fields;
 use balder::scene::utils::light;
 use balder::scene::utils::light::{direction, point, spot};
 use balder::utils;
@@ -34,6 +35,11 @@ def JOINTS_SUFFIX = "#joints";
  * The suffix of the name of the motion tracker of the weights of the shapes, as JOINTS_SUFFIX
  * */
 def SHAPES_SUFFIX = "#shapes";
+
+/**
+ * The time a tick gives to the fields of the meshes, in milliseconds (see settleFields)
+ * */
+def FIELDS_SLICE = 4u64;
 
 /**
  * A shadow map drawn, the shaders drawing their casters in its subpass
@@ -117,6 +123,11 @@ pub record ShaderNodeScene {
 
     // The nodes holding their place in the draws, drawn once they are shown (see show)
     let dmut _waiting: [usize => &VisualInstance3D] = copy [];
+
+    // The fields of the meshes, while the global illumination reads them, and the nodes out of them: those moving, until they stay still,
+    // and those whose turn has not come (see settleFields)
+    let dmut _meshFields: (&DistanceFields)?       = none;
+    let dmut _lifted: [usize => &VisualInstance3D] = copy [];
 
     // The name of the shader drawing each drawable node, by uniq id (the skin variant of the shader of its material for a
     // skinned node)
@@ -591,6 +602,7 @@ pub record ShaderNodeScene {
             } else {
                 self._nodes[node.uid] = alias node;
                 self._visibility:.insert(alias node);
+                if self._meshFields.hasValue { self._lifted[node.uid] = alias node; }
             }
 
             return alias draws;
@@ -614,6 +626,7 @@ pub record ShaderNodeScene {
             if shown(n) {
                 self._nodes[uid] = alias n;
                 self._visibility:.insert(alias n);
+                if self._meshFields.hasValue { self._lifted[uid] = alias n; }
                 any = true;
             } else {
                 left[uid] = alias n;
@@ -636,6 +649,8 @@ pub record ShaderNodeScene {
         let name = if let Ok(n) = self._shaderOf[node.uid] { n } else { material.shaderConfig.name };
         self._nodes:.remove(node.uid);
         self._waiting:.remove(node.uid);
+        self._lifted:.remove(node.uid);
+        if let Ok(dmut f) = alias self._meshFields { f:.remove(node.uid); }
         self._shaderOf:.remove(node.uid);
 
         // a frame recorded before the next sort does not draw it
@@ -665,6 +680,65 @@ pub record ShaderNodeScene {
      * */
     pub fn onMoved(mut self, dmut node: &VisualInstance3D) {
         self._visibility:.moved(alias node);
+        if let Ok(dmut f) = alias self._meshFields && f.contains(node.uid) {
+            f:.remove(node.uid);
+            self._lifted[node.uid] = alias node;
+        }
+    }
+
+    /**
+     * Put the meshes of the drawable nodes in the fields the global illumination reads, and those entering or staying still later
+     * @params:
+     *    - fields: the fields, none to put them nowhere
+     * */
+    pub fn setMeshFields(mut self, dmut fields: (&DistanceFields)?) {
+        self._meshFields = alias fields;
+        self._lifted = copy [];
+        if fields.hasValue {
+            for uid, dmut n in alias self._nodes { self._lifted[uid] = alias n; }
+        }
+    }
+
+    /**
+     * Put the nodes staying still and out of the fields of the global illumination in them, for FIELDS_SLICE at most, the others at the
+     * next ticks: the field of a mesh takes tens of milliseconds the first time
+     * @returns: true iif some were
+     * */
+    pub fn settleFields(mut self)-> bool {
+        if self._lifted.len == 0us || !self._meshFields.hasValue { return false; }
+
+        let start       = Instant::now();
+        let mut entered = false;
+
+        let dmut left: [usize => &VisualInstance3D] = copy [];
+        for uid, dmut n in alias self._lifted {
+            if self._visibility.isStill(uid) && (Instant::now() - start).allMillis < FIELDS_SLICE {
+                self:.enterFields(alias n);
+                entered = true;
+            } else { left[uid] = alias n; }
+        }
+
+        self._lifted = alias left;
+        entered
+    }
+
+    /**
+     * Put the mesh of a node in the fields of the global illumination, one whose vertices move having none
+     * */
+    fn enterFields(mut self, dmut node: &VisualInstance3D) {
+        if let Ok(dmut f) = alias self._meshFields {
+            if let dmut m: &IndexedMesh3D = alias node {
+                if m.mesh.isDeformed { return; }
+
+                {
+                    if let Ok(field) = m.mesh:.field() { f:.insert(m.uid, m.mesh.uid, field, m.transformation); } else {
+                        log::debug #("Scene", "The triangles of", m.name, "were released before the field of its mesh was asked");
+                    }
+                } catch {
+                    err => { log::error #("Scene", "Failed to put a mesh in the fields", err); }
+                }
+            }
+        }
     }
 
     /*!

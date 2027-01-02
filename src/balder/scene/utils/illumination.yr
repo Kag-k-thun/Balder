@@ -1,6 +1,7 @@
 in illumination;
 
 pub mod ::clipmap;
+pub mod ::distance_fields;
 pub mod ::mesh_field;
 pub mod ::mode;
 pub mod ::pass;
@@ -39,6 +40,7 @@ def RAW_REFLECTED = "raw_specular";
 def KEPT_GATHERED = "kept_diffuse"; // the one of the frame before
 def KEPT_REFLECTED = "kept_specular";
 def SEEN           = "seen_light"; // the light the camera saw at the frame before
+def FIELD_STATE = "field_state"; // orders the passes reading the field of the scene after the one merging it
 
 /**
  * The sizes of the buffers: a bit by voxel then one by brick of 64 voxels, its surface in 8 bytes, the light of its six faces, and the
@@ -55,10 +57,11 @@ def SCREEN_PROBE_TEXELS = 16u32;
 
 /**
  * The invocations of the passes running on the voxels: the words of the occupancy for the one emptying them, a voxel each for the one
- * lighting a brick out of 16, then the bricks of the cascade drawn again (see light.comp)
+ * lighting a brick out of 16, then the bricks of the cascade drawn again (see light.glsl), and a voxel each for the one merging the fields
  * */
 def CLEARED = 40_960u32;
 def LIT     = 344_064u32;
+def MERGED  = 262_144u32;
 
 /**
  * The probes of the world traced by a frame, of 64 rays each
@@ -81,6 +84,7 @@ def PROBES_OFFSET      = 116us;
 def SKY_LEVEL_OFFSET   = 120us;
 def SCREEN_OFFSET      = 124us;
 def EYE_OFFSET         = 128us;
+def FIELDS_OFFSET      = 140us;
 
 /**
  * The level of the environment the rays missing every surface read: the probes have few of them, a sharper one would make them noisy
@@ -112,6 +116,7 @@ def LIGHT_FORMAT = VkFormat::VK_FORMAT_R16G16B16A16_SFLOAT;
  *   - SCREEN: a probe each 16 pixels on a side, on what the camera sees, of 64 rays followed along the screen first (the light of the
  *     frame before), then among the voxels, as the one of Lumen; the pixels read those around them, and trace a ray of their own for the
  *     reflections of the smooth surfaces, all of it blended with the frames before
+ *   - FIELDS: the same, its rays going through the distances to the surfaces of the meshes (see DistanceFields)
  * It runs on the devices whose fragment shaders store in buffers, with the conditional rendering, a queue alone, and the extended
  * formats of the storage images (see isIlluminationSupported).
  * */
@@ -144,6 +149,9 @@ pub class GlobalIllumination {
 
         let dmut _voxels: (&VoxelScene)? = none;
 
+        // The fields of the meshes, in the FIELDS mode alone
+        let dmut _fields: (&DistanceFields)? = none;
+
         let dmut _params: (&UniformBufferObject)? = none;
 
         // The buffers by their names in the render graph
@@ -152,6 +160,9 @@ pub class GlobalIllumination {
         // The subpass lighting the voxels and gathering their light, and the passes
         let dmut _subpass: (&ComputeSubpass)? = none;
         let dmut _passes: [&IlluminationPass] = [];
+
+        // The pass merging the fields of the meshes, among them
+        let mut _merge: (usize)? = none;
     }
 
     prot { // frames
@@ -220,6 +231,11 @@ pub class GlobalIllumination {
         let dmut voxels = copy VoxelScene(alias win, named(VOXELS, scene), named(VOXEL_DEPTH, scene), self._voxel);
         self._voxels = (alias voxels)?;
 
+        if self._mode == IlluminationMode::FIELDS {
+            let dmut fields = copy DistanceFields(alias win);
+            self._fields = (alias fields)?;
+        }
+
         let dmut params = copy UniformBufferObject(alias device, PARAMS_SIZE);
         self._params = (alias params)?;
 
@@ -247,7 +263,16 @@ pub class GlobalIllumination {
                 alias sub
             } else if s.submission == voxels.passName { alias voxels.subpass } else { alias composition };
 
-            let dmut pass = copy IlluminationPass(alias win, alias by, s, self._buffers, bindScene);
+            let dmut pass = copy IlluminationPass(
+                alias win,
+                alias by,
+                s,
+                self._buffers,
+                copy |frame: u32, dmut set: &DescriptorSet| {
+                    bindScene(frame, alias set);
+                    self:.bindFields(frame, alias set);
+                },
+            );
             pass:.setUniform(UniformNames::PARAMS, params);
             self._passes ~= [alias pass];
         }
@@ -283,6 +308,17 @@ pub class GlobalIllumination {
                     uses-> pass.uses,
                     recording-> (&self:.recordClear)?,
                 );
+            }
+
+            if p.step.shader == DefaultShaders::FIELDS_COMPOSE_3D {
+                pass = GraphPass(
+                    name-> pass.name,
+                    submission-> pass.submission,
+                    kind-> pass.kind,
+                    uses-> pass.uses,
+                    recording-> (&self:.recordMerge)?,
+                );
+                self._merge = (i)?;
             }
 
             if p.step.submission == self._sources.submission {
@@ -322,6 +358,35 @@ pub class GlobalIllumination {
     fn recordClear(mut self) {
         if let Ok(v) = self._voxels { waitFrameBefore(v.subpass.getDrawingCommandBuffer()); }
         self._passes[0]:.dispatch();
+    }
+
+    /**
+     * Record the pass merging the fields of the meshes in the one of the scene, written by it alone
+     * */
+    fn recordMerge(mut self) {
+        if let Ok(dmut f) = alias self._fields {
+            if let Ok(i) = self._merge {
+                if let Ok(sub) = self._subpass {
+                    let cmd = sub.getDrawingCommandBuffer();
+                    f.merged:.beginStorage(cmd);
+                    self._passes[i]:.dispatch();
+                    f.merged:.endStorage(cmd);
+                }
+            }
+        }
+    }
+
+    /**
+     * Bind the fields of the meshes and the one of the scene in the set of a pass for a frame, those it has
+     * */
+    fn bindFields(mut self, frame: u32, dmut set: &DescriptorSet) {
+        if let Ok(f) = self._fields {
+            let at = cast!i32(frame);
+            if set.hasBuffer("field_instances") { set:.setBuffer("field_instances", f.instances.getBuffer(), frame); }
+            if set.hasTexture("field_atlas") { set:.setTexture("field_atlas", f.atlas, frame-> at); }
+            if set.hasTexture("field") { set:.setTexture("field", f.merged, frame-> at); }
+            if set.hasStorageTexture("field_merged") { set:.setStorageTexture("field_merged", f.merged, frame-> at); }
+        }
     }
 
     /**
@@ -429,6 +494,14 @@ pub class GlobalIllumination {
     }
 
     /**
+     * @returns: the fields of the meshes of the scene, none while the illumination does not run in the FIELDS mode
+     * */
+    @field
+    pub fn fields(mut self)-> dmut (&DistanceFields)? {
+        alias self._fields
+    }
+
+    /**
      * @returns: the occupancy and the surfaces of the voxels, which the shaders of the scene write, none while the illumination does
      * not run
      * */
@@ -464,13 +537,15 @@ pub class GlobalIllumination {
             (named(WORLD_PROBES, s), PROBES_SIZE),
         ];
 
-        if mode == IlluminationMode::SCREEN {
+        if isFine(mode) {
             let tiles = cast!usize(tilesOf(sources.width)) * cast!usize(tilesOf(sources.height));
             res ~= [
                 (named(SCREEN_PROBES, s), tiles * SCREEN_PROBE_SIZE),
                 (named(SMOOTH_PROBES, s), tiles * SCREEN_PROBE_SIZE),
             ];
         }
+
+        if mode == IlluminationMode::FIELDS { res ~= [(named(FIELD_STATE, s), 16us)]; }
 
         res
     }
@@ -492,7 +567,7 @@ pub class GlobalIllumination {
             (named(REFLECTED, s), half),
         ];
 
-        if mode == IlluminationMode::SCREEN {
+        if isFine(mode) {
             let kept = ImageDesc(
                 format-> LIGHT_FORMAT,
                 width-> half.width,
@@ -524,6 +599,12 @@ pub class GlobalIllumination {
         let depth: [c8] = UniformNames::DEPTH, normals: [c8] = UniformNames::NORMALS;
         let view = copy [(depth, sources.depth), (normals, sources.normals)];
 
+        // the same passes going through the voxels or through the fields
+        let byFields = mode == IlluminationMode::FIELDS;
+        let state: [([c8], [c8], Usage)] = if byFields {
+            copy [("field_state", named(FIELD_STATE, s), Usage::STORAGE_READ)]
+        } else { [] };
+
         let mut res = copy [
             IlluminationStep(
                 name-> named("clear_voxels", s),
@@ -536,46 +617,69 @@ pub class GlobalIllumination {
                 ],
                 width-> CLEARED,
             ),
+        ];
+
+        if byFields {
+            res ~= [
+                IlluminationStep(
+                    name-> named("merge_fields", s),
+                    submission-> sub,
+                    shader-> DefaultShaders::FIELDS_COMPOSE_3D,
+                    buffers-> copy [("field_state", named(FIELD_STATE, s), Usage::STORAGE_WRITE)],
+                    width-> MERGED,
+                ),
+            ];
+        }
+
+        res ~= [
             IlluminationStep(
                 name-> named("light_voxels", s),
                 submission-> sub,
-                shader-> DefaultShaders::ILLUMINATION_LIGHT_3D,
+                shader-> if byFields { DefaultShaders::FIELDS_LIGHT_3D } else { DefaultShaders::ILLUMINATION_LIGHT_3D },
                 buffers-> copy [
-                    ("voxel_bits", bits, Usage::STORAGE_READ),
-                    ("voxel_surfaces", surfaces, Usage::STORAGE_READ),
-                    ("voxel_lights", lights, Usage::STORAGE_READ_WRITE),
-                    ("probes", probes, Usage::STORAGE_READ),
-                ],
+                              ("voxel_bits", bits, Usage::STORAGE_READ),
+                              ("voxel_surfaces", surfaces, Usage::STORAGE_READ),
+                              ("voxel_lights", lights, Usage::STORAGE_READ_WRITE),
+                              ("probes", probes, Usage::STORAGE_READ),
+                          ] ~ state,
                 width-> LIT,
             ),
             IlluminationStep(
                 name-> named("trace_probes", s),
                 submission-> sub,
-                shader-> DefaultShaders::ILLUMINATION_PROBES_3D,
+                shader-> if byFields {
+                    DefaultShaders::FIELDS_PROBES_3D
+                } else {
+                    DefaultShaders::ILLUMINATION_PROBES_3D
+                },
                 buffers-> copy [
-                    ("voxel_bits", bits, Usage::STORAGE_READ),
-                    ("voxel_surfaces", surfaces, Usage::STORAGE_READ),
-                    ("voxel_lights", lights, Usage::STORAGE_READ),
-                    ("probes", probes, Usage::STORAGE_READ_WRITE),
-                ],
+                              ("voxel_bits", bits, Usage::STORAGE_READ),
+                              ("voxel_surfaces", surfaces, Usage::STORAGE_READ),
+                              ("voxel_lights", lights, Usage::STORAGE_READ),
+                              ("probes", probes, Usage::STORAGE_READ_WRITE),
+                          ] ~ state,
                 width-> TRACED * RAYS_A_PROBE,
             ),
         ];
 
         let half = copy [("diffuse_out", named(GATHERED, s)), ("specular_out", named(REFLECTED, s))];
-        if mode == IlluminationMode::SCREEN {
+        if isFine(mode) {
             let traced = named(SCREEN_PROBES, s), smooth = named(SMOOTH_PROBES, s), seen = named(SEEN, s);
             res ~= [
                 IlluminationStep(
                     name-> named("trace_screen", s),
                     submission-> sub,
-                    shader-> DefaultShaders::ILLUMINATION_SCREEN_TRACE_3D,
+                    shader-> if byFields {
+                        DefaultShaders::FIELDS_SCREEN_TRACE_3D
+                    } else {
+                        DefaultShaders::ILLUMINATION_SCREEN_TRACE_3D
+                    },
                     buffers-> copy [
-                        ("voxel_bits", bits, Usage::STORAGE_READ),
-                        ("voxel_surfaces", surfaces, Usage::STORAGE_READ),
-                        ("voxel_lights", lights, Usage::STORAGE_READ),
-                        ("screen_probes", traced, Usage::STORAGE_WRITE),
-                    ],
+                                  ("voxel_bits", bits, Usage::STORAGE_READ),
+                                  ("voxel_surfaces", surfaces, Usage::STORAGE_READ),
+                                  ("voxel_lights", lights, Usage::STORAGE_READ),
+                                  ("screen_probes", traced, Usage::STORAGE_WRITE),
+                              ] ~ state,
                     samples-> view ~ [("seen", seen), ("velocity", sources.velocity)],
                     width-> tilesOf(sources.width) * RAYS_A_PROBE,
                     height-> tilesOf(sources.height),
@@ -595,14 +699,18 @@ pub class GlobalIllumination {
                 IlluminationStep(
                     name-> named("gather_screen", s),
                     submission-> sub,
-                    shader-> DefaultShaders::ILLUMINATION_SCREEN_GATHER_3D,
+                    shader-> if byFields {
+                        DefaultShaders::FIELDS_SCREEN_GATHER_3D
+                    } else {
+                        DefaultShaders::ILLUMINATION_SCREEN_GATHER_3D
+                    },
                     buffers-> copy [
-                        ("voxel_bits", bits, Usage::STORAGE_READ),
-                        ("voxel_surfaces", surfaces, Usage::STORAGE_READ),
-                        ("voxel_lights", lights, Usage::STORAGE_READ),
-                        ("probes", probes, Usage::STORAGE_READ),
-                        ("smooth_probes", smooth, Usage::STORAGE_READ),
-                    ],
+                                  ("voxel_bits", bits, Usage::STORAGE_READ),
+                                  ("voxel_surfaces", surfaces, Usage::STORAGE_READ),
+                                  ("voxel_lights", lights, Usage::STORAGE_READ),
+                                  ("probes", probes, Usage::STORAGE_READ),
+                                  ("smooth_probes", smooth, Usage::STORAGE_READ),
+                              ] ~ state,
                     samples-> view
                               ~ [
                                   ("seen", seen),
@@ -668,7 +776,7 @@ pub class GlobalIllumination {
             ];
         }
 
-        if mode == IlluminationMode::SCREEN {
+        if isFine(mode) {
             res ~= [
                 IlluminationStep(
                     name-> named("keep_seen", s),
@@ -728,6 +836,7 @@ pub class GlobalIllumination {
             ubo:.setFrameData(AMBIENT_OFFSET, self._ambient);
             if let Ok(c) = self._camera { ubo:.setFrameData(EYE_OFFSET, c.eye); }
             ubo:.setFrameData(VOXEL_OFFSET, self._voxel);
+            ubo:.setFrameData(FIELDS_OFFSET, if let Ok(f) = self._fields { f.count } else { 0u32 });
             ubo:.setFrameData(ENVIRONMENT_OFFSET, self._environment);
             ubo:.setFrameData(LIT_OFFSET, if self._isLit { 1u32 } else { 0u32 });
             ubo:.setFrameData(FRAME_OFFSET, self._frame);
@@ -735,7 +844,7 @@ pub class GlobalIllumination {
             ubo:.setFrameData(INTENSITY_OFFSET, self._intensity);
             ubo:.setFrameData(PROBES_OFFSET, TRACED);
             ubo:.setFrameData(SKY_LEVEL_OFFSET, SKY_LEVEL);
-            ubo:.setFrameData(SCREEN_OFFSET, if self._mode == IlluminationMode::SCREEN { 1u32 } else { 0u32 });
+            ubo:.setFrameData(SCREEN_OFFSET, if isFine(self._mode) { 1u32 } else { 0u32 });
         }
 
         self._frame += 1u32;
@@ -781,6 +890,7 @@ pub class GlobalIllumination {
                 }
 
                 if let Ok(dmut v) = alias self._voxels { v:.dispose(); }
+                if let Ok(dmut f) = alias self._fields { f:.dispose(); }
                 for dmut p in alias self._passes { p:.dispose(); }
                 for i in self.images(self._mode, self._sources) { pipeline:.removeResource(i._0); }
                 for name, dmut b in alias self._buffers {
@@ -794,11 +904,20 @@ pub class GlobalIllumination {
             self._passes = [];
             self._buffers = copy [];
             self._voxels = none;
+            self._fields = none;
+            self._merge = none;
             self._params = none;
             self._subpass = none;
             self._window = none;
         }
     }
+}
+
+/**
+ * @returns: true iif a mode gathers the light by probes on the screen
+ * */
+fn isFine(mode: IlluminationMode)-> bool {
+    mode == IlluminationMode::SCREEN || mode == IlluminationMode::FIELDS
 }
 
 /**
