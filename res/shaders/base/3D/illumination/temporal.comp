@@ -20,15 +20,27 @@ layout (set = 0, binding = 25) uniform sampler2D specularBefore;
 layout (set = 0, binding = 18, rgba16f) uniform writeonly image2D diffuseOut;
 layout (set = 0, binding = 19, rgba16f) uniform writeonly image2D specularOut;
 
-// The weights of the frame in the blends
+// The least weights of the frame in the blends, once enough frames were blended: before, each of them weighs as much, a pixel just
+// uncovered taking the light of the frame at once
 const float DIFFUSE_BLEND = 0.06;
 const float SPECULAR_BLEND = 0.1;
+const float MOST_BLENDED = 16.0;
 
-// The difference of depth from which a texel of the frames before is another surface, in shares of the depth
-const float TOLERANCE = 0.08;
+// The frames blended where nothing moves in the image, long enough for the noise of a frame not to be seen, and the change of the
+// light from which they are forgotten, in shares of it: it starts to be above what the noise does
+const float STILL_BLENDED = 64.0;
+const float STILL = 0.05;
+const float CHANGED = 0.12;
+const float REPLACED = 0.4;
 
-// The width of what the reflections of the frames before are held to, in standard deviations of those around the pixel
+// The difference of depth from which a texel is of another surface, in shares of the depth, more on the slopes: wider, what something
+// moving hid keeps its light, a trail behind it
+const float TOLERANCE = 0.015;
+
+// The width of what the reflections of the frames before are held to, in standard deviations of those around the pixel; the light of the
+// diffuse surfaces is not held, its neighbourhood changing from a frame to the next more than it does
 const float CLIP = 1.75;
+const float STILL_CLIP = 4.0;
 
 void main () {
     ivec2 texel = ivec2 (gl_GlobalInvocationID.xy);
@@ -39,11 +51,21 @@ void main () {
     vec4 specular = texelFetch (specularIn, texel, 0);
     if (diffuse.a <= 0.0 || gi.reset != 0u) {
         imageStore (diffuseOut, texel, diffuse);
-        imageStore (specularOut, texel, specular);
+        imageStore (specularOut, texel, vec4 (specular.rgb, 0.0));
         return;
     }
 
-    vec2 velocity = texelFetch (velocityTex, fullTexel (texel, textureSize (depthTex, 0)), 0).xy;
+    vec4 near [9];
+    for (int i = 0; i < 9; i++) near [i] = texelFetch (diffuseIn, clamp (texel + ivec2 (i % 3, i / 3) - 1, ivec2 (0), size - 1), 0);
+
+    // the slope of the surface, the least difference of depth on each axis, those of its borders being on one side only
+    vec4 sides = vec4 (near [3].a, near [5].a, near [1].a, near [7].a);
+    sides = abs (sides - diffuse.a);
+    float tolerance = TOLERANCE * diffuse.a + 1.5 * (min (sides.x, sides.y) + min (sides.z, sides.w));
+
+    float drawn;
+    vec2 velocity = texelFetch (velocityTex, drawnTexel (texel, textureSize (depthTex, 0), drawn), 0).xy;
+    bool isStill = length (velocity * vec2 (size)) < STILL;
     vec2 place = ((vec2 (texel) + 0.5) / vec2 (size) - velocity) * vec2 (size) - 0.5;
     ivec2 base = ivec2 (floor (place));
     vec2 f = place - vec2 (base);
@@ -55,7 +77,7 @@ void main () {
         if (any (lessThan (t, ivec2 (0))) || any (greaterThanEqual (t, size))) continue;
 
         vec4 c = texelFetch (diffuseBefore, t, 0);
-        if (abs (c.a - diffuse.a) > TOLERANCE * diffuse.a) continue;
+        if (c.a <= 0.0 || abs (c.a - diffuse.a) > tolerance) continue;
 
         vec2 w2 = mix (1.0 - f, f, vec2 (o));
         float w = w2.x * w2.y + 1e-4;
@@ -64,26 +86,62 @@ void main () {
         total += w;
     }
 
+    // the light around the pixel on the same surface
+    vec3 around = vec3 (0.0);
+    float same = 0.0;
+    for (int i = 0; i < 9; i++) {
+        float w = abs (near [i].a - diffuse.a) > 2.0 * tolerance ? 0.0 : 1.0;
+        around += near [i].rgb * w;
+        same += w;
+    }
+
+    // the reflections around it where a ray is traced, the probes standing in for it having no noise of their own; the bright rays, a
+    // few among many, weigh less
+    bool isTraced = specular.a >= 0.0;
+    vec3 mean = vec3 (0.0), square = vec3 (0.0), reflected = vec3 (0.0);
+    float reflecting = 0.0;
+    if (isTraced) {
+        for (int i = 0; i < 9; i++) {
+            vec3 c = texelFetch (specularIn, clamp (texel + ivec2 (i % 3, i / 3) - 1, ivec2 (0), size - 1), 0).rgb;
+            mean += c;
+            square += c * c;
+
+            float w = abs (near [i].a - diffuse.a) > 2.0 * tolerance ? 0.0 : 1.0 / (1.0 + max (c.r, max (c.g, c.b)));
+            reflected += c * w;
+            reflecting += w;
+        }
+    }
+
+    // the frames blended in the pixel, kept in the alpha of the reflections, where the frame has how rough they are
+    float blended = 0.0;
     if (total > 0.05) {
         before /= total;
         specularWas /= total;
 
-        vec3 mean = vec3 (0.0), square = vec3 (0.0);
-        for (int y = -1; y <= 1; y++) {
-            for (int x = -1; x <= 1; x++) {
-                vec3 c = texelFetch (specularIn, clamp (texel + ivec2 (x, y), ivec2 (0), size - 1), 0).rgb;
-                mean += c;
-                square += c * c;
-            }
+        vec3 fresh = around / max (same, 1.0);
+        float now = fresh.r + fresh.g + fresh.b, then = before.r + before.g + before.b;
+        float changed = abs (now - then) / max (max (now, then), 1e-4);
+        blended = min (specularWas.a, isStill ? STILL_BLENDED : MOST_BLENDED);
+        // never under what something moving keeps, the noise of a frame looking like a change now and then
+        blended = max (blended * (1.0 - 0.5 * smoothstep (CHANGED, REPLACED, changed)), min (blended, MOST_BLENDED));
+
+        if (isTraced) {
+            mean /= 9.0;
+            vec3 spread = (isStill ? STILL_CLIP : CLIP) * sqrt (max (square / 9.0 - mean * mean, vec3 (0.0))) + 0.02 * mean;
+            specularWas.rgb = clamp (specularWas.rgb, mean - spread, mean + spread);
         }
-
-        mean /= 9.0;
-        vec3 spread = CLIP * sqrt (max (square / 9.0 - mean * mean, vec3 (0.0))) + 0.02 * mean;
-        specularWas.rgb = clamp (specularWas.rgb, mean - spread, mean + spread);
-
-        diffuse.rgb = mix (before.rgb, diffuse.rgb, DIFFUSE_BLEND);
-        specular = mix (specularWas, specular, SPECULAR_BLEND);
     }
+
+    // the noise of the first frames is smoothed over their neighbours, the one of a single ray by pixel always on the rough surfaces
+    float share = 1.0 / (blended + 1.0);
+    diffuse.rgb = mix (diffuse.rgb, around / max (same, 1.0), max (1.0 - blended / 8.0, 0.0));
+    if (isTraced) specular.rgb = mix (specular.rgb, reflected / max (reflecting, 1e-4), max (specular.a, max (1.0 - blended / 8.0, 0.0) * step (1e-3, specular.a)));
+    diffuse.rgb = mix (before.rgb, diffuse.rgb, isStill ? share : max (share, DIFFUSE_BLEND));
+    specular.rgb = mix (specularWas.rgb, specular.rgb, isStill ? max (share, 0.03) : max (share, SPECULAR_BLEND));
+    specular.a = blended + 1.0;
+
+    // the depth goes to the middle of the four pixels too: the composition chooses the texels of a border by it, others at each frame otherwise
+    if (isStill && total > 0.05) diffuse.a = mix (before.a, diffuse.a, share);
 
     if (any (isnan (diffuse)) || any (isinf (diffuse))) diffuse = vec4 (0.0, 0.0, 0.0, diffuse.a);
     if (any (isnan (specular)) || any (isinf (specular))) specular = vec4 (0.0);
